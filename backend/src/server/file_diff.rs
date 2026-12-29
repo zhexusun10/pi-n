@@ -958,7 +958,7 @@ mod tests {
         crate::file_changes::persist_run(temp.path(), &run).unwrap();
         crate::file_changes::invalidate_run(&run);
         let context = build_diff_context(&Snapshot {
-            run_id: run.clone(), plan_type: Some("serial".into()), executions, ..Default::default()
+            run_id: run.clone(), lifecycle: crate::model::RunState::direct_fixture("running"), executions, ..Default::default()
         }, temp.path().into());
         let selected = ["exec-3".into(), "exec-1".into()];
         for (scope, expected) in [(None, vec!["first", "second", "third"]), (Some(selected.as_slice()), vec!["first", "third"])] {
@@ -992,7 +992,7 @@ mod tests {
         let path = ".tmp/ci fix/app.txt";
         let config = serde_json::from_value(json!({"repository":work,"model":"test"})).unwrap();
         let state = Snapshot {
-            run_id: run.clone(), plan_type: Some("serial".into()), config: Some(config),
+            run_id: run.clone(), lifecycle: crate::model::RunState::direct_fixture("running"), config: Some(config),
             ..Default::default()
         };
         // A pending tool has a path but no post-execution measurement yet.
@@ -1069,7 +1069,7 @@ mod tests {
         let run = uuid::Uuid::new_v4().to_string();
         let mut state = Snapshot {
             run_id: run.clone(),
-            plan_type: Some("serial".into()),
+            lifecycle: crate::model::RunState::direct_fixture("running"),
             config: Some(serde_json::from_value(json!({"repository":root, "model":"test"})).unwrap()),
             nodes: [("task".into(), Default::default())].into_iter().collect(),
             ..Default::default()
@@ -1132,7 +1132,7 @@ mod tests {
         let mut state = Snapshot {
             run_id: run.clone(),
             isolated_workspaces: Some(false),
-            plan_type: Some("graph".into()),
+            lifecycle: crate::model::RunState::fixture("running", true),
             config: Some(serde_json::from_value(json!({"repository":root, "model":"test"})).unwrap()),
             nodes: ids.into_iter().map(|id| (id.into(), Default::default())).collect(),
             ..Default::default()
@@ -1186,7 +1186,7 @@ mod tests {
         let make_serial = |run_id: &str| Snapshot {
             run_id: run_id.to_owned(),
             isolated_workspaces: Some(false),
-            plan_type: Some("serial".into()),
+            lifecycle: crate::model::RunState::direct_fixture("running"),
             config: Some(serde_json::from_value(json!({"repository":root, "model":"test"})).unwrap()),
             nodes: [("task".into(), Default::default())].into_iter().collect(),
             ..Default::default()
@@ -1313,7 +1313,7 @@ mod tests {
         let make_serial = |run_id: &str| Snapshot {
             run_id: run_id.to_owned(),
             isolated_workspaces: Some(false),
-            plan_type: Some("serial".into()),
+            lifecycle: crate::model::RunState::direct_fixture("running"),
             config: Some(serde_json::from_value(json!({"repository":root, "model":"test"})).unwrap()),
             nodes: [("task".into(), Default::default())].into_iter().collect(),
             ..Default::default()
@@ -1326,7 +1326,7 @@ mod tests {
         let mut iso = Snapshot {
             run_id: run_iso.clone(),
             isolated_workspaces: Some(true),
-            plan_type: Some("graph".into()),
+            lifecycle: crate::model::RunState::fixture("running", true),
             config: Some(serde_json::from_value(json!({"repository":root, "model":"test"})).unwrap()),
             nodes: [("worker".into(), Default::default())].into_iter().collect(),
             ..Default::default()

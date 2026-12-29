@@ -4,6 +4,9 @@ import type { useWorkbenchLoading } from "../../hooks/useWorkbenchLoading";
 import { t } from "../../i18n";
 import type { ConversationSearchMatch } from "../../services/apiContract.generated";
 import { resetPresentedCardIds } from "../../services/cardAnimations";
+import { directConfig } from "../../services/configFields";
+import { landingDraftKey } from "../../services/landingDraft";
+import { stripManagedAttachmentMentions } from "../../utils/attachmentPath";
 import { workspaceKey } from "../../services/workspaceConversations";
 import { deduceRouteType } from "../../services/executionRoute";
 import { prefetchFileChangeSummary } from "../../services/fileChanges";
@@ -136,6 +139,27 @@ export function useConversationActions({
     showHome(config.repository);
   };
 
+  // Only a lost typed Home prompt offers a text copy. Recheck both the
+  // originating action and the destination draft, including other windows.
+  const restartDirect = (runId: string, copy: boolean) => {
+    const view = snapshots.getView();
+    const hint = view.workbench?.directRecovery;
+    if (runNavigation.pendingId || view.runId !== runId || view.planType !== "serial" ||
+        !hint || hint.recoverySequence !== view.eventCursor ||
+        (hint.action !== "new" && hint.action !== "reinvoke")) return;
+    const text = copy && hint.action === "new" ? stripManagedAttachmentMentions(view.originalGoal) : "";
+    handleNewConversation();
+    if (!text) return;
+    const key = landingDraftKey(config.repository);
+    const drafts = session.landingComposerDraftsRef.current;
+    if (session.landingGoal.getSnapshot() || drafts.attachment(key) || drafts.recall(key).images.length ||
+        session.workbenchRefs.refused(config.repository)) {
+      setError(t("已保留现有草稿，请先处理草稿再复制。"));
+      return;
+    }
+    session.handleLandingGoalChange(text);
+  };
+
   const renameComposerConversation = async (runId: string, title: string) => {
     if (!isBootstrapReady) throw new Error(t("正在加载后端设置，请稍后重试；若加载失败，请在侧边栏重试。"));
     const generation = foregroundGeneration.current;
@@ -160,8 +184,10 @@ export function useConversationActions({
       detachForeground(config.repository);
       const mode = runModes[id] === "serial" ? "serial" : "graph";
       const label = runLabels[id] || "";
-      setState({ ...emptySnapshot, runId: id, config, planType: mode, phase: "planning", originalGoal: label });
-      setPlannerStream({ ...initialPlannerStream, runId: id, stage: "planning", startedAt: Date.now() });
+      setState({ ...emptySnapshot, runId: id, planType: mode, config: mode === "serial" ? directConfig(config) : config,
+        phase: mode === "serial" ? "" : "planning", originalGoal: label });
+      setPlannerStream(mode === "serial" ? initialPlannerStream
+        : { ...initialPlannerStream, runId: id, stage: "planning", startedAt: Date.now() });
       restoreConversationEntries(id);
       setRouteType(mode);
       setGoal(label);
@@ -244,5 +270,6 @@ export function useConversationActions({
     setGroupCollapsed: useStableCallback((key: string, collapsed: boolean) => index.setGroupCollapsed(config.repository, key, collapsed)),
     deleteRun: useStableCallback(handleDeleteRunConfirm), deleteRuns: useStableCallback(handleBatchDeleteConfirm),
     newConversation: useStableCallback(handleNewConversation),
+    restartDirect: useStableCallback(restartDirect),
   };
 }

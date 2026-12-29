@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createPlannerEventHandler } from "../src/features/planner/application/plannerEvents.ts";
-import { claimPlannerDraft } from "../src/features/planner/application/plannerDraft.ts";
+import { claimOpeningDraft } from "../src/features/conversation/application/openingDraft.ts";
 import { livePlannerSteerId } from "../src/services/plannerText.ts";
 import { ComposerDrafts } from "../src/services/composerDrafts.ts";
 import { landingDraftKey, LandingGoal } from "../src/services/landingDraft.ts";
@@ -44,7 +44,7 @@ function request(expectedRunId?: string, initial: Snapshot = emptySnapshot) {
   return { send, agent, text, start, end, flush, flags, effects, admissions, completed, failures, view: () => state, stream: () => stream, graph: () => state.graph };
 }
 
-const snapshot = { ...emptySnapshot, ...runFixture("run", 1), phase: "draft" as const, originalGoal: "goal", graph: { nodes: [{ id: "task", task: "server" }], edges: [] } };
+const snapshot = { ...emptySnapshot, ...runFixture("run", 1), planType: "graph" as const, approved: false, phase: "draft" as const, originalGoal: "goal", graph: { nodes: [{ id: "task", task: "server" }], edges: [] } };
 
 test("live Planner keeps background Bash running until its own result", () => {
   const run = request();
@@ -71,7 +71,7 @@ test("sending a project draft leaves unrelated unbound files and previews intact
   drafts.setAttachment(unbound, { attachmentId: "waiting", file, imagePreview: url, previewIsObjectUrl: true });
   drafts.setAttachment(landingDraftKey("/repo"), { attachmentId: "sent", file, imagePreview: null });
   try {
-    claimPlannerDraft(drafts, "/repo", new LandingGoal("/repo")).settle("accepted");
+    claimOpeningDraft(drafts, "/repo", new LandingGoal("/repo")).settle("accepted");
     assert.equal(drafts.attachment(landingDraftKey("/repo")), null);
     assert.equal(drafts.attachment(unbound)?.attachmentId, "waiting");
     assert.equal(getRegisteredImageBlob(url), file);
@@ -88,12 +88,12 @@ test("rejected Planner drafts recover attachments once without displacing a newe
   const attachment = { attachmentId: "old", file: image, imagePreview: url, previewIsObjectUrl: true };
   drafts.setAttachments(key, [attachment]);
   const landing = new LandingGoal("/repo");
-  const first = claimPlannerDraft(drafts, "/repo", landing);
+  const first = claimOpeningDraft(drafts, "/repo", landing);
   assert.equal(drafts.attachment(key), null);
   first.settle("rejected");
   assert.equal(getRegisteredImageBlob(url), image);
   assert.equal(drafts.attachment(key), attachment);
-  const second = claimPlannerDraft(drafts, "/repo", landing);
+  const second = claimOpeningDraft(drafts, "/repo", landing);
   drafts.setAttachments(key, [{ attachmentId: "new", file: image, imagePreview: null }]);
   second.settle("rejected");
   assert.equal(getRegisteredImageBlob(url), null);

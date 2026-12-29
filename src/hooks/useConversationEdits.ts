@@ -18,7 +18,9 @@ import { directStopTarget } from "../services/runControls";
 import { sameVisit, captureDecision, runPermissions, capabilityReason } from "../lib/runCapabilities";
 import { withoutSteerIdentity } from "../lib/steerDelivery";
 
-import type { PlannerStartOptions, StartPlanner } from "../features/planner/application/launch";
+import type { OpeningOptions } from "../features/conversation/application/openingLifecycle";
+import type { StartDirect } from "../features/direct/application/launch";
+import type { StartPlanner } from "../features/planner/application/launch";
 
 // Only the server knows whether the reserved writer has claimed this cut.
 function pendingPlannerEdit(state: Snapshot) {
@@ -41,6 +43,7 @@ interface ConversationEditsOptions extends Pick<RunReceipts, "publishRunReceipt"
   setError: (error: string) => void;
   cancelEdit: (session?: EditSession) => void;
   startPlanGoal: StartPlanner;
+  startDirect: StartDirect;
   run: (work: () => Promise<boolean | void>) => Promise<boolean>;
   requireRepository: (repository: string) => Promise<void>;
   repository: string;
@@ -55,7 +58,7 @@ interface ConversationEditsOptions extends Pick<RunReceipts, "publishRunReceipt"
 /** Branch a durable turn and project the selected version into its owning conversation. */
 export function useConversationEdits({
   conversation, state, routeType, ownsEdit, setSelectedMergerId, sessionEntries, effectiveMessages,
-  setSessionEntries, setGoal, setError, cancelEdit, startPlanGoal, run, requireRepository, repository,
+  setSessionEntries, setGoal, setError, cancelEdit, startPlanGoal, startDirect, run, requireRepository, repository,
   repositoryBlocked, repositoryError, isBootstrapReady, plannerRunning, active, foregroundGeneration,
   publishRunReceipt, resumeAcceptedConversation,
 }: ConversationEditsOptions) {
@@ -142,7 +145,7 @@ export function useConversationEdits({
     const isMergerMessage = bound.kind === "merger";
 
     if (bound.kind === "planner" && !canEditPlanner()) return false;
-    if (!isMergerMessage && (state.phase === "publishing" || state.phase === "merging" || state.phase === "publication_failed")) {
+    if (!isMergerMessage && state.workbench?.blocksEdits) {
       setError(t("发布期间不能修改消息，请等待发布结束或处理发布失败。"));
       return false;
     }
@@ -203,7 +206,7 @@ export function useConversationEdits({
       // launch may replace the visible draft, after its own preflight passes.
       if (bound.kind === "fresh") {
         if ((routeType === "graph" && !!runId && state.planningId) ||
-            (routeType === "serial" && state.approved && state.graph.nodes.length)) {
+            (state.planType === "serial" && state.eventCursor)) {
           throw new Error(t("执行记录与请求不匹配"));
         }
         if (runId && active) {
@@ -213,12 +216,14 @@ export function useConversationEdits({
           if (!isCurrent() || !stillOwns(session, cursor) || edit.isCurrent?.() === false) return false;
         }
         const entry = editedMessage(targetMsg, replacement);
-        const launch = startPlanGoal({ goal: instruction, options: { displayText: instruction, files, images,
-          literalSlash: instruction.startsWith("/") || undefined },
-          target: { kind: "new", mode: routeType === "graph" ? "graph" : "serial" }, editedMessage: {
-            id: "msg-initial-goal", parentId: null, role: "user", ...replacement, timestamp: entry.timestamp,
+        const input = { goal: instruction, options: { displayText: instruction, files, images,
+          literalSlash: instruction.startsWith("/") || undefined }, editedMessage: {
+            id: "msg-initial-goal", parentId: null, role: "user" as const, ...replacement, timestamp: entry.timestamp,
             versions: entry.versions, currentVersionIndex: entry.currentVersionIndex,
-          } });
+          } };
+        const launch = routeType === "graph"
+          ? startPlanGoal({ ...input, target: { kind: "new", mode: "graph" } })
+          : startDirect(input);
         if (!launch.accepted) return false;
         closeEditor();
         return true;
@@ -267,7 +272,7 @@ export function useConversationEdits({
           edited = updatedMsg;
           setSessionEntries(bound.durable ? previousEntries : [...previousEntries, edited]);
         }
-        const options: PlannerStartOptions = { displayText: instruction, files, images };
+        const options: OpeningOptions = { displayText: instruction, files, images };
         if (instruction.trimStart().startsWith("/")) options.literalSlash = receipt.literal_slash !== false;
         if (isCurrent()) startPlanGoal({ goal: instruction, source: captureDecision(snapshot, generation), options, editedMessage: edited,
           target: { kind: "replacement", runId, editSequence: receipt.sequence } });

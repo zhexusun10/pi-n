@@ -72,8 +72,8 @@ export function createPlannerEventHandler(target: PlannerEventTarget, revisionId
         target.updateStream(prev => ({ ...prev, recoveringPlanningId: event.planningId }));
         break;
       case "route_decision":
-        if (event.planType) target.setRoute(event.planType);
-        if (event.planType === "graph") target.updateStream(prev => ({ ...prev, stage: "planning" }));
+        target.setRoute(event.planType);
+        target.updateStream(prev => ({ ...prev, stage: "planning" }));
         break;
       case "planner":
       case "graph_preview": {

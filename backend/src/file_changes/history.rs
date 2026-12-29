@@ -95,7 +95,7 @@ impl ChangeHistory {
     pub(crate) fn capture(state: &Snapshot, scope: Option<&[String]>) -> Self {
         let scoped = scope.is_some();
         let mut history = Self {
-            serial: state.plan_type.as_deref() == Some("serial"),
+            serial: state.plan_type() == Some("serial"),
             ..Default::default()
         };
         // Explicit attempt views intentionally retain the original execution.

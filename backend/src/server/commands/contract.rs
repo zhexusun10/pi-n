@@ -124,7 +124,7 @@ impl Registration<'_> {
         let view = match self.result {
             Shape::Snapshot => match self.command.route {
                 RunOrNew => View::Draft,
-                NewRun => View::Created,
+                NewRun | DirectOpening => View::Created,
                 ExplicitRun => View::Run,
                 Primary => View::Planning,
                 _ => unreachable!("snapshot requires an explicit ownership rule"),

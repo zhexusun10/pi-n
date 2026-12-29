@@ -13,6 +13,7 @@ import { withBackgroundCodemode } from '../engine/codemode-background.ts';
 import type { ScriptResult } from '../engine/job-events.ts';
 import { ForegroundJobs } from '../engine/foreground-jobs.ts';
 import { runBash } from '../engine/bash-jobs.ts';
+import { markWorkspaceTool } from '../engine/tool-outcome.ts';
 import { configureAgentDir } from '../engine/agent-dir.mjs';
 import { assertCurrentPiSettings, resolveToCwd } from '../engine/pi-storage-compat.ts';
 import { createPiNModelRuntime, createProviderRuntime, getModelThinkingCapabilities, getProviderDeviceId } from '../engine/pi-provider-compat.ts';
@@ -2309,6 +2310,7 @@ test('codemode preserves Pi options and delivers background results with the Bas
   assert.deepEqual(inlineDetails.calls, []);
   assert.equal(inlineDetails.jobId, undefined);
   assert.equal(deliveries, 0);
+  assert.equal(inlineDetails.truncation.truncated, true);
   assert.ok(inlineDetails.fullOutputPath, 'Pi still applies max_output_tokens to inline output');
   rmSync(inlineDetails.fullOutputPath, { force: true });
 
@@ -3268,6 +3270,7 @@ test('foreground codemode copy omits the native log link and keeps printed looka
   assert.ok(fullOutputPath);
   t.after(() => rmSync(fullOutputPath, { force: true }));
   assert.ok(contentText(result.content).includes(fullOutputPath));
+  assert.deepEqual((result.details as { truncation?: unknown }).truncation, { truncated: true });
   const copied = codeModeCopyText(result);
   assert.match(copied, /^Warning: truncated output/);
   assert.ok(copied.endsWith(literal), copied);
@@ -3313,6 +3316,7 @@ for (const launch of ['explicit', 'steer']) test(`background codemode adopts Pi'
   assert.ok(message.includes(fullOutputPath));
   const saved = savedJobResult(h.sessionManager, jobId).result;
   assert.match(contentText(saved.content), /^Script completed\n/);
+  assert.equal(saved.details.truncation.truncated, true);
   const copy = codeModeCopyText(saved);
   assert.match(copy, /^Warning: truncated output/);
   assert.ok(copy.includes('a'.repeat(12000)) && copy.endsWith('b'.repeat(12000)));
@@ -4413,6 +4417,44 @@ test('background Bash waits for compaction and the end of settlement before waki
     compacting.resolve();
     release.resolve();
     for (const result of results) rmSync((result.details as any).fullOutputPath, { force: true });
+  }
+});
+
+test('quick explicit Bash timeout keeps the native limit without publishing a progress body', async t => {
+  const { createHarness, getToolResult } = await import('./fixtures/pi-session.ts');
+  const { fauxAssistantMessage, fauxToolCall } = await import('../pi/packages/ai/src/index.ts');
+  const bridge = createBashTimeoutBridge('planner');
+  const dir = mkdtempSync(join(tmpdir(), 'pi-n-quick-limit-'));
+  const prior = process.env.PI_TIMEOUT_SETTINGS;
+  process.env.PI_TIMEOUT_SETTINGS = join(dir, 'timeout.json');
+  t.after(() => {
+    if (prior === undefined) delete process.env.PI_TIMEOUT_SETTINGS; else process.env.PI_TIMEOUT_SETTINGS = prior;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const h = await createHarness({ host: { transport: 'mailbox' }, initialActiveToolNames: ['bash'], extensionFactories: [
+    pi => bridge.setBashHost(policy => {
+      if (policy) pi.registerTool(markWorkspaceTool(policy({ operations: {
+        async exec(command, _cwd, { onData }) {
+          onData(Buffer.from(command === 'long' ? 'x'.repeat(30000) : 'short'));
+          throw new Error('timeout:1');
+        },
+      } })));
+    }),
+    await loadBundledSimpleTimeout(bridge),
+  ] });
+  t.after(async () => { await bridge.jobs?.shutdown(); h.cleanup(); });
+  await h.session.bindExtensions({ mode: 'rpc' });
+  for (const command of ['long', 'short']) {
+    h.setResponses([fauxAssistantMessage(fauxToolCall('bash', { command, background: true, timeout: 1 }, { id: 'repeat' }),
+      { stopReason: 'toolUse' }), fauxAssistantMessage('done')]);
+    await h.session.prompt('run', { source: 'rpc' });
+    const result = getToolResult(h, 'bash');
+    assert.equal(result.isError, true);
+    const details = result.details as { jobId?: string; bashStatus?: string; truncation?: { truncated: boolean } };
+    assert.equal(details.jobId, undefined);
+    assert.equal(details.bashStatus, 'timed_out');
+    assert.equal(details.truncation?.truncated === true, command === 'long');
+    assert.equal(h.eventsOfType('tool_execution_update').length, 0);
   }
 });
 

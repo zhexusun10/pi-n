@@ -166,22 +166,11 @@ mod tests {
         let repo = temp.path().join("repo");
         fs::create_dir(&repo).unwrap();
         let mut runtime = Runtime::open(&temp.path().join("data")).unwrap();
-        runtime
-            .create_with_goal(
-                "Review".into(),
-                Graph {
-                    nodes: vec![Node {
-                        id: "task".into(),
-                        task: "Review".into(),
-                        isolated_workspace: None,
-                    }],
-                    edges: vec![],
-                },
-                serde_json::from_value(json!({"repository":repo,"model":"test/model"})).unwrap(),
-            )
-            .unwrap();
-        runtime.set_route("serial").unwrap();
-        runtime.approve().unwrap();
+        runtime.open_direct_fixture(
+            "Review".into(),
+            serde_json::from_value(json!({"repository":repo,"model":"test/model"})).unwrap(),
+            None,
+        ).unwrap();
         let first = runtime.jobs().unwrap().remove(0).execution;
         let dir = runtime.node_session_directory(&first).unwrap();
         let file = dir.join(format!("pi_n_{}.jsonl", first.session_id));

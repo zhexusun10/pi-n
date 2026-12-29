@@ -7,7 +7,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { requireRunStore } from './fixtures/run-store.mjs';
 import { createServer } from 'vite';
 import { fixtureExecutionPage, fixtureFileChanges, fixtureSummaries } from './fixtures/current-api.mjs';
-import { homeFixture, runFixture } from './fixtures/run-snapshot.ts';
+import { fixtureConfig, homeFixture, runFixture } from './fixtures/run-snapshot.ts';
 import { fixturePoll, routeFixtureApi } from './fixtures/ui-api.mjs';
 import { connectOrLaunchBrowser } from './fixtures/ui-browser.mjs';
 import { createDesktopCapture, createDesktopContext } from './fixtures/readme-desktop.mjs';
@@ -25,7 +25,9 @@ function loadRecording({ dataPath, runId }) {
       .all(runId).map(({ payload, ...row }) => ({ ...JSON.parse(payload), ...row }));
     // The checkpoint precedes the final settled event in this recording.
     assert.equal(events.at(-1)?.type, 'settled');
-    assert.equal(snapshot.planType, 'serial');
+    assert.equal(snapshot.entry.kind, 'direct');
+    assert.equal(events[0].type, 'direct_opened');
+    assert.equal(events[0].origin, snapshot.entry.origin);
     assert.equal(snapshot.originalGoal, 'Hi');
     assert.equal(snapshot.executions.length, 1);
     const [execution] = snapshot.executions;
@@ -40,9 +42,9 @@ function loadRecording({ dataPath, runId }) {
     assert.equal(Buffer.byteLength(output), execution.outputBytes);
     // A raw checkpoint is not a workbench projection. This offline, one-turn
     // display has no grants or notices; the query above includes ALL Run events.
-    const { config, originalGoal, graph, nodes, plan, approved, base, feedbackCounts, planType } = snapshot;
-    return { ...homeFixture(), ...runFixture(runId, events.at(-1).sequence),
-      config, originalGoal, graph, plan, approved, base, feedbackCounts, planType,
+    const { config, originalGoal, graph, nodes, plan, base, feedbackCounts } = snapshot;
+    return { ...homeFixture(), ...runFixture(runId, events.at(-1).sequence, { direct: 'none' }),
+      config, originalGoal, graph, plan, base, feedbackCounts, planType: 'serial',
       nodes: Object.fromEntries(Object.entries(nodes).map(([key, node]) => [key, { ...node, canResume: false }])),
       phase: 'completed', events, executions: [{ ...execution, output }] };
   } finally {
@@ -52,9 +54,11 @@ function loadRecording({ dataPath, runId }) {
 
 async function capture(browser, origin, snapshot, lang) {
   const context = await createDesktopContext(browser, lang, 'windows');
-  const { config, runId, executions: [execution] } = snapshot;
-  const { repository } = config;
-  const { model, contextUsage } = execution.metrics;
+  const { config: { repository }, runId, executions: [execution] } = snapshot;
+  const { model, contextUsage, thinkingLevel } = execution.metrics;
+  // The capture supplies its own app defaults. The recorded Run only
+  // describes the original conversation, not the user's global settings.
+  const config = fixtureConfig({ repository, model, thinkingLevel });
   const [provider, id] = model.split('/');
   const [conversation] = fixtureSummaries([snapshot]);
   const errors = [];

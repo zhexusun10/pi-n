@@ -206,19 +206,25 @@ fn streaming_output_is_not_retained_as_business_history() {
             ..Default::default()
         },
     );
-    state.planning = Some(PlanningSummary {
+    let planning = PlanningSummary {
         total_planning_duration: 3.0,
         roles,
         ..Default::default()
-    });
+    };
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "repository":"repo", "model":"test/model"
+    })).unwrap();
+    let mut direct = Snapshot::default();
 
     for (sequence, timestamp, kind) in [
         (
             1,
             1_000,
-            EventKind::Routed {
-                plan_type: "serial".into(),
-                images: None,
+            EventKind::PlanningStarted {
+                goal: "test".into(),
+                config: config.clone(),
+                planning,
+                plan_type: Some("graph".into()),
             },
         ),
         (
@@ -247,16 +253,21 @@ fn streaming_output_is_not_retained_as_business_history() {
             },
         ),
     ] {
-        apply(
-            &mut state,
-            &Event {
-                sequence,
-                timestamp,
-                kind,
-            },
-        );
+        let opening = if sequence == 1 {
+            EventKind::DirectOpened {
+                goal: "test".into(), config: (&config).into(), images: None,
+                literal_slash: false, origin: DirectOrigin::Standalone,
+            }
+        } else {
+            kind.clone()
+        };
+        apply(&mut direct, &Event { sequence, timestamp, kind: opening });
+        apply(&mut state, &Event { sequence, timestamp, kind });
         assert_eq!(state.run_metrics, Some(state.compute_run_metrics()));
+        assert_eq!(direct.run_metrics, Some(direct.compute_run_metrics()));
     }
+    assert_eq!(direct.events.len(), 1);
+    assert_eq!(direct.run_metrics.unwrap().total_duration_seconds, 0.0);
     assert_eq!(state.events.len(), 1);
     assert_eq!(state.run_metrics.unwrap().total_duration_seconds, 0.0);
 }
@@ -585,6 +596,7 @@ fn node_edit_replay_separates_the_cut_from_the_pending_writer() {
     writer.before = "prepared".into();
     writer.after = Some("fixed".into());
     let mut state = Snapshot {
+        lifecycle: RunState::fixture("completed", true),
         executions: vec![
             attempt("prefix", "old"),
             attempt("cut", "old"),

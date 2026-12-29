@@ -1,4 +1,4 @@
-import { fixtureFileChanges } from "./fixtures/current-api.mjs";
+import { fixtureFileChanges, fixtureSummaries, fixtureSummary as summary } from "./fixtures/current-api.mjs";
 import { homeFixture, planningActivity, runFixture, settledFixture, workerActivity } from "./fixtures/run-snapshot.ts";
 import { emptyMcpCatalog, fixturePoll, completeFrame, missingRun, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
@@ -14,10 +14,20 @@ const info = { path: repository, name: "Responsiveness", branch: "main", clean: 
 const empty = homeFixture();
 
 const fast = { ...empty, ...settledFixture("fast", 1), config, phase: "completed", originalGoal: "Available conversation", graph: empty.graph };
-const directDraft = (runId, cursor) => runFixture(runId, cursor, { approvalSequence: 7, allow: ["approve"] });
-const summary = snapshot => ({ runId: snapshot.runId, repository: snapshot.config?.repository ?? repository,
-  title: snapshot.title || snapshot.originalGoal, phase: snapshot.phase, planType: snapshot.planType,
-  hasActiveExecutions: snapshot.executions.some(execution => execution.status === "running") });
+const directOpened = { type: "direct_opened", sequence: 1, timestamp: 1 };
+function admittedDirect(runId, goal, cursor = 1, paused = false) {
+  const observation = runFixture(runId, cursor, paused
+    ? { direct: "resume", canResume: true, allow: ["resume"] }
+    : { direct: "none", active: true, live: true });
+  return { ...empty, ...observation, config, planType: "serial", phase: paused ? "paused" : "running", paused,
+    originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
+    nodes: { task: { status: "waiting", revision: 1, ...(paused ? { canResume: true } : { pendingWork: "dispatch" }) } },
+    events: [directOpened, ...(cursor === 1 ? [] : [{ type: "paused", paused, sequence: cursor, timestamp: cursor }])] };
+}
+const continueAgent = page => page.getByRole("button", { name: "Continue this agent (without adding a message)", exact: true });
+const openingCommand = mode => mode === "serial" ? "start_direct" : "plan_goal_stream";
+const openingRequest = ({ command }) => ["start_direct", "plan_goal_stream"].includes(command);
+
 const bootstrap = { config, snapshot: fast, runs: ["fast"], conversations: [summary(fast)], repositoryInfo: info, dataPath: "/mock", envOverrides: {} };
 const catalog = { providers: [{ id: "test", name: "Test", methods: [], configured: true }], warning: null,
   models: [
@@ -137,7 +147,7 @@ function planningPage(body, planningId) {
 }
 
 const recoveryBootstrap = snapshot => ({ ...bootstrap, snapshot: empty, runs: [snapshot.runId],
-  conversations: [{ runId: snapshot.runId, repository, title: snapshot.originalGoal, phase: snapshot.phase, hasActiveExecutions: false }] });
+  conversations: [summary(snapshot)] });
 
 test("only 3.0.0 shows the previous data folder once after a store switch", async () => {
   let version = "3.0.0";
@@ -1376,7 +1386,7 @@ for (const withdrawn of [false, true]) test(
       await draft.press("Enter");
       const confirming = reopened.getByRole("button", { name: "Confirming model selection…", exact: true });
       assert.equal(await confirming.isDisabled(), true);
-      assert.equal(calls.some(call => ["save_config", "plan_goal", "plan_goal_stream"].includes(call.command)), false);
+      assert.equal(calls.some(call => ["save_config", "plan_goal", "plan_goal_stream", "start_direct"].includes(call.command)), false);
 
       const fresh = { ...catalog, models: catalog.models.map(model => model.id === "old"
         ? { ...model, thinkingLevels: ["high"], thinkingLevelFallbacks: { off: "high" } }
@@ -1564,10 +1574,7 @@ test("sidebar summaries seed live status and watchdogs without polling settled R
     background: { ...fast, ...runFixture("background", 1, { active: true, live: true, scheduling: true }), phase: "running" },
     standalone: { ...fast, ...runFixture("standalone", 1, { active: true, live: true, activity: ["mergerRunning"] }), mergers: [{ id: "merger", node: "merger", status: "running", output: "" }] },
   };
-  const summaries = Object.values(snapshots).map(snapshot => ({
-    runId: snapshot.runId, repository, title: snapshot.runId, phase: snapshot.phase,
-    hasActiveExecutions: snapshot.runId === "standalone",
-  }));
+  const summaries = fixtureSummaries(Object.values(snapshots)).map(item => ({ ...item, title: item.runId }));
   const { context, page, errors, calls } = await app(async (route, command, body) => {
     if (command === "bootstrap") {
       await route.fulfill({ headers: { "x-pi-n-events": "1" }, json: { result: {
@@ -1602,7 +1609,7 @@ test("sidebar summaries seed live status and watchdogs without polling settled R
 });
 
 test('background Bash wait changes the footer and pauses the sidebar pulse until wake without a snapshot change', { timeout: 30_000 }, async () => {
-  const direct = { ...fast, ...runFixture('direct', 1, workerActivity), planType: 'serial', phase: 'running',
+  const direct = { ...fast, ...runFixture('direct', 1, workerActivity), planType: 'serial', phase: 'running', events: [directOpened],
     graph: { ...fast.graph, nodes: [{ id: 'task', task: 'Run command' }] }, nodes: { task: { status: 'running' } },
     executions: [{ id: 'current', node: 'task', status: 'running', output: '' }] };
   let activity = [];
@@ -1683,13 +1690,7 @@ test("sidebar keeps the live dot through planning, follow-ups and standalone Mer
     standalone: { ...fast, ...runFixture("standalone", 1, { active: true, live: true, activity: ["mergerRunning"] }), mergers: [running] },
     settled: { ...fast, ...settledFixture("settled", 1) },
   };
-  const summaries = [
-    { runId: "planning", phase: "planning", hasActiveExecutions: false },
-    { runId: "followup", phase: "followup", hasActiveExecutions: true },
-    { runId: "edited", phase: "followup", hasActiveExecutions: false },
-    { runId: "standalone", phase: "completed", hasActiveExecutions: true },
-    { runId: "settled", phase: "completed", hasActiveExecutions: false },
-  ].map(item => ({ ...item, repository, title: item.runId }));
+  const summaries = fixtureSummaries(Object.values(snapshots)).map(item => ({ ...item, title: item.runId }));
   const { context, page, errors } = await app(async (route, command, body) => {
     if (command === "bootstrap") {
       await route.fulfill({ json: { result: { ...bootstrap, snapshot: snapshots.settled,
@@ -1734,14 +1735,11 @@ test("sidebar shows the pulse immediately on submit, clears it on detached compl
         conversations: manySummaries, runs: manySummaries.map(item => item.runId) } } });
       return true;
     }
-    if (command === "plan_goal_stream") {
+    if (command === "start_direct") {
       await planGate;
-      const doneSnapshot = { ...fast, ...runFixture("fresh-run", 1, { approvalSequence: 1, turnOutcome: { status: "awaiting_approval", sequence: 1 } }), phase: "awaiting_approval", approved: false,
-        originalGoal: body.goal, graph: fast.graph };
-      await route.fulfill({
-        contentType: "text/event-stream",
-        body: `event: run_started\ndata: ${JSON.stringify({ runId: "fresh-run" })}\n\nevent: complete\ndata: ${completeFrame(doneSnapshot)}\n\n`,
-      });
+      const doneSnapshot = { ...admittedDirect("fresh-run", body.goal), ...settledFixture("fresh-run", 2),
+        phase: "completed", nodes: { task: { status: "completed", revision: 1 } } };
+      await route.fulfill({ json: { result: doneSnapshot } });
       return true;
     }
     return false;
@@ -1797,10 +1795,7 @@ test("paused sidebar cards stop pulsing after writers drain even with dirty desc
     nodes: { qa: { status: "dirty", revision: 2 } } };
   const running = { id: "worker", node: "qa", status: "running", output: "" };
   const snapshots = { paused, draining: { ...paused, ...runFixture("draining", 1, { active: true, live: true, activity: ["executionRunning"] }), executions: [running] } };
-  const summaries = Object.values(snapshots).map(snapshot => ({
-    runId: snapshot.runId, repository, title: snapshot.runId, phase: snapshot.phase,
-    hasActiveExecutions: snapshot.runId === "draining",
-  }));
+  const summaries = fixtureSummaries(Object.values(snapshots)).map(item => ({ ...item, title: item.runId }));
   const { context, page, errors, calls } = await app(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = { ...bootstrap, snapshot: empty,
@@ -1977,7 +1972,7 @@ test("sending without a workspace shows a working-folder banner and keeps Settin
     await page.getByRole("alert").getByText(/select a working folder.*sidebar/i).waitFor();
     assert.equal(await page.getByRole("dialog").count(), 0);
     assert.equal(await composer.inputValue(), draft);
-    assert.equal(calls.some(call => call.command === "plan_goal_stream"), false);
+    assert.equal(calls.some(openingRequest), false);
   } finally { await context.close(); }
 });
 
@@ -2318,6 +2313,11 @@ test("a stalled settings save releases busy state, preserves its draft and can r
   } finally { await context.close(); }
 });
 
+const failedDirect = cursor => ({
+  ...runFixture("fast", cursor, { canResume: true, direct: "resume", turnOutcome: { status: "failed", sequence: 2 } }),
+  events: [directOpened, { type: "failed", sequence: 2, timestamp: 2, node: "task" }],
+});
+
 const failedRun = (cursor, allow = []) => ({
   ...runFixture("fast", cursor, { canResume: true, allow, turnOutcome: { status: "failed", sequence: 1 } }),
   events: [{ type: "failed", sequence: 1, timestamp: 2, node: "task" }],
@@ -2379,11 +2379,51 @@ test("saving a Node Agent model synchronizes the failed Run before explicit Cont
   } finally { await context.close(); }
 });
 
+test("only a selected Direct limits conversation model settings to Node", { timeout: 30_000 }, async () => {
+  const defaults = { ...config, roleModels: { planner: { model: "test/plain", thinkingLevel: "off" } } };
+  const graph = { ...fast, planType: "graph", approved: true,
+    config: { ...config, roleModels: { planner: { model: "test/new", thinkingLevel: "high" } } } };
+  const direct = admittedDirect("node-only", "Direct history", 2, true);
+  const { context, page, errors, calls } = await app(async (route, command, body) => {
+    const target = body.runId === direct.runId ? direct : graph;
+    const result = command === "bootstrap" ? { ...bootstrap, config: defaults, snapshot: empty,
+      runs: [direct.runId, graph.runId], conversations: fixtureSummaries([direct, graph]),
+      envOverrides: { merger: "test/merger" } }
+      : ["snapshot", "history", "load_run"].includes(command) ? target
+        : command === "snapshot_if_changed" ? fixturePoll(body, target) : undefined;
+    if (!result) return false;
+    await route.fulfill({ json: { result } });
+    return true;
+  });
+  try {
+    const fields = page.locator(".role-model-group h5");
+    const inspect = async (roles, planner) => {
+      await openSettings(page);
+      assert.deepEqual(await fields.allTextContents(), roles);
+      if (planner) assert.equal(await modelValue(page, 1), planner);
+      else assert.doesNotMatch(await page.locator(".role-model-settings").innerText(), /test\/merger/);
+      await page.getByRole("button", { name: "Close dialog", exact: true }).click();
+      await page.locator(".settings-modal").waitFor({ state: "detached" });
+    };
+    await page.locator('[data-run-id="node-only"]').click();
+    await continueAgent(page).waitFor();
+    await inspect(["Node"]);
+    await page.getByRole("button", { name: "New conversation", exact: true }).click();
+    await page.locator(".landing-screen textarea").waitFor();
+    await inspect(["Node", "Planner"], "test/plain");
+    await page.locator('[data-run-id="fast"]').click();
+    await page.waitForFunction(() => document.querySelector('[data-run-id="fast"]')?.classList.contains("chosen"));
+    await inspect(["Node", "Planner"], "test/new");
+    assert.equal(calls.filter(call => call.command === "save_config").length, 0);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("serial failure displays the saved retry model without rewriting the failed attempt", { timeout: 30_000 }, async () => {
   const failedExecution = { id: "old-attempt", node: "task", revision: 1, attempt: 1, sessionId: "same-session",
     worktree: repository, before: "base", after: null, status: "failed", output: "", outputBytes: 0,
     metrics: { model: "test/old", thinkingLevel: "off" }, startedAt: 1, completedAt: 2 };
-  let current = { ...empty, ...failedRun(1), config, planType: "serial", approved: true, phase: "needs_attention",
+  let current = { ...empty, ...failedDirect(2), config, planType: "serial", phase: "needs_attention",
     originalGoal: "Retry serial", graph: { nodes: [{ id: "task", task: "Finish the task" }], edges: [] },
     nodes: { task: { status: "failed", canResume: true, revision: 1, head: null, instruction: "", error: "Provider failure" } },
     executions: [failedExecution] };
@@ -2394,7 +2434,7 @@ test("serial failure displays the saved retry model without rewriting the failed
     else if (command === "snapshot_if_changed") result = fixturePoll(body, current, String(current.eventCursor));
     else if (command === "save_config") {
       assert.equal(body.runId, "fast");
-      current = { ...current, ...failedRun(2), nodes: { task: { ...current.nodes.task, modelConfig: body.config.roleModels.nodeAgent } } };
+      current = { ...current, ...failedDirect(3), nodes: { task: { ...current.nodes.task, modelConfig: body.config.roleModels.nodeAgent } } };
       result = { ...bootstrap, snapshot: current };
     } else if (command === "get_execution_output") {
       result = { runId: "fast", executionId: body.executionId, content: "", startOffset: 0, nextOffset: 0, totalBytes: 0,
@@ -2420,7 +2460,7 @@ for (const planType of ["graph", "serial"]) {
   const failed = { id: "unknown-attempt", node: "task", revision: 1, attempt: 1, sessionId: "session",
     worktree: "/workspace", before: "base", after: null, status: "failed", failureKind: "unknown", output: "", outputBytes: 0,
     startedAt: 1, completedAt: 2 };
-  let current = { ...empty, ...failedRun(1, planType === "graph" ? ["resume"] : []), config, planType, approved: true, phase: "needs_attention",
+  let current = { ...empty, ...(planType === "graph" ? { ...failedRun(1, ["resume"]), approved: true } : failedDirect(2)), config, planType, phase: "needs_attention",
     originalGoal: "Recover unknown failure", graph: { nodes: [{ id: "task", task: "Finish the task" }], edges: [] },
     plan: { rootNodes: ["task"], executionBatches: [["task"]], terminals: ["task"], warnings: [] },
     nodes: { task: { status: "failed", failureKind: "unknown", canResume: true, revision: 1, head: null, instruction: "", error: "Unrecognized frobnicator error #843" } },
@@ -2439,7 +2479,7 @@ for (const planType of ["graph", "serial"]) {
       assert.equal(body.node, planType === "serial" ? "task" : undefined);
       assert.equal(body.instruction, undefined, "continuation does not append a user message");
       resumes++;
-      current = { ...current, ...runFixture("fast", 2, workerActivity), phase: "running", nodes: { task: { ...current.nodes.task, canResume: false, status: "running", error: null } },
+      current = { ...current, ...runFixture("fast", 3, workerActivity), phase: "running", nodes: { task: { ...current.nodes.task, canResume: false, status: "running", error: null } },
         executions: [...current.executions, { ...failed, id: "retry", attempt: 2, status: "running", startedAt: 3, completedAt: null }] };
       result = current;
     } else if (command === "get_execution_output") {
@@ -2541,34 +2581,44 @@ test("a resumed failed node keeps virtualized tool cards evenly spaced", { timeo
   } finally { await context.close(); }
 });
 
-for (const phase of ["planning", "draft"]) test(
-  `Direct startup keeps the follow-up in the composer while awaiting its task (${phase})`, { timeout: 30_000 }, async () => {
-  // run_started retags the provisional draft before the first committed
-  // snapshot. An interrupted stream may leave it there until the next poll.
-  const current = { ...empty, ...runFixture("fast", 1, phase === "planning" ? planningActivity : {}), config, planType: "serial", phase,
-    originalGoal: "First question", graph: empty.graph,
-    ...(phase === "planning" ? { planningId: "routing", planning: { runId: "fast", planningId: "routing", planType: "serial",
-      status: "running", repository, goal: "First question", createdAt: 1, roles: {} } } : {}) };
+for (const outcome of ["accepted", "refused"]) test(
+  `Direct startup cannot send follow-ups before its own receipt (${outcome})`, { timeout: 30_000 }, async () => {
+  const gate = Promise.withResolvers();
+  const current = admittedDirect("starting", "First question");
   const { context, page, errors, calls } = await app(async (route, command, body) => {
-    // Do not seed a completed Run with the same ID and cursor as the
-    // starting Direct Run: that is a conflicting observation, not startup.
-    if (command === "bootstrap") await route.fulfill({ json: { result: recoveryBootstrap(current) } });
-    else if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
-    else if (command === "snapshot_if_changed") await route.fulfill({ json: { result: fixturePoll(body, current) } });
-    else if (command === "control") await route.fulfill({ json: { result: current } });
-    else return false;
+    if (command === "start_direct") {
+      await gate.promise;
+      if (outcome === "accepted") await route.fulfill({ json: { result: current } });
+      else await route.fulfill({ status: 400, json: { error: "Explicit refusal" } });
+    } else if (command === "snapshot_if_changed" && body.runId === current.runId) {
+      await route.fulfill({ json: { result: fixturePoll(body, current) } });
+    } else return false;
     return true;
   });
   try {
-    await page.locator('[data-run-id="fast"]').click();
+    const home = page.locator(".landing-screen textarea");
+    await home.fill(current.originalGoal);
+    await home.press("Enter");
+    await until(() => calls.some(openingRequest));
     const composer = page.locator(".pane-bottom-chat textarea");
-    await composer.fill("Second question");
-    await composer.press("Enter");
-    await page.locator(".floating-error-text").filter({ hasText: "Direct is starting" }).waitFor();
-    assert.equal(await composer.inputValue(), "Second question");
+    await composer.waitFor();
+    await page.locator(".chat-bubble-user", { hasText: current.originalGoal }).waitFor();
+    if (await composer.isEditable()) {
+      await composer.fill("Second question");
+      await composer.press("Enter");
+      assert.equal(await composer.inputValue(), "Second question");
+    } else assert.equal(await composer.isDisabled(), true);
+    assert.equal(calls.filter(openingRequest).length, 1);
     assert.equal(calls.some(call => ["control", "plan_goal_stream"].includes(call.command)), false);
+    gate.resolve();
+    if (outcome === "accepted") await page.locator('[data-run-id="starting"]').waitFor();
+    else {
+      await home.waitFor();
+      assert.equal(await home.inputValue(), current.originalGoal);
+    }
+    assert.equal(calls.filter(openingRequest).length, 1);
     assert.deepEqual(errors, []);
-  } finally { await context.close(); }
+  } finally { gate.resolve(); await context.close(); }
 });
 
 for (const [newer, quota, storageFailure = false] of [["", false], ["Another draft", false], ["", true], ["", false, true]]) test(
@@ -2578,12 +2628,12 @@ for (const [newer, quota, storageFailure = false] of [["", false], ["Another dra
     if (command === "write_workspace_attachment") {
       await route.fulfill({ json: { result: { name: "notes.txt",
         path: "/mock/attachment-inputs/00000000-0000-4000-8000-000000000001/notes.txt" } } });
-    } else if (command === "plan_goal_stream") {
+    } else if (command === "start_direct") {
       await gate.promise;
       if (storageFailure) {
-        const error = "Cannot create planning directory";
-        const data = { error, errorInfo: { code: "PLANNING_NOT_ADMITTED", status: 500, message: error } };
-        await route.fulfill({ contentType: "text/event-stream", body: `event: error\ndata: ${JSON.stringify(data)}\n\n` });
+        const error = "Cannot store Direct input";
+        const data = { error, errorInfo: { code: "DIRECT_NOT_ADMITTED", status: 500, message: error } };
+        await route.fulfill({ status: 500, json: data });
       } else await route.fulfill({ status: 400, json: { error: "Rejected before admission" } });
     } else return false;
     return true;
@@ -2609,7 +2659,7 @@ for (const [newer, quota, storageFailure = false] of [["", false], ["Another dra
     });
     await file.waitFor();
     await home.press("Enter");
-    await until(() => calls.some(c => c.command === "plan_goal_stream"));
+    await until(() => calls.some(c => c.command === "start_direct"));
     const pending = page.locator('[data-run-id^="pending-"]');
     await pending.waitFor();
     await page.getByRole("button", { name: "New conversation", exact: true }).click();
@@ -2626,7 +2676,7 @@ for (const [newer, quota, storageFailure = false] of [["", false], ["Another dra
 
 test("Direct lost opening reply never invents a failed Run or restores a submitted draft", { timeout: 30_000 }, async () => {
   const { context, page, errors, calls } = await app(async (route, command, body) => {
-    if (command === "plan_goal_stream") await route.abort();
+    if (command === "start_direct") await route.abort();
     else if (command === "operation_status") {
       await route.fulfill({ json: { result: { operationId: body.operationId, state: "unknown" } } });
     } else return false;
@@ -2636,13 +2686,13 @@ test("Direct lost opening reply never invents a failed Run or restores a submitt
     const home = page.locator(".landing-screen textarea");
     await home.fill("Send this once");
     await home.press("Enter");
-    await until(() => calls.some(c => c.command === "plan_goal_stream"));
+    await until(() => calls.some(c => c.command === "start_direct"));
     await page.getByText(/open the conversation.*Refresh the conversation list/i).first().waitFor();
     await home.waitFor();
     assert.equal(await home.inputValue(), "");
     assert.equal(await page.locator('[data-run-id^="pending-"], .landing-delivery-warning').count(), 0);
     assert.doesNotMatch(await page.locator("body").innerText(), /Delivery unknown|outcome is unknown/i);
-    assert.equal(calls.filter(c => c.command === "plan_goal_stream").length, 1);
+    assert.equal(calls.filter(c => c.command === "start_direct").length, 1);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -2657,17 +2707,16 @@ for (const outcome of ["unknown", "deleted", "malformed", "gateway", "empty-erro
     if (command === "write_workspace_attachment") {
       await route.fulfill({ json: { result: { name: "notes.txt",
         path: "/mock/attachment-inputs/00000000-0000-4000-8000-000000000001/notes.txt" } } });
-    } else if (command === "plan_goal_stream") {
+    } else if (command === "start_direct") {
       await gate.promise;
-      if (outcome === "malformed") await route.fulfill({ contentType: "text/event-stream",
-        body: 'event: complete\ndata: {"snapshot":null}\n\n' });
+      if (outcome === "malformed") await route.fulfill({ json: { result: null } });
       else if (outcome === "gateway") await route.fulfill({ status: 502, json: { error: "Bad Gateway" } });
-      else if (outcome === "empty-error") await route.fulfill({ contentType: "text/event-stream", body: 'event: error\ndata: {}\n\n' });
+      else if (outcome === "empty-error") await route.fulfill({ status: 500, json: {} });
       else await route.abort();
     } else if (command === "operation_status") {
-      const result = { operationId: body.operationId, response: null, ...(outcome === "unknown"
+      const result = { operationId: body.operationId, response: null, ...(outcome !== "deleted"
         ? { state: "unknown" }
-        : { state: "completed", outcome: { status: 200, runId: "gone", planningId: "turn", projection: "planner" } }) };
+        : { state: "completed", outcome: { status: 200, runId: "gone", planningId: null, projection: "snapshot" } }) };
       await route.fulfill({ json: { result } });
     } else if (command === "snapshot" && body.runId === "gone") {
       await route.fulfill(missingRun);
@@ -2682,7 +2731,7 @@ for (const outcome of ["unknown", "deleted", "malformed", "gateway", "empty-erro
     });
     await page.locator(".landing-screen .prompt-box-file-badge").waitFor();
     await home.press("Enter");
-    await until(() => calls.some(c => c.command === "plan_goal_stream"));
+    await until(() => calls.some(c => c.command === "start_direct"));
     const pending = page.locator('[data-run-id^="pending-"]');
     await pending.waitFor();
     await page.getByRole("button", { name: "New conversation", exact: true }).click();
@@ -2691,7 +2740,7 @@ for (const outcome of ["unknown", "deleted", "malformed", "gateway", "empty-erro
     if (newer) await home.fill(newer);
     gate.resolve();
     await pending.waitFor({ state: "detached" });
-    assert.equal(calls.filter(c => c.command === "plan_goal_stream").length, 1);
+    assert.equal(calls.filter(c => c.command === "start_direct").length, 1);
     assert.equal(calls.some(c => c.command === "snapshot" && c.body.runId === "gone"), outcome === "deleted");
     assert.equal(await home.inputValue(), newer);
     assert.equal(await page.locator(".landing-screen .prompt-box-file-badge").count(), 0);
@@ -2702,12 +2751,84 @@ for (const outcome of ["unknown", "deleted", "malformed", "gateway", "empty-erro
   } finally { gate.resolve(); await context.close(); }
 });
 
-test("Direct approval waits for pending navigation to select its owner", { timeout: 30_000 }, async () => {
+for (const [action, hint] of [
+  ["wait", "Checking the session"],
+  ["new", "Start a new conversation and check the message and attachments"],
+  ["reinvoke", "Run the extension again in a new conversation"],
+]) test(`Direct recovery action ${action} cannot silently replay an opening`, { timeout: 30_000 }, async () => {
+  // Durable hints deliberately still allow resume. The current host verdict
+  // is stricter and must also guard the prompt-box keyboard shortcut.
+  const current = { ...admittedDirect("interrupted", "/display-only", 7, true),
+    ...runFixture("interrupted", 7, { direct: action, canResume: true, allow: ["resume"] }) };
+  const { context, page, errors, calls } = await app(async (route, command, body) => {
+    if (command === "bootstrap") await route.fulfill({ json: { result: recoveryBootstrap(current) } });
+    else if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
+    else if (command === "snapshot_if_changed") await route.fulfill({ json: { result: fixturePoll(body, current) } });
+    else return false;
+    return true;
+  });
+  try {
+    await page.locator('[data-run-id="interrupted"]').click();
+    await page.locator(".followup-queue-banner", { hasText: hint }).waitFor();
+    assert.equal(await continueAgent(page).count(), 0);
+    const composer = page.locator(".pane-bottom-chat textarea");
+    assert.equal(await composer.isEditable(), true, "Host loss must not lock the local draft");
+    await composer.press("Enter");
+    if (action !== "wait") {
+      await composer.fill("local draft after host exit");
+      await composer.press("Enter");
+      assert.equal(await composer.inputValue(), "local draft after host exit");
+      assert.equal(await page.getByRole("button", { name: "Send message", exact: true }).isDisabled(), true);
+    }
+    const fresh = page.getByRole("button", { name: "New Direct", exact: true });
+    const copy = page.getByRole("button", { name: "Copy text to a new draft", exact: true });
+    assert.equal(await copy.count(), action === "new" ? 1 : 0);
+    if (action === "wait") assert.equal(await fresh.count(), 0);
+    else {
+      await fresh.click();
+      const home = page.locator(".landing-screen textarea");
+      await home.waitFor();
+      assert.equal(await home.inputValue(), "");
+    }
+    assert.equal(calls.some(openingRequest), false);
+    assert.equal(calls.some(call => call.command === "control"), false);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+for (const previous of ["", "An unrelated draft"]) test(
+  `Direct recovery copies only text with explicit consent and preserves existing drafts (${!!previous})`,
+  { timeout: 30_000 }, async () => {
+    const text = "Inspect this material";
+    const goal = text + ' @"/mock/attachment-inputs/00000000-0000-4000-8000-000000000001/notes.txt"';
+    const current = { ...admittedDirect("copyable", goal, 7, true),
+      ...runFixture("copyable", 7, { direct: "new", canResume: true, allow: ["resume"] }) };
+    const { context, page, errors, calls } = await app(async (route, command, body) => {
+      if (command === "bootstrap") await route.fulfill({ json: { result: recoveryBootstrap(current) } });
+      else if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
+      else if (command === "snapshot_if_changed") await route.fulfill({ json: { result: fixturePoll(body, current) } });
+      else return false;
+      return true;
+    });
+    try {
+      const home = page.locator(".landing-screen textarea");
+      if (previous) await home.fill(previous);
+      await page.locator('[data-run-id="copyable"]').click();
+      await page.getByRole("button", { name: "Copy text to a new draft", exact: true }).click();
+      await home.waitFor();
+      assert.equal(await home.inputValue(), previous || text);
+      assert.equal(await page.locator(".landing-screen .prompt-box-file-badge").count(), 0);
+      assert.equal(calls.some(openingRequest), false);
+      assert.equal(calls.some(c => c.command === "control"), false);
+      assert.deepEqual(errors, []);
+    } finally { await context.close(); }
+  });
+
+test("Direct recovery waits for pending navigation to select its owner", { timeout: 30_000 }, async () => {
   const next = Promise.withResolvers();
-  let direct = { ...fast, ...runFixture("direct", 1, { active: true, live: true }), planType: "serial", phase: "planning", originalGoal: "Preparing",
-    events: [{ type: "created", sequence: 1, timestamp: 1 }] };
+  let direct = admittedDirect("direct", "Preparing");
   let loading = false, polled = false;
-  const approvals = [];
+  const resumes = [];
   const { context, page, errors } = await app(async (route, command, body) => {
     let result;
     if (command === "bootstrap") result = { ...bootstrap, snapshot: empty,
@@ -2718,11 +2839,11 @@ test("Direct approval waits for pending navigation to select its owner", { timeo
       result = fast;
     } else if (command === "snapshot" && body.runId === "direct") result = direct;
     else if (command === "snapshot_if_changed" && body.runId === "direct") {
-      polled ||= direct.phase === "awaiting_approval";
+      polled ||= direct.phase === "paused";
       result = { version: direct.phase, snapshot: direct };
     } else if (command === "control") {
-      approvals.push([body.action, body.runId, body.draftSequence]);
-      direct = { ...direct, ...runFixture(direct.runId, 8, { active: true, live: true }), approved: true, phase: "running" };
+      resumes.push([body.action, body.runId, body.recoverySequence]);
+      direct = admittedDirect(direct.runId, direct.originalGoal, 8);
       result = direct;
     } else return false;
     await route.fulfill({ json: { result } });
@@ -2734,45 +2855,43 @@ test("Direct approval waits for pending navigation to select its owner", { timeo
     await page.locator('[data-run-id="direct"][aria-current="true"]').waitFor();
     await page.locator('[data-run-id="fast"]').click();
     await until(() => loading);
-    direct = { ...direct, ...directDraft(direct.runId, 7), phase: "awaiting_approval",
-      graph: { nodes: [{ id: "task", task: "Late draft" }], edges: [] },
-      nodes: { task: { status: "waiting", revision: 1 } },
-      events: [...direct.events, { type: "draft_edited", sequence: 7, timestamp: 2 }] };
+    direct = admittedDirect(direct.runId, direct.originalGoal, 7, true);
     await page.clock.runFor(5_000);
     await until(() => polled);
     await page.locator('.workspace-view-wrapper[inert] .pane-bottom-chat textarea').waitFor();
     await page.clock.runFor(2_000);
     next.resolve();
     await page.locator('[data-run-id="fast"][aria-current="true"]').waitFor();
-    assert.deepEqual(approvals, [], "the inert workbench cannot start a Run while navigating away");
+    assert.deepEqual(resumes, [], "the inert workbench cannot start a Run while navigating away");
     await first.click();
-    await until(() => approvals.length > 0);
-    assert.deepEqual(approvals, [["approve", "direct", 7]]);
+    await continueAgent(page).waitFor();
+    assert.deepEqual(resumes, []);
+    await continueAgent(page).click();
+    await until(() => resumes.length > 0);
+    assert.deepEqual(resumes, [["resume_node", "direct", 7]]);
     assert.deepEqual(errors, []);
   } finally { next.resolve(); await context.close(); }
 });
 
-for (const delayed of [false, true]) test(`Direct failed approval remains manual across another draft's approval (delayed=${delayed})`, { timeout: 30_000 }, async () => {
+for (const delayed of [false, true]) test(`Direct failed recovery remains manual across another Run's recovery (delayed=${delayed})`, { timeout: 30_000 }, async () => {
   const gate = Promise.withResolvers();
-  const runs = ["first", "second"].map(runId => ({ ...fast, ...directDraft(runId, 7), originalGoal: runId, planType: "serial",
-    phase: "awaiting_approval", graph: { nodes: [{ id: "task", task: runId }], edges: [] },
-    nodes: { task: { status: "waiting", revision: 1 } }, events: [{ type: "created", sequence: 7, timestamp: 1 }] }));
-  const approvals = [];
+  const runs = ["first", "second"].map(runId => admittedDirect(runId, runId, 7, true));
+  const resumes = [];
   const { context, page, errors } = await app(async (route, command, body) => {
     const current = runs.find(run => run.runId === body.runId);
     if (command === "bootstrap") await route.fulfill({ json: { result: { ...bootstrap, snapshot: empty,
       runs: runs.map(run => run.runId), conversations: runs.map(summary) } } });
     else if (current && ["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
-    else if (current && command === "control" && body.action === "approve") {
-      approvals.push(body.runId);
-      if (approvals.length === 1) {
+    else if (current && command === "snapshot_if_changed") {
+      await route.fulfill({ json: { result: fixturePoll(body, current, String(current.eventCursor)) } });
+    } else if (current && command === "control") {
+      assert.deepEqual([body.action, body.node, body.recoverySequence], ["resume_node", "task", 7]);
+      resumes.push(body.runId);
+      if (resumes.length === 1) {
         if (delayed) await gate.promise;
-        await route.fulfill({ status: 400, json: { error: "Approval rejected" } });
+        await route.fulfill({ status: 400, json: { error: "Continue rejected" } });
       } else {
-        current.phase = "running";
-        current.approved = true;
-        current.events.push({ type: "approved", sequence: 8, timestamp: 2 });
-        Object.assign(current, runFixture(current.runId, 8, { active: true, live: true }));
+        Object.assign(current, admittedDirect(current.runId, current.originalGoal, 8));
         await route.fulfill({ json: { result: current } });
       }
     } else return false;
@@ -2781,19 +2900,21 @@ for (const delayed of [false, true]) test(`Direct failed approval remains manual
   try {
     const manual = page.getByRole("button", { name: "Continue this agent (without adding a message)", exact: true });
     await page.locator('[data-run-id="first"]').click();
-    await until(() => approvals.length === 1);
+    await manual.click();
+    await until(() => resumes.length === 1);
     if (!delayed) await manual.waitFor();
     await page.locator('[data-run-id="second"]').click();
-    await until(() => approvals.length === 2);
     await page.locator('.run-item.chosen[data-run-id="second"]').waitFor();
+    await manual.click();
+    await until(() => resumes.length === 2);
     await page.locator('[data-run-id="first"]').click();
     await page.locator('.run-item.chosen[data-run-id="first"]').waitFor();
     gate.resolve();
     await manual.waitFor();
-    assert.deepEqual(approvals, ["first", "second"]);
+    assert.deepEqual(resumes, ["first", "second"]);
     await manual.click();
-    await until(() => approvals.length === 3);
-    assert.deepEqual(approvals, ["first", "second", "first"]);
+    await until(() => resumes.length === 3);
+    assert.deepEqual(resumes, ["first", "second", "first"]);
     assert.deepEqual(errors, []);
   } finally { gate.resolve(); await context.close(); }
 });
@@ -2874,78 +2995,88 @@ for (const action of ["create", "edit", "approve", "reopened"]) {
   });
 }
 
-test("Direct approval confirmed without its projection only requests a fresh read", { timeout: 30_000 }, async () => {
-  const draft = { ...fast, ...directDraft(fast.runId, 7), planType: "serial", phase: "awaiting_approval",
-    graph: { nodes: [{ id: "task", task: fast.originalGoal }], edges: [] },
-    nodes: { task: { status: "waiting", revision: 1 } },
-    events: [{ type: "created", sequence: 7, timestamp: 1 }] };
-  const approvals = [];
+test("Direct admission confirmed without its projection only requests a fresh read", { timeout: 30_000 }, async () => {
+  const direct = admittedDirect("confirmed", "Keep this opening");
   let reads = 0;
-  const { context, page, errors } = await app(async (route, command, body) => {
-    if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: draft } });
-    else if (command === "control" && body.action === "approve") {
-      approvals.push(body.draftSequence);
-      // HTTP confirmed the write but this snapshot cannot pass validation.
-      await route.fulfill({ json: { result: { ...draft, phase: "invalid" } } });
-    } else if (command === "snapshot_if_changed" && body.runId === draft.runId && approvals.length) {
+  const { context, page, errors, calls } = await app(async (route, command, body) => {
+    if (command === "start_direct") {
+      await route.abort();
+    } else if (command === "operation_status") {
+      const result = { operationId: body.operationId, state: "completed", response: null,
+        outcome: { status: 200, runId: direct.runId, planningId: null, projection: "snapshot" } };
+      await route.fulfill({ json: { result } });
+    } else if (command === "snapshot" && body.runId === direct.runId) {
       reads++;
-      await route.fulfill({ json: { result: { version: "old", snapshot: draft, activity: [] } } });
+      await route.fulfill({ json: { result: direct } });
+    } else if (command === "snapshot_if_changed" && body.runId === direct.runId) {
+      await route.fulfill({ json: { result: fixturePoll(body, direct) } });
     } else return false;
     return true;
   });
   try {
-    await page.locator('[data-run-id="fast"]').click();
-    await page.locator(".floating-error-text").filter({ hasText: "operation completed" }).waitFor();
+    const home = page.locator(".landing-screen textarea");
+    await home.fill(direct.originalGoal);
+    await home.press("Enter");
     await until(() => reads > 0);
+    await page.locator('[data-run-id="confirmed"]').waitFor();
     await page.clock.runFor(1_000);
-    assert.equal(await page.getByRole("button", { name: "Continue this agent (without adding a message)", exact: true }).count(), 0);
-    assert.deepEqual(approvals, [7]);
+    assert.equal(await continueAgent(page).count(), 0);
+    assert.equal(calls.filter(c => c.command === "operation_status").length, 1);
+    assert.deepEqual(calls.filter(openingRequest).map(c => c.command), ["start_direct"]);
+    assert.equal(calls.filter(c => c.command === "control").length, 0);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
 
-test("Direct approval rejection becomes a manual Continue, not an automatic retry loop", { timeout: 30_000 }, async () => {
-  let current = { ...fast, ...directDraft(fast.runId, 8), planType: "serial", phase: "awaiting_approval",
-    graph: { nodes: [{ id: "task", task: fast.originalGoal }], edges: [] },
-    nodes: { task: { status: "waiting", revision: 1 } },
-    events: [{ type: "created", sequence: 7, timestamp: 1 }, { type: "conversation_renamed", sequence: 8, timestamp: 2 }] };
-  const approvals = [];
+test("Direct recovery rejection keeps Continue explicit and never retries automatically", { timeout: 30_000 }, async () => {
+  let current = admittedDirect("recover", "Wait for dispatch", 8, true);
+  const resumes = [];
   let retry = false;
   const { context, page, errors } = await app(async (route, command, body) => {
-    if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
-    else if (command === "control" && body.action === "approve") {
-      approvals.push(body.draftSequence);
-      if (!retry) await route.fulfill({ status: 400, json: { error: "Approval rejected" } });
+    if (command === "bootstrap") await route.fulfill({ json: { result: recoveryBootstrap(current) } });
+    else if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
+    else if (command === "snapshot_if_changed") await route.fulfill({ json: { result: fixturePoll(body, current) } });
+    else if (command === "control") {
+      assert.equal(body.action, "resume_node");
+      resumes.push(body.recoverySequence);
+      if (!retry) await route.fulfill({ status: 400, json: { error: "Recovery rejected" } });
       else {
-        current = { ...current, ...runFixture(current.runId, 9, { active: true, live: true }), phase: "running", approved: true,
-          events: [...current.events, { type: "approved", sequence: 9, timestamp: 3 }] };
+        current = admittedDirect(current.runId, current.originalGoal, 9);
         await route.fulfill({ json: { result: current } });
       }
     } else return false;
     return true;
   });
   try {
-    await page.locator('[data-run-id="fast"]').click();
-    await page.locator(".floating-error-text").filter({ hasText: "Approval rejected" }).waitFor();
-    const button = page.getByRole("button", { name: "Continue this agent (without adding a message)", exact: true });
+    await page.locator('[data-run-id="recover"]').click();
+    const button = continueAgent(page);
+    await button.click();
+    await page.locator(".floating-error-text").filter({ hasText: "Recovery rejected" }).waitFor();
     await button.waitFor();
-    assert.deepEqual(approvals, [7]);
+    await page.clock.runFor(2_000);
+    assert.deepEqual(resumes, [8]);
     retry = true;
     await button.click();
     await page.getByRole("button", { name: "Click to interrupt execution", exact: true }).waitFor();
-    assert.deepEqual(approvals, [7, 7]);
+    assert.deepEqual(resumes, [8, 8]);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
 
-test("Direct editing into a fresh Run does not consume the Home composer", { timeout: 30_000 }, async () => {
-  const current = { ...fast, planType: "serial", approved: false,
-    graph: { nodes: [{ id: "task", task: fast.originalGoal }], edges: [] }, nodes: { task: { status: "waiting", revision: 1 } } };
+test("Direct editing an admitted opening stays in its Run and does not consume the Home composer", { timeout: 30_000 }, async () => {
+  const goal = fast.originalGoal;
+  let current = { ...admittedDirect("edit", goal), ...settledFixture("edit", 2), phase: "completed",
+    nodes: { task: { status: "completed", revision: 1 } },
+    executions: [{ id: "first", node: "task", attempt: 1, revision: 1, sessionId: "s", worktree: repository,
+      startedAt: 1, completedAt: 2, output: "", status: "completed", before: "", after: "" }] };
   const { context, page, errors, calls } = await app(async (route, command, body) => {
-    if (command === "plan_goal_stream") {
-      const snapshot = { ...current, ...settledFixture("edited", 1), originalGoal: body.goal };
-      await route.fulfill({ contentType: "text/event-stream", body: `event: complete\ndata: ${completeFrame(snapshot)}\n\n` });
-    } else if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
+    if (command === "bootstrap") await route.fulfill({ json: { result: recoveryBootstrap(current) } });
+    else if (command === "edit_node") {
+      assert.deepEqual([body.runId, body.executionId, body.branchSequence, body.oldText], ["edit", "first", 2, goal]);
+      current = { ...current, ...settledFixture("edit", 3), originalGoal: body.instruction };
+      await route.fulfill({ json: { result: current } });
+    } else if (command === "snapshot_if_changed") await route.fulfill({ json: { result: fixturePoll(body, current) } });
+    else if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
     else return false;
     return true;
   });
@@ -2957,14 +3088,15 @@ test("Direct editing into a fresh Run does not consume the Home composer", { tim
     });
     const attachment = page.locator(".landing-screen .prompt-box-file-badge");
     await attachment.waitFor();
-    await page.locator('[data-run-id="fast"]').click();
+    await page.locator('[data-run-id="edit"]').click();
     await page.locator(".chat-user-message-card-wrapper").first().hover();
     await page.locator(".chat-message-edit-btn").first().click();
     const editor = page.locator(".chat-bubble-edit-textarea");
     await editor.fill("Launch edited request");
     await editor.press("Enter");
-    await until(() => calls.some(c => c.command === "plan_goal_stream" && c.body.goal === "Launch edited request"));
-    await page.locator('[data-run-id="edited"]').waitFor();
+    await until(() => calls.some(c => c.command === "edit_node" && c.body.instruction === "Launch edited request"));
+    await page.locator(".chat-bubble-user", { hasText: "Launch edited request" }).waitFor();
+    assert.equal(calls.filter(openingRequest).length, 0);
     await page.getByRole("button", { name: "New conversation", exact: true }).click();
     assert.equal(await home.inputValue(), "Unrelated draft");
     assert.equal(await attachment.count(), 1);
@@ -2974,7 +3106,7 @@ test("Direct editing into a fresh Run does not consume the Home composer", { tim
 
 test("Direct opening editor preserves literal addresses and Markdown when resending unchanged", { timeout: 30_000 }, async () => {
   const goal = "[@scope/pkg] Read [README.md](./README.md) first";
-  const current = { ...fast, planType: "serial", originalGoal: goal, approved: true,
+  const current = { ...admittedDirect("fast", goal), ...settledFixture("fast", 2), phase: "completed",
     graph: { nodes: [{ id: "task", task: goal }], edges: [] }, nodes: { task: { status: "completed", revision: 1 } },
     executions: [{ id: "first", node: "task", attempt: 1, revision: 1, sessionId: "s", worktree: repository,
       startedAt: 1, completedAt: 2, output: "", status: "completed", before: "", after: "" }] };
@@ -3011,20 +3143,13 @@ for (const detach of [false, true]) test(detach
   : "Direct startup Stop waits for its own Run identity and retains the queued turn", { timeout: 30_000 }, async () => {
   const gate = Promise.withResolvers();
   const goal = "Stop before admission";
-  const started = { ...empty, ...runFixture("direct-start", 1, { active: true, live: true }), planType: "serial", config, approved: true, phase: "running",
-    originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
-    nodes: { task: { status: "waiting", revision: 1 } },
-    events: [{ type: "approved", sequence: 1, timestamp: 1 }] };
-  const paused = { ...started, ...runFixture(started.runId, 2, { canResume: true }), paused: true, phase: "paused", stopRequested: true,
-    nodes: { task: { ...started.nodes.task, canResume: true } },
-    events: [...started.events, { type: "paused", paused: true, sequence: 2, timestamp: 2 }] };
+  const started = admittedDirect("direct-start", goal);
+  const paused = { ...admittedDirect("direct-start", goal, 2, true), stopRequested: true };
   const actions = [];
   const { context, page, errors } = await app(async (route, command, body) => {
-    if (command === "plan_goal_stream") {
+    if (command === "start_direct") {
       await gate.promise;
-      await route.fulfill({ contentType: "text/event-stream",
-        body: (detach ? "" : 'event: run_started\ndata: {"runId":"direct-start"}\n\n') +
-          `event: complete\ndata: ${completeFrame(started)}\n\n` });
+      await route.fulfill({ json: { result: started } });
     } else if (command === "control") {
       actions.push([body.action, body.runId, body.node, body.directStartIndex, body.directStartSequence]);
       await route.fulfill({ json: { result: body.action === "stop" ? paused : { ...started, ...runFixture(started.runId, 3, { active: true, live: true }), events: [...paused.events,
@@ -3035,7 +3160,9 @@ for (const detach of [false, true]) test(detach
   try {
     const home = page.locator(".landing-screen textarea");
     await home.fill(goal);
+    const sent = page.waitForRequest("**/api/start_direct");
     await home.press("Enter");
+    await sent;
     const composer = page.locator(".pane-bottom-chat textarea");
     await composer.waitFor();
     await page.getByRole("button", { name: "Click to interrupt execution", exact: true }).click();
@@ -3062,17 +3189,13 @@ test("Direct startup Stop can address an older pending conversation after anothe
   const gates = new Map(["first", "second"].map(goal => [goal, Promise.withResolvers()]));
   const actions = [];
   const { context, page, errors } = await app(async (route, command, body) => {
-    if (command === "plan_goal_stream") {
+    if (command === "start_direct") {
       await gates.get(body.goal).promise;
       const runId = `run-${body.goal}`;
-      const snapshot = { ...empty, ...runFixture(runId, 1, { active: true, live: true }), config, planType: "serial", approved: true, phase: "running",
-        originalGoal: body.goal, graph: { nodes: [{ id: "task", task: body.goal }], edges: [] },
-        nodes: { task: { status: "waiting", revision: 1 } } };
-      await route.fulfill({ contentType: "text/event-stream",
-        body: `event: run_started\ndata: ${JSON.stringify({ runId })}\n\nevent: complete\ndata: ${completeFrame(snapshot)}\n\n` });
+      await route.fulfill({ json: { result: admittedDirect(runId, body.goal) } });
     } else if (command === "control") {
       actions.push([body.action, body.runId]);
-      await route.fulfill({ json: { result: { ...empty, ...runFixture(body.runId, 2), config, planType: "serial", paused: true, phase: "paused" } } });
+      await route.fulfill({ json: { result: admittedDirect(body.runId, "first", 2, true) } });
     } else return false;
     return true;
   });
@@ -3081,7 +3204,9 @@ test("Direct startup Stop can address an older pending conversation after anothe
       if (goal === "second") await page.getByRole("button", { name: "New conversation", exact: true }).click();
       const home = page.locator(".landing-screen textarea");
       await home.fill(goal);
+      const sent = page.waitForRequest("**/api/start_direct");
       await home.press("Enter");
+      await sent;
       await page.locator(".chat-bubble-user").filter({ hasText: goal }).waitFor();
     }
     await page.locator('[data-run-id^="pending-"]').filter({ hasText: "first" }).click();
@@ -3134,7 +3259,7 @@ test("Compile startup Stop waits for its own Planner instead of choosing another
 test("serial continuation waits for writer drain and targets only its agent", { timeout: 30_000 }, async () => {
   const execution = { id: "worker", node: "task", revision: 1, attempt: 1, sessionId: "session", worktree: "/workspace",
     before: "", after: null, status: "running", output: "", outputBytes: 0, startedAt: 10, completedAt: null };
-  let current = { ...empty, ...runFixture("fast", 1, workerActivity), config, planType: "serial", approved: true, paused: true, phase: "paused",
+  let current = { ...empty, ...runFixture("fast", 1, workerActivity), config, planType: "serial", paused: true, phase: "paused", events: [directOpened],
     originalGoal: "Pause safely", graph: { nodes: [{ id: "task", task: "Work" }], edges: [] },
     nodes: { task: { status: "running", revision: 1, head: null, instruction: "", error: null } }, executions: [execution] };
   let polls = 0, resumes = 0;
@@ -3167,7 +3292,7 @@ test("serial continuation waits for writer drain and targets only its agent", { 
     assert.equal(await page.getByRole("button", { name: "Resume", exact: true }).count(), 0);
     const button = page.getByRole("button", { name: "Continue this agent (without adding a message)", exact: true });
     assert.equal(await button.count(), 0, "a draining writer cannot be resumed yet");
-    current = { ...current, ...runFixture("fast", 2, { canResume: true }), nodes: { task: { ...current.nodes.task, canResume: true, status: "paused", failureKind: "user_paused", error: "Execution paused by the user" } },
+    current = { ...current, ...runFixture("fast", 2, { canResume: true, direct: "resume" }), nodes: { task: { ...current.nodes.task, canResume: true, status: "paused", failureKind: "user_paused", error: "Execution paused by the user" } },
       executions: [{ ...execution, status: "paused", failureKind: "user_paused", completedAt: 11 }] };
     await page.clock.runFor(5_000);
     await until(() => polls > 0);
@@ -3404,15 +3529,16 @@ test("Graph and Serial replay place the shared response after all pre-dispatch q
       worktree: "/workspace", before: "", after: "", status: "completed", output, outputBytes: Buffer.byteLength(output),
       startedAt: 3, completedAt: 4 };
     const messages = ["First pre-start constraint", "Second pre-start constraint"];
-    const current = { ...empty, ...runFixture("fast", 4, { turnOutcome: { status: "completed", sequence: 4 } }), config, planType, approved: true, phase: "completed",
+    const current = { ...empty, ...runFixture("fast", 5, { turnOutcome: { status: "completed", sequence: 5 } }), config, planType, ...(planType === "graph" && { approved: true }), phase: "completed",
       originalGoal: "Queued constraints", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
       plan: { rootNodes: ["task"], executionBatches: [["task"]], terminals: ["task"], warnings: [] },
       nodes: { task: { status: "completed", revision: 1, instruction: "", head: "", error: null, pendingMessages: [] } },
       executions: [execution], events: [
-        ...messages.map((instruction, index) => ({ type: "node_messaged", sequence: index + 1,
+        ...(planType === "serial" ? [directOpened] : []),
+        ...messages.map((instruction, index) => ({ type: "node_messaged", sequence: index + 2,
           timestamp: index + 1, node: "task", instruction, queued: true })),
-        { type: "started", sequence: 3, timestamp: 3, execution, message_sequences: [1, 2] },
-        { type: "settled", sequence: 4, timestamp: 4 },
+        { type: "started", sequence: 4, timestamp: 3, execution, message_sequences: [2, 3] },
+        { type: "settled", sequence: 5, timestamp: 4 },
       ] };
     const { context, page, errors } = await app(async (route, command, body) => {
       let result;
@@ -3816,12 +3942,14 @@ test("Home selection expiry during send keeps the draft without a banner or auto
     await page.locator(".conversation-ready .chat-bubble-user", { hasText: "Keep my draft" }).waitFor();
     select.resolve();
     const banners = page.locator(".floating-error-banner-container");
-    await page.getByRole("button", { name: "Restart session and keep draft" }).waitFor();
+    const send = page.locator(".landing-screen").getByRole("button", { name: "Send message", exact: true });
+    await send.locator(".lucide-arrow-up").waitFor();
+    await until(() => send.isEnabled());
     assert.equal(await banners.getByRole("alert").count(), 0);
     assert.equal(await page.locator(".landing-delivery-warning").count(), 0);
     assert.doesNotMatch(await banners.textContent(), /private binding details/);
     assert.equal(await input.inputValue(), "Keep my draft");
-    assert.ok(!calls.some(call => call.command === "plan_goal_stream"));
+    assert.ok(!calls.some(openingRequest));
     assert.deepEqual(errors, []);
   } finally { start.resolve(); select.resolve(); await context.close(); }
 });
@@ -3834,9 +3962,8 @@ test("a plain Home send uses the selected session even if the command catalog ne
       await route.fulfill({ json: { result: { instance: body.workbenchSessionId, commands: [] } } }).catch(() => {});
       return true;
     }
-    if (command !== "plan_goal_stream") return false;
-    await route.fulfill({ contentType: "text/event-stream", body:
-      `event: run_started\ndata: ${JSON.stringify({ runId: fast.runId, planningId: "first" })}\n\nevent: complete\ndata: ${completeFrame(fast)}\n\n` });
+    if (command !== "start_direct") return false;
+    await route.fulfill({ json: { result: admittedDirect("plain", body.goal) } });
     return true;
   });
   try {
@@ -3849,12 +3976,12 @@ test("a plain Home send uses the selected session even if the command catalog ne
     await input.fill("/");
     await until(() => calls.some(c => c.command === "extension_command" && c.body.operation === "catalog"));
     await input.fill("Only the typed message");
-    await Promise.all([page.waitForResponse("**/api/plan_goal_stream"), input.press("Enter")]);
-    const sent = calls.filter(call => call.command === "plan_goal_stream");
+    await Promise.all([page.waitForResponse("**/api/start_direct"), input.press("Enter")]);
+    const sent = calls.filter(call => call.command === "start_direct");
     assert.equal(sent.length, 1);
     const { body } = sent[0];
     assert.equal(body.goal, "Only the typed message");
-    assert.equal(body.mode, "serial");
+    assert.equal(body.mode, undefined);
     assert.ok(body.workbenchSessionId?.startsWith("home:") && body.sessionBinding);
     assert.equal(body.openingTicket, undefined);
     assert.equal(body.config.workbenchSessionId, undefined);
@@ -3880,8 +4007,9 @@ test("a Home extension opening keeps its role and ticket across the application 
         await route.fulfill({ json: { result } });
         return true;
       }
-      if (command !== "plan_goal_stream") return false;
-      await route.fulfill({ contentType: "text/event-stream", body:
+      if (command !== openingCommand(mode)) return false;
+      if (mode === "serial") await route.fulfill({ json: { result: admittedDirect("plugin", body.goal) } });
+      else await route.fulfill({ contentType: "text/event-stream", body:
         `event: run_started\ndata: ${JSON.stringify({ runId: fast.runId })}\n\nevent: complete\ndata: ${completeFrame(fast)}\n\n` });
       return true;
     });
@@ -3889,14 +4017,15 @@ test("a Home extension opening keeps its role and ticket across the application 
       const input = page.locator(".landing-composer textarea").first();
       await input.waitFor();
       if (mode === "graph") await page.getByRole("button", { name: "Compile", exact: true }).click();
-      assert.ok(!calls.some(c => c.command === "plan_goal_stream"));
+      assert.ok(!calls.some(openingRequest));
       await input.fill("/sample private-arguments");
       await input.press("Enter");
-      await until(() => calls.some(call => call.command === "plan_goal_stream"));
-      const requests = calls.filter(call => call.command === "plan_goal_stream");
+      await until(() => calls.some(openingRequest));
+      const requests = calls.filter(openingRequest);
       assert.equal(requests.length, 1);
       const { body } = requests[0];
-      assert.equal(body.mode, mode);
+      assert.equal(requests[0].command, openingCommand(mode));
+      assert.equal(body.mode, mode === "graph" ? mode : undefined);
       const invocation = calls.find(call => call.command === "extension_command" && call.body.operation === "execute").body;
       assert.ok(invocation.instance?.startsWith("home:") && invocation.sessionBinding);
       assert.equal(body.workbenchSessionId, invocation.instance);
@@ -3913,9 +4042,9 @@ test("a Home extension opening keeps its role and ticket across the application 
 test("an accepted plugin opening without a usable Run restores only the unsent Home draft", { timeout: 30_000 }, async () => {
   const gate = Promise.withResolvers();
   const { context, page, calls, errors } = await app(async (route, command) => {
-    if (command !== "plan_goal_stream") return false;
+    if (command !== "start_direct") return false;
     await gate.promise;
-    await route.fulfill({ contentType: "text/event-stream", body: 'event: complete\ndata: {"snapshot":null}\n\n' });
+    await route.fulfill({ json: { result: null } });
     return true;
   });
   try {
@@ -3932,7 +4061,7 @@ test("an accepted plugin opening without a usable Run restores only the unsent H
       const instance = request.postDataJSON().workbenchSessionId;
       await route.fulfill({ json: { result: { instance, ticket, goal: "/plugin" } } });
     }, { pendingOpening: true });
-    await until(() => calls.some(c => c.command === "plan_goal_stream"));
+    await until(() => calls.some(c => c.command === "start_direct"));
     const pending = page.locator('[data-run-id^="pending-"]');
     await pending.waitFor();
     await page.getByRole("button", { name: "New conversation", exact: true }).click();
@@ -3941,7 +4070,7 @@ test("an accepted plugin opening without a usable Run restores only the unsent H
     await pending.waitFor({ state: "detached" });
     assert.equal(await home.inputValue(), "My unsent notes");
     assert.equal(await page.locator(".landing-delivery-warning").count(), 0);
-    const sends = calls.filter(c => c.command === "plan_goal_stream");
+    const sends = calls.filter(c => c.command === "start_direct");
     assert.deepEqual(sends.map(c => [c.body.openingTicket, c.body.goal]), [[ticket, "/plugin"]]);
     assert.deepEqual(errors, []);
   } finally { gate.resolve(); await context.close(); }
@@ -3961,8 +4090,9 @@ test("a refused Home opening waits for explicit retry on the original binding wi
         await route.fulfill({ json: { result } });
         return true;
       }
-      if (command !== "plan_goal_stream") return false;
+      if (command !== openingCommand(mode)) return false;
       if (++attempt === 1) await route.fulfill({ status: 400, json: { error: "Refused before admission" } });
+      else if (mode === "serial") await route.fulfill({ json: { result: admittedDirect("retried-plugin", body.goal) } });
       else await route.fulfill({ contentType: "text/event-stream", body:
         `event: run_started\ndata: ${JSON.stringify({ runId: fast.runId, planningId: "retry" })}\n\nevent: complete\ndata: ${completeFrame(fast)}\n\n` });
       return true;
@@ -3984,9 +4114,9 @@ test("a refused Home opening waits for explicit retry on the original binding wi
       assert.equal(attempt, 1);
       await retry.click();
       await until(() => attempt === 2);
-      const sends = calls.filter(c => c.command === "plan_goal_stream").map(c => c.body);
+      const sends = calls.filter(openingRequest).map(c => c.body);
       assert.equal(sends[0].openingTicket, ticket);
-      assert.equal(sends[0].mode, mode);
+      assert.equal(sends[0].mode, mode === "graph" ? mode : undefined);
       assert.equal(sends[0].goal, "/prepared");
       assert.deepEqual(sends[1], sends[0]);
       assert.equal(calls.filter(c => c.command === "extension_command" && c.body.operation === "execute").length, 1);
@@ -4006,9 +4136,10 @@ test("home extension state accompanies the first Direct or Compile message witho
         await route.fulfill({ json: { result } });
         return true;
       }
-      if (command === "plan_goal_stream") {
+      if (openingRequest({ command })) {
         if (body.goal === "Retry first message") {
-          await route.fulfill({ contentType: "text/event-stream", body:
+          if (command === "start_direct") await route.fulfill({ json: { result: admittedDirect("retried", body.goal) } });
+          else await route.fulfill({ contentType: "text/event-stream", body:
             `event: run_started\ndata: ${JSON.stringify({ runId: fast.runId })}\n\nevent: complete\ndata: ${completeFrame(fast)}\n\n` });
           return true;
         }
@@ -4026,32 +4157,33 @@ test("home extension state accompanies the first Direct or Compile message witho
       const invocation = calls.find(call => call.command === "extension_command" && call.body.operation === "execute")?.body;
       assert.equal(invocation?.text, "/codex-fast");
       assert.ok(invocation.instance?.startsWith("home:") && invocation.sessionBinding);
-      assert.ok(!calls.some(call => call.command === "save_config" || call.command === "plan_goal_stream"));
+      assert.ok(!calls.some(call => call.command === "save_config" || openingRequest(call)));
       await input.fill("First message"); await input.press("Enter");
-      await until(() => calls.some(call => call.command === "plan_goal_stream"));
-      const { body } = calls.find(call => call.command === "plan_goal_stream");
-      assert.equal(body.mode, mode);
+      await until(() => calls.some(openingRequest));
+      const { body } = calls.find(openingRequest);
+      assert.equal(calls.find(openingRequest).command, openingCommand(mode));
+      assert.equal(body.mode, mode === "graph" ? mode : undefined);
       assert.equal(body.goal, "First message");
       assert.equal(body.workbenchSessionId, invocation.instance);
       assert.equal(body.sessionBinding, invocation.sessionBinding);
       assert.equal(body.openingTicket, undefined);
       assert.equal(body.config.workbenchSessionId, undefined);
       assert.equal(body.config.sessionBinding, undefined);
-      // Admission failures keep the failed attempt mounted until we return home.
+      // A definite refusal retains the original binding for an explicit retry.
       await page.getByText(/fixture rejected before dispatch/).first().waitFor();
       await page.getByRole("button", { name: "New conversation", exact: true }).click();
       if (mode === "graph") await page.getByRole("button", { name: "Compile", exact: true }).click();
       await input.fill("Retry first message");
       await input.press("Enter");
-      await until(() => calls.filter(call => call.command === "plan_goal_stream").length === 2);
-      const retry = calls.filter(call => call.command === "plan_goal_stream")[1].body;
+      await until(() => calls.filter(openingRequest).length === 2);
+      const retry = calls.filter(openingRequest)[1].body;
       assert.equal(retry.workbenchSessionId, body.workbenchSessionId, "a pre-dispatch failure keeps the logical Home");
       assert.ok(retry.sessionBinding);
       await page.locator('.pane-bottom-chat textarea').first().waitFor();
       await page.getByRole("button", { name: "New conversation", exact: true }).click();
       await input.fill("Independent conversation"); await input.press("Enter");
-      await until(() => calls.filter(call => call.command === "plan_goal_stream").length === 3);
-      const third = calls.filter(call => call.command === "plan_goal_stream")[2].body.workbenchSessionId;
+      await until(() => calls.filter(openingRequest).length === 3);
+      const third = calls.filter(openingRequest)[2].body.workbenchSessionId;
       assert.ok(third && third !== body.workbenchSessionId, "a new Home cannot reuse the admitted session");
     } finally { await context.close(); }
   }
@@ -4308,13 +4440,12 @@ test("home and workbench sends show the bubble without a flight overlay", { time
   let release;
   const gate = new Promise(resolve => { release = resolve; });
   const first = Array.from({ length: 14 }, (_, i) => `First turn, line ${i + 1}`).join("\n");
-  const done = { ...fast, ...settledFixture("fresh", 1), planType: "serial", approved: true,
-    originalGoal: first, graph: { nodes: [{ id: "task", task: first }], edges: [] },
+  const done = { ...admittedDirect("fresh", first), ...settledFixture("fresh", 2), phase: "completed",
     nodes: { task: { status: "completed", revision: 1 } } };
   const { context, page } = await app(async (route, command) => {
-    if (command === "plan_goal_stream") {
+    if (command === "start_direct") {
       await gate;
-      await route.fulfill({ contentType: "text/event-stream", body: `event: run_started\ndata: {"runId":"fresh"}\n\nevent: complete\ndata: ${completeFrame(done)}\n\n` });
+      await route.fulfill({ json: { result: done } });
     } else if (command === "control" || command === "history") await route.fulfill({ json: { result: done } });
     else return false;
     return true;

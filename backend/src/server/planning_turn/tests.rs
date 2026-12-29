@@ -43,6 +43,7 @@ fn batched_output_preserves_delivery_offsets_and_one_metrics_fold() {
         .lock()
         .unwrap()
         .emit(EventKind::PlannerSteerSubmitted {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
             receipt_in_metadata: true,
             planning_id: turn.running.planning_id.clone(),
             request_id: request.clone(),

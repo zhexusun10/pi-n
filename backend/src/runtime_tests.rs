@@ -106,16 +106,7 @@ fn runtime_fixture(git: bool, graph: &Graph) -> (TempDir, PathBuf, Runtime, Conf
     (temp, source, runtime, config)
 }
 
-fn setup(git: bool, graph: Graph) -> (TempDir, PathBuf, Runtime) {
-    let (temp, source, mut runtime, config) = runtime_fixture(git, &graph);
-    if !git {
-        workspace::verify(&source).unwrap();
-    }
-    let mut graph = graph;
-    for node in &mut graph.nodes {
-        node.isolated_workspace.get_or_insert(true);
-    }
-    runtime.create(graph, config).unwrap();
+fn register_workspace_cleanup(temp: &TempDir, runtime: &Runtime) {
     runtime
         .store
         .remember_cleanup_targets(
@@ -128,6 +119,37 @@ fn setup(git: bool, graph: Graph) -> (TempDir, PathBuf, Runtime) {
             }]),
         )
         .unwrap();
+}
+
+fn setup_direct(git: bool) -> (TempDir, PathBuf, Runtime) {
+    let graph = single();
+    let (temp, source, mut runtime, config) = runtime_fixture(git, &graph);
+    runtime.open_direct_fixture(graph.nodes[0].task.clone(), config, None).unwrap();
+    register_workspace_cleanup(&temp, &runtime);
+    (temp, source, runtime)
+}
+
+fn setup_admitted(route: &str, graph: Graph) -> (TempDir, PathBuf, Runtime) {
+    if route == "serial" {
+        return setup_direct(true);
+    }
+    assert_eq!(route, "graph");
+    let (temp, source, mut runtime) = setup(true, graph);
+    runtime.approve().unwrap();
+    (temp, source, runtime)
+}
+
+fn setup(git: bool, graph: Graph) -> (TempDir, PathBuf, Runtime) {
+    let (temp, source, mut runtime, config) = runtime_fixture(git, &graph);
+    if !git {
+        workspace::verify(&source).unwrap();
+    }
+    let mut graph = graph;
+    for node in &mut graph.nodes {
+        node.isolated_workspace.get_or_insert(true);
+    }
+    runtime.create(graph, config).unwrap();
+    register_workspace_cleanup(&temp, &runtime);
     runtime
         .store
         .select_run(Some(&runtime.state.run_id))

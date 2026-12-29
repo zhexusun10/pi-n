@@ -452,7 +452,7 @@ fn dag_turn_revised_downstream_task_is_editable_until_dispatch() {
     rt.revise_graph(plan, PlanningSummary::default()).unwrap();
     let revised_a = rt.jobs().unwrap().remove(0);
     assert_eq!(revised_a.execution.node, "a");
-    assert!(rt.state.approved);
+    assert!(rt.state.approved());
     assert!(rt.state.superseded_execution_ids.contains(&b.execution.id));
     rt.intervene("b", "queued detail").unwrap();
     rt.update_unstarted_node_task("b", "b", "revised b").unwrap();

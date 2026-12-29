@@ -72,6 +72,7 @@ fn browser_protocol_checks_each_request_before_dispatch() {
         ("operation_epoch", other.as_str(), desktop),
         ("composer_rename", stale.as_str(), ""),
         ("plan_goal_stream", stale.as_str(), &proxy),
+        ("start_direct", stale.as_str(), &proxy),
         ("operation_epoch", stale.as_str(), desktop),
         ("snapshot", "application/json", ""),
         ("composer_rename", "application/json", ""),
@@ -98,7 +99,7 @@ fn browser_protocol_checks_each_request_before_dispatch() {
         assert_eq!(count(), before);
     }
     // Both POST paths reject an unbound UI write before service selection.
-    for command in ["composer_rename", "plan_goal_stream", "terminal_write", "delete_run"] {
+    for command in ["composer_rename", "plan_goal_stream", "start_direct", "terminal_write", "delete_run"] {
         for extra in ["", browser.as_str(), desktop, &proxy] {
             let response = post(command, browser_api_media_type(), extra);
             assert!(response.starts_with("HTTP/1.1 400"), "{response}");
@@ -137,7 +138,7 @@ fn browser_protocol_checks_each_request_before_dispatch() {
     assert!(invalid.contains("Missing operation") && !invalid.contains("X-Pi-N-Instance:"));
     // Not even a valid current token can reserve a stale request or replay
     // a completed one. Check before parsing the (invalid Planner) payload.
-    for command in ["plan_goal_stream", "composer_rename"] {
+    for command in ["plan_goal_stream", "start_direct", "composer_rename"] {
         assert!(post(command, &stale, &admitted).starts_with("HTTP/1.1 415"));
     }
     assert!(post("composer_rename", browser_api_media_type(), &admitted).starts_with("HTTP/1.1 200"));
@@ -340,6 +341,113 @@ fn invalid_addresses_never_select_a_run_or_a_broader_view() {
     ] {
         assert!(commands::lookup(command).unwrap().validate_request(&body, |_| Ok(())).is_err(),
             "{command}: {body}");
+    }
+}
+
+#[test]
+fn direct_and_compile_have_disjoint_creation_requests() {
+    let pending = commands::lookup("start_direct").unwrap();
+    let body = json!({"goal":"message","config":{}});
+    assert!(pending.needs_receipt(&body));
+    pending.validate_request(&body, |_| Ok(())).unwrap();
+    for name in ["plan_goal", "plan_goal_stream"] {
+        let command = commands::lookup(name).unwrap();
+        let mut request = body.clone();
+        request["mode"] = json!("serial");
+        assert!(command.validate_request(&request, |_| Ok(())).is_err());
+        request["mode"] = json!("graph");
+        command.validate_request(&request, |_| Ok(())).unwrap();
+    }
+    for (key, value) in [
+        ("mode", json!("serial")),
+        ("revisionRunId", json!("other")),
+        ("planningId", json!("attempt")),
+        ("continuePlanningId", json!("attempt")),
+        ("openingTicket", json!(Uuid::new_v4())),
+        ("workbenchSessionId", json!(format!("home:{}", Uuid::new_v4()))),
+        ("sessionBinding", json!(Uuid::new_v4())),
+    ] {
+        let mut invalid = body.clone();
+        invalid[key] = value;
+        assert!(pending.validate_request(&invalid, |_| Ok(())).is_err(), "{invalid}");
+    }
+    let bound = json!({
+        "goal":"command", "config":{}, "workbenchSessionId":format!("home:{}", Uuid::new_v4()),
+        "sessionBinding":Uuid::new_v4(), "openingTicket":Uuid::new_v4(),
+    });
+    pending.validate_request(&bound, |_| Ok(())).unwrap();
+}
+
+#[test]
+fn cross_mode_commands_cannot_recover_a_cold_interrupted_direct_or_compile_writer() {
+    let temp = tempfile::tempdir().unwrap();
+    let primary = service(temp.path());
+    register_primary(&primary).unwrap();
+    let config: Config = serde_json::from_value(json!({
+        "repository":temp.path(), "model":"test/model",
+    })).unwrap();
+    for direct in [true, false] {
+        let run = Uuid::new_v4().to_string();
+        let writer = Uuid::new_v4().to_string();
+        let mut state = Snapshot { run_id: run.clone(), ..Default::default() };
+        let graph = crate::model::direct_graph("work");
+        let seen = {
+            let runtime = primary.runtime.lock().unwrap();
+            let store = &runtime.store;
+            if direct {
+                store.append(&mut state, EventKind::DirectOpened {
+                    goal: "work".into(), config: (&config).into(), images: None,
+                    literal_slash: false, origin: crate::model::DirectOrigin::Standalone,
+                }).unwrap();
+            } else {
+                store.append(&mut state, EventKind::Created {
+                    goal: "work".into(), config: config.clone(), graph: graph.clone(),
+                    planning_id: None, planning: None,
+                }).unwrap();
+                store.append(&mut state, EventKind::Approved { base: String::new() }).unwrap();
+            }
+            store.append(&mut state, EventKind::Started {
+                execution: poll_execution(&writer, "task", "running"),
+                message_sequences: None, fresh_restart: false,
+            }).unwrap();
+            state.event_cursor()
+        };
+        // Reject the removed action at the wire boundary, before a cold
+        // service can recover the interrupted writer in either mode.
+        let removed = json!({"runId":run,"action":"message_node","node":"task","instruction":"old"});
+        assert!(commands::lookup("control").unwrap().validate_request(&removed, |_| Ok(())).is_err());
+        let err = api_service(&primary, "control", &removed).and_then(|target|
+            dispatch(&target, "control", removed)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert_eq!(primary.runtime.lock().unwrap().store.load(&run).unwrap().event_cursor(), seen);
+        let requests = if direct {
+            vec![
+                ("control", json!({"runId":run,"action":"approve","draftSequence":seen})),
+                ("control", json!({"runId":run,"action":"reject","draftSequence":seen})),
+                ("control", json!({"runId":run,"action":"resolve","node":"task","recoverySequence":seen})),
+                ("control", json!({"runId":run,"action":"retry_publication","recoverySequence":seen})),
+                ("save_graph", json!({"runId":run,"draftSequence":seen,"graph":graph,"config":config})),
+                ("control", json!({"runId":run,"action":"stop","node":"task","executionId":writer})),
+            ]
+        } else {
+            vec![("control", json!({"runId":run,"action":"stop","executionId":writer}))]
+        };
+        for (command, body) in requests {
+            commands::lookup(command).unwrap().validate_request(&body, |_| Ok(())).unwrap();
+            let result = api_service(&primary, command, &body)
+                .and_then(|target| dispatch(&target, command, body.clone()));
+            assert_eq!(result.unwrap_err().code, ErrorCode::Conflict, "{command} {body}");
+            let replay = primary.runtime.lock().unwrap().store.load(&run).unwrap();
+            assert_eq!(replay.event_cursor(), seen, "{command} {body}");
+            assert_eq!(replay.executions[0].status, "running");
+            assert!(!replay.paused && !replay.stop_requested);
+        }
+        // Control: constructing the real owner *would* recover the lost writer.
+        let owner = service_for_run(&primary, &run, false).unwrap();
+        let runtime = owner.runtime.lock().unwrap();
+        assert!(runtime.state.event_cursor() > seen);
+        assert_eq!(runtime.state.executions[0].status, "failed");
+        assert!(runtime.state.paused);
     }
 }
 
@@ -896,7 +1004,7 @@ fn browser_poll_late_output_recomputes_run_and_node_recovery_hints() {
     {
         let mut runtime = service.runtime.lock().unwrap();
         runtime.state.run_id = Uuid::new_v4().to_string();
-        runtime.state.approved = true;
+        runtime.state.entry = crate::model::RunEntry::Compile { approved: true };
         runtime.state.phase = "needs_attention".into();
         runtime.state.graph.nodes.push(Node { isolated_workspace: None, id: "task".into(), task: "test".into() });
         runtime.state.nodes.insert("task".into(), NodeState {
@@ -1016,7 +1124,7 @@ fn http_receipts_prevent_repeated_writes_before_service_creation_and_expose_mach
     // A malformed target must never turn a revision into a fresh conversation.
     let (headers, invalid) = post("plan_goal_stream", json!({
         "goal":"revise", "config":{"repository":".", "model":"fake/model"},
-        "mode":"serial", "revisionRunId":[run]
+        "mode":"graph", "revisionRunId":[run]
     }), Some(&format!("{}:{time}:{}", receipts.epoch(), Uuid::new_v4())));
     assert!(headers.starts_with("HTTP/1.1 400"), "{invalid}");
     assert_eq!(invalid["errorInfo"]["code"], "INVALID_REQUEST");
@@ -1358,14 +1466,10 @@ fn ambient_hook_sidebar_includes_writers_without_granting_delivery_access() {
     let store = crate::store::Store::open(&data.path().join("events.sqlite")).unwrap();
     let create = |id: &str, path: &std::path::Path, goal: &str| {
         let mut state = Snapshot { run_id: id.into(), ..Default::default() };
-        store.append(&mut state, EventKind::Created {
-            goal: goal.into(),
-            graph: Graph {
-                nodes: vec![Node { isolated_workspace: None, id: "task".into(), task: goal.into() }],
-                edges: vec![],
-            },
+        store.append(&mut state, EventKind::DirectOpened {
+            goal: goal.into(), images: None, literal_slash: false,
+            origin: crate::model::DirectOrigin::Standalone,
             config: serde_json::from_value(json!({"repository":path,"model":"test/model"})).unwrap(),
-            planning_id: None, planning: None,
         }).unwrap();
         state
     };
@@ -1382,6 +1486,7 @@ fn ambient_hook_sidebar_includes_writers_without_granting_delivery_access() {
     create("new-direct", repo, &prompt);
     for _ in 0..2 {
         store.append(&mut existing, EventKind::NodeMessaged {
+            identity: None,
             node:"task".into(), instruction: prompt.clone(),
             images: None, queued: true, request_id: None, literal_slash: false,
         }).unwrap();
@@ -1487,24 +1592,8 @@ fn ambient_hook_http_validates_project_and_delivers_once_to_a_direct_conversatio
         let mut rt = service.runtime.lock().unwrap();
         let config: Config =
             serde_json::from_value(json!({"repository":repo, "model":"test/model"})).unwrap();
-        rt.create_with_goal(
-            "task".into(),
-            Graph {
-                nodes: vec![Node {
-                    isolated_workspace: None,
-                    id: "task".into(),
-                    task: "test".into(),
-                }],
-                edges: vec![],
-            },
-            config,
-        )
-        .unwrap();
-        rt.set_route("serial").unwrap();
-        rt.emit(EventKind::Approved {
-            base: "fixture".into(),
-        })
-        .unwrap();
+        rt.open_direct_fixture("test".into(), config, None).unwrap();
+        assert!(rt.state.execution_admitted() && !rt.state.approved());
         rt.state.run_id.clone()
     };
     let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").unwrap());

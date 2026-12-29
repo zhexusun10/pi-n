@@ -6,17 +6,18 @@ import { useSelectedNodeState } from "../src/components/views/workbench/useSelec
 import { canEditFollowUp, projectSerialTurns } from "../src/features/workbench/selectors/conversationProjection.ts";
 import { indexExecutionEvents } from "../src/services/executionIndex.ts";
 import { applySnapshotDelta, validateSnapshot } from "../src/services/snapshotDelta.ts";
-import { CompletedWithoutResultError } from "../src/services/apiErrors.ts";
+import { ApiRequestError, CompletedWithoutResultError } from "../src/services/apiErrors.ts";
 import { conversationApi } from "../src/services/backend/conversation.ts";
 import { conversationCursor, executionDestination } from "../src/features/conversation/domain/composerTarget.ts";
+import { deliverExecutionInput, executionSubmission } from "../src/features/conversation/application/executionDelivery.ts";
 import { openEditSession } from "../src/features/conversation/application/editSession.ts";
-import { beginSubmission, submissionId, type BodyEdit, type MessageEdit } from "../src/features/conversation/application/submission.ts";
+import { beginSubmission, commandSubmission, submissionId, type BodyEdit, type MessageEdit } from "../src/features/conversation/application/submission.ts";
 import { useConversationEdits } from "../src/hooks/useConversationEdits.ts";
 import { plannerHistoryMessage } from "../src/services/plannerUserTurns.ts";
 import { freshSegmentState } from "../src/services/planningSegments.ts";
 import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
 import { applyHydratedCardPatches, extractHydratedCardPatches } from "../src/services/cardHydration.ts";
-import { advanceCursor } from "./fixtures/wire-snapshot.ts";
+import { advanceCursor, directSnapshot, wireSnapshot } from "./fixtures/wire-snapshot.ts";
 import { runFixture } from "./fixtures/run-snapshot.ts";
 import { executionFixture } from "./fixtures/execution.ts";
 import { defaultConfig, emptySnapshot, type ImageAttachment } from "../src/types.ts";
@@ -32,13 +33,82 @@ const reservedCut = (request_id: string) => ({
 });
 const message = { id: "msg-initial-goal", parentId: null, role: "user" as const, text: "Original" };
 const observed = (cursor: number) => runFixture("run", cursor, { allow: ["editPlanner", "resume"] });
-const state = { ...emptySnapshot, ...observed(1), approved: true, phase: "completed" as const,
-  originalGoal: message.text, graph: { nodes: [{ id: "task", task: message.text }], edges: [] } };
+const directObserved = (cursor: number, paused = false) => runFixture("run", cursor, paused
+  ? { direct: "resume", canResume: true, allow: ["resume"] } : { direct: "none" });
+const task = { nodes: [{ id: "task", task: message.text }], edges: [] };
+const state = { ...directSnapshot("run"), ...directObserved(1), phase: "completed" as const,
+  originalGoal: message.text, graph: task,
+  nodes: { task: { status: "completed" as const, head: null, error: null, revision: 1, instruction: "", intervention: "start" as const } } };
+const compile = { ...wireSnapshot("run"), ...observed(1), approved: true, phase: "completed" as const,
+  originalGoal: message.text, graph: task };
+
+test("composer routes require the projected mode for the viewed role", () => {
+  const writer = executionFixture({ node: "merger", status: "failed" });
+  const view = { ...compile, nodes: { merger: { status: "failed" as const, revision: 1,
+    head: null, error: null, instruction: "", intervention: "start" as const } } };
+  assert.equal(executionDestination(view, "task", writer.node, writer)?.kind, "intervene");
+  assert.equal(executionDestination(view, "merger", writer.node, writer), null);
+  assert.equal(executionDestination(view, "merger", writer.node, { ...writer, composer: "continue" })?.kind, "continue");
+  const draining = { ...writer, composer: "blocked" as const, status: "running", completedAt: null };
+  assert.equal(executionDestination(view, "task", writer.node, draining), null);
+  assert.equal(executionDestination(view, "merger", writer.node, draining), null);
+});
+
+test("a Direct opening's live recovery action fences automatic continuation", () => {
+  for (const action of ["wait", "new", "reinvoke", "none", "resume"] as const) {
+    const view = { ...state, paused: true, phase: "paused" as const,
+      ...runFixture("run", 4, { direct: action, canResume: true, allow: ["resume"] }) };
+    const captured = conversationCursor(view, null);
+    assert.equal(captured.recoverySequence, 4);
+    assert.equal(captured.resume, action === "resume");
+  }
+});
+
+for (const timing of ["inline", "deferred"]) {
+  test(`idle Direct submissions retain the original branch and ${timing} plugin ticket across preparation`, async () => {
+    let view = state;
+    const capture = () => ({
+      cursor: conversationCursor(view, executionDestination(view, "task", "task", undefined)), follow() {},
+    });
+    const observed = capture().cursor;
+    const inline = timing === "inline" ? beginSubmission("send", {}, () => true, capture) : undefined;
+    view = { ...state, ...directObserved(2), events: [...state.events, {
+      type: "conversation_edited", sequence: 2, timestamp: 2, first_turn: true, target: "task",
+    }] };
+    const request = inline ?? beginSubmission("send", {}, () => true, capture, observed);
+    const opening = { ticket: "8bd0a26a-1a0c-4d54-ba35-3e0c520a2113", instance: "resident:one", goal: message.text };
+    const accepted = await request.dispatch(async submission => {
+      const input = commandSubmission(submission, opening, state.runId);
+      const destination = input.cursor?.destination;
+      assert.ok(destination?.kind === "intervene");
+      assert.equal(destination.target.branchSequence, 1);
+      assert.equal(view.eventCursor, 2);
+      const row = executionSubmission(message, destination, input.requestId);
+      const conflict = new ApiRequestError({
+        code: "CONFLICT", message: "Conversation branch changed", retryable: false, requestId: "http-receipt",
+      }, 409);
+      await assert.rejects(deliverExecutionInput({
+        control: async (action, fields) => {
+          assert.equal(action, "intervene");
+          assert.equal(fields.branchSequence, 1);
+          assert.equal(fields.executionId, undefined);
+          assert.equal(fields.commandInstance, opening.instance);
+          assert.equal(fields.requestId, opening.ticket);
+          throw conflict;
+        },
+        snapshotForRun: async () => assert.fail("no disconnected read"),
+      }, destination, row, input), error => error === conflict);
+      return false;
+    });
+    assert.equal(accepted, false);
+    await request.dispatch(() => assert.fail("do not refresh a refused branch"));
+  });
+}
 
 test("a history-only delta removes stale messages from the mounted node conversation", () => {
   const history = { retiredIds: [], prefixes: [], editSequences: [], removedInputSequences: [] };
-  const before = validateSnapshot({ ...state, ...runFixture("run", 1), planType: "graph", executionHistory: history, events: [
-    { type: "node_messaged", node: "task", sequence: 1, timestamp: 1, instruction: "retired" },
+  const before = validateSnapshot({ ...compile, ...runFixture("run", 1), executionHistory: history, events: [
+    { type: "node_messaged", queued: true, node: "task", sequence: 1, timestamp: 1, instruction: "retired" },
   ] });
   const after = applySnapshotDelta(before, "a", "b", {
     baseVersion: "a", version: "b", afterSequence: 1, events: [], removed: [],
@@ -69,6 +139,7 @@ function fixture(overrides: Partial<Options>) {
       setSelectedMergerId: () => { effects.push("merger"); },
       setSessionEntries: () => { effects.push("messages"); }, setGoal: () => { effects.push("goal"); },
       cancelEdit: () => { effects.push("cancel"); }, setError: error => { errors.push(error); },
+      startDirect: () => { effects.push("direct"); return { accepted: true, completion: Promise.resolve(true) }; },
       startPlanGoal: () => { effects.push("plan"); return { accepted: true, completion: Promise.resolve(true) }; },
       requireRepository: async () => { effects.push("repository"); },
       publishRunReceipt: snapshot => {
@@ -87,7 +158,7 @@ function fixture(overrides: Partial<Options>) {
     const view = overrides.state ?? state;
     const writer = view.mergers?.find(item => item.id === message.executionId);
     const destination = writer && edit.kind === "body"
-      ? executionDestination(view, indexExecutionEvents(view).stopped, "merger", writer.node, writer) : null;
+      ? executionDestination(view, "merger", writer.node, writer) : null;
     const cursor = edit.cursor ?? conversationCursor(view, destination);
     const session = edit.session ?? openEditSession(view, overrides.routeType ?? "serial", message, cursor.destination,
       overrides.effectiveMessages?.[0]?.id, edit.kind, edit.kind === "version" ? edit.index : undefined);
@@ -110,19 +181,19 @@ for (const reason of ["invalid repository", "running initial turn", "unavailable
 }
 
 test("a rejected fresh-Run preflight does not replace the initial turn or clear the editor", async () => {
-  const { actions, effects } = fixture({ state: { ...state, approved: false },
-    startPlanGoal: () => ({ accepted: false, completion: Promise.resolve(false) }) });
+  const { actions, effects } = fixture({ state: { ...emptySnapshot, originalGoal: message.text },
+    startDirect: () => ({ accepted: false, completion: Promise.resolve(false) }) });
   assert.equal(await actions.handleEditMessageSubmit(message, "Replacement", bodyEdit()), false);
   assert.deepEqual(effects, []);
 });
 
 for (const version of [undefined, 0]) {
   test(`Merger ${version === undefined ? "edit" : "version switch"} verifies the original request after a lost reply`, async t => {
-    const prior = executionFixture({ id: "prior", node: "merge:task", status: "failed" });
+    const prior = executionFixture({ id: "prior", node: "merge:task", status: "failed", composer: "continue" });
     const next = { ...prior, id: "fresh", status: "running" };
     const input = { ...message, id: "event-3", node: prior.node, executionId: prior.id, conversationKind: "merger" as const,
       steerRequestId: "old", versions: [{ id: "v1", text: "Retry", timestamp: 1 }] };
-    const graph = { ...state, planType: "graph" as const, phase: "needs_attention" as const, mergers: [prior] };
+    const graph = { ...compile, phase: "needs_attention" as const, mergers: [prior] };
     const requests: string[] = [];
     let scenario = "";
     t.mock.method(conversationApi, "control", async (action: string, fields: Record<string, string>) => {
@@ -157,7 +228,7 @@ test("Merger edits send only the images retained in the editor", async t => {
   const writer = executionFixture({ id: "running", node: "merger", status: "running", completedAt: null });
   const images: ImageAttachment[] = [{ type: "image", mimeType: "image/png", data: "AAAA" }];
   const input = { ...message, id: "event-3", node: writer.node, executionId: writer.id, images };
-  const graph = { ...state, planType: "graph" as const, phase: "merging" as const, mergers: [writer] };
+  const graph = { ...compile, phase: "merging" as const, mergers: [writer] };
   const control = t.mock.method(conversationApi, "control", async (_action: string, _fields: { images?: ImageAttachment[] }) => graph);
   const { actions } = fixture({ state: graph, routeType: "graph", sessionEntries: [message, input] });
   assert.equal(await actions.handleEditMessageSubmit(input, "Keep", bodyEdit()), true);
@@ -168,7 +239,7 @@ test("Merger edits send only the images retained in the editor", async t => {
 test("a lost live Merger edit response reports its scoped rejection and keeps the editor open", async t => {
   const writer = executionFixture({ id: "running", node: "merger", status: "running", completedAt: null });
   const input = { ...message, id: "event-3", node: writer.node, executionId: writer.id, conversationKind: "merger" as const };
-  const graph = { ...state, planType: "graph" as const, phase: "merging" as const, mergers: [writer] };
+  const graph = { ...compile, phase: "merging" as const, mergers: [writer] };
   const { actions, errors, effects } = fixture({ state: graph, routeType: "graph", sessionEntries: [message, input] });
   let requestId: string;
   t.mock.method(conversationApi, "control", async (action: string, fields: Record<string, string>) => {
@@ -188,7 +259,7 @@ test("a lost live Merger edit response reports its scoped rejection and keeps th
 test("Planner edits and version switches keep the selected turn's slash intent on replacement", async t => {
   const text = '/goal discuss this';
   const original = { ...message, text, versions: [{ id: 'v1', text, timestamp: 1 }] };
-  const graph = { ...state, planType: 'graph' as const, planningId: 'plan', originalGoal: text, graph: state.graph };
+  const graph = { ...compile, planningId: 'plan', originalGoal: text, graph: state.graph };
   let literal: boolean | undefined;
   t.mock.method(conversationApi, 'editPlanner', async ({ instruction, requestId }: { instruction: string; requestId: string }) => ({ ...graph, ...observed(3), plannerHistory: pendingHistory(3),
     events: [{ type: 'planner_conversation_edited', planner_cut: reservedCut(requestId), instruction, literal_slash: literal, sequence: 3, timestamp: 10, first_turn: true }] }));
@@ -204,7 +275,7 @@ test("Planner edits and version switches keep the selected turn's slash intent o
 });
 
 test("editing an untagged Planner extension row sends its original byte cursor after summary or card hydration", async t => {
-  const graph = { ...state, planType: "graph" as const, planningId: "later" };
+  const graph = { ...compile, planningId: "later" };
   const user = { role: "user", content: "Original", timestamp: 42 };
   const line = (row: object) => JSON.stringify(row);
   const opening = line({ type: "message_start", message: user });
@@ -251,7 +322,7 @@ test("editing an untagged Planner extension row sends its original byte cursor a
 });
 
 test("a missing or stale Planner edit receipt cannot roll back the conversation or launch the replacement", async t => {
-  const graph = { ...state, ...observed(3), planType: "graph" as const, planningId: "plan", events: [
+  const graph = { ...compile, ...observed(3), planningId: "plan", events: [
     { type: "planner_conversation_edited", sequence: 3, timestamp: 10, first_turn: true, instruction: "Replacement" },
   ] };
   t.mock.method(conversationApi, "editPlanner", async () => graph);
@@ -261,7 +332,7 @@ test("a missing or stale Planner edit receipt cannot roll back the conversation 
 });
 
 test("a newer poll claiming the accepted Planner edit wins over its delayed receipt", async t => {
-  const graph = { ...state, planType: "graph" as const, planningId: "plan" };
+  const graph = { ...compile, planningId: "plan" };
   t.mock.method(conversationApi, "editPlanner", async ({ requestId }: { requestId: string }) => ({
     ...graph, ...observed(3), plannerHistory: pendingHistory(3), events: [
       { type: "planner_conversation_edited", sequence: 3, timestamp: 10, first_turn: true, instruction: "Replacement", planner_cut: reservedCut(requestId) },
@@ -277,7 +348,8 @@ test("a newer poll claiming the accepted Planner edit wins over its delayed rece
 });
 
 test("an accepted branch updates its turn without waiting for a paused Run to resume", async t => {
-  const receipt = { ...state, paused: true, executions: [executionFixture({ id: "first" })] };
+  const receipt = { ...state, ...directObserved(1, true), paused: true, phase: "paused" as const,
+    executions: [executionFixture({ id: "first" })] };
   const resuming = Promise.withResolvers<void>(), gate = Promise.withResolvers<void>();
   t.mock.method(conversationApi, 'editNode', async () => receipt);
   const { actions, effects } = fixture({ state: receipt, resumeAcceptedConversation: async () => {
@@ -294,7 +366,7 @@ for (const fails of [false, true]) {
   test(`leaving a conversation retires a delayed edit preflight ${fails ? "failure" : "success"}`, async () => {
     const gate = Promise.withResolvers<void>();
     const generation = { current: 0 };
-    const { actions, errors, effects } = fixture({ routeType: "graph", state: { ...state, planningId: "plan" },
+    const { actions, errors, effects } = fixture({ routeType: "graph", state: { ...compile, planningId: "plan" },
       foregroundGeneration: generation, requireRepository: () => gate.promise });
     const edit = actions.handleEditMessageSubmit(message, "Replacement", bodyEdit());
     generation.current++;
@@ -308,11 +380,11 @@ for (const fails of [false, true]) {
 
 test("retrying the opening Direct message uses the accepted edit time and preserves the original version time", async t => {
   const original = { ...message, timestamp: 1000 };
-  const receipt = { ...state, executions: [executionFixture({ id: "first" })],
-    events: [{ sequence: 2, timestamp: 2000, type: "conversation_edited", target: "task", first_turn: true }] };
+  const receipt = { ...state, ...directObserved(2), executions: [executionFixture({ id: "first" })],
+    events: [...state.events, { sequence: 2, timestamp: 2000, type: "conversation_edited", target: "task", first_turn: true }] };
   t.mock.method(conversationApi, "editNode", async () => receipt);
   let entries = [original] as Options["sessionEntries"];
-  const { actions } = fixture({ state: { ...receipt, events: [] }, sessionEntries: entries,
+  const { actions } = fixture({ state: { ...state, executions: receipt.executions }, sessionEntries: entries,
     setSessionEntries: next => { entries = typeof next === "function" ? next(entries) : next; } });
   assert.equal(await actions.handleEditMessageSubmit(original, original.text, bodyEdit()), true);
   assert.equal(entries[0].timestamp, 2000);
@@ -322,17 +394,17 @@ test("retrying the opening Direct message uses the accepted edit time and preser
 test("Direct edits a stopped Run's unclaimed follow-up by sequence, not the previous Pi writer", async t => {
   const first = executionFixture({ id: "stopped", status: "failed" });
   const local = { ...message, id: "optimistic", runId: "run", node: "task", steerRequestId: "follow" };
-  const input = { sequence: 2, timestamp: 2, type: "invalidated", human: true, request_id: "follow",
+  const input = { sequence: 3, timestamp: 2, type: "invalidated", human: true, request_id: "follow",
     target: "task", nodes: ["task"], instruction: message.text };
   const node = { status: "dirty" as const, head: null, error: null, revision: 2, instruction: message.text,
-    pendingMessages: [{ sequence: 2, instruction: message.text }] };
-  const before: Options["state"] = { ...state, ...observed(2), planType: "serial", paused: true, phase: "paused",
-    nodes: { task: node }, executions: [first], events: [
-      { sequence: 1, timestamp: 1, type: "started", execution: first }, input,
+    pendingMessages: [{ sequence: 3, instruction: message.text }] };
+  const before: Options["state"] = { ...state, ...directObserved(3, true), planType: "serial", paused: true, phase: "paused",
+    nodes: { task: node }, executions: [first], events: [...state.events,
+      { sequence: 2, timestamp: 1, type: "started", execution: first }, input,
     ] };
-  const receipt: Options["state"] = { ...before, ...observed(3), nodes: { task: { ...node, instruction: "new",
-    pendingMessages: [{ sequence: 3, instruction: "new" }] } }, events: [...before.events,
-    { ...input, sequence: 3, timestamp: 3, instruction: "new", request_id: undefined, replaces_sequence: 2 },
+  const receipt: Options["state"] = { ...before, ...directObserved(4, true), nodes: { task: { ...node, instruction: "new",
+    pendingMessages: [{ sequence: 4, instruction: "new" }] } }, events: [...before.events,
+    { ...input, sequence: 4, timestamp: 3, instruction: "new", request_id: undefined, replaces_sequence: 3 },
   ] };
   const turns = (view: Options["state"], effectiveMessages = [message, local]) => projectSerialTurns({
     state: view, index: indexExecutionEvents(view), effectiveMessages,
@@ -344,22 +416,22 @@ test("Direct edits a stopped Run's unclaimed follow-up by sequence, not the prev
   const { actions, effects } = fixture({ state: before, sessionEntries: [message, local] });
   assert.equal(await actions.handleEditMessageSubmit(row, "new", bodyEdit()), true);
   assert.deepEqual(edit.mock.calls[0].arguments[0], {
-    runId: "run", branchSequence: 2, node: "task", pendingSequence: 2, oldText: message.text, instruction: "new", images: undefined,
+    runId: "run", branchSequence: 3, node: "task", pendingSequence: 3, oldText: message.text, instruction: "new", images: undefined,
   });
   assert.deepEqual(effects, ["run", "repository", "snapshot", "cancel", "resume"]);
   for (const rows of [turns(receipt), turns({ ...receipt, executionHistory: {
-    retiredIds: [], prefixes: [], editSequences: [], removedInputSequences: [2],
+    retiredIds: [], prefixes: [], editSequences: [], removedInputSequences: [3],
   } }, [])]) {
     assert.deepEqual(rows.map(turn => turn.userMessage.text), [message.text, "new"]);
-    assert.equal(rows[1].userMessage.pendingSequence, 3);
+    assert.equal(rows[1].userMessage.pendingSequence, 4);
     assert.equal(rows[1].userMessage.versions, undefined);
   }
   const batch = turns({ ...before, nodes: { task: { ...node, pendingMessages: [...node.pendingMessages,
-    { sequence: 3, instruction: "later" }] } } });
+    { sequence: 4, instruction: "later" }] } } });
   assert.equal(canEditFollowUp(batch[1].userMessage), false);
-  const claimed = turns({ ...receipt, nodes: { task: { ...node, pendingMessages: [] } },
+  const claimed = turns({ ...receipt, ...directObserved(5), nodes: { task: { ...node, pendingMessages: [] } },
     executions: [first, executionFixture({ id: "next" })], events: [...receipt.events,
-      { sequence: 4, timestamp: 4, type: "started", execution: { node: "task", id: "next" }, message_sequences: [3] }] });
+      { sequence: 5, timestamp: 4, type: "started", execution: { node: "task", id: "next" }, message_sequences: [4] }] });
   assert.equal(claimed[1].userMessage.pendingSequence, undefined);
   assert.equal(claimed[1].userMessage.executionId, "next");
 });
@@ -367,16 +439,16 @@ test("Direct edits a stopped Run's unclaimed follow-up by sequence, not the prev
 test("Direct same-text opening versions use the same executions before and after reload", async t => {
   const first = executionFixture({ id: "first" });
   const next = executionFixture({ id: "replacement", revision: 2, startedAt: 5, completedAt: 6 });
-  const before: Options["state"] = { ...state, planType: "serial", executions: [first], events: [
-    { sequence: 1, timestamp: 1, type: "started", execution: first },
+  const before: Options["state"] = { ...state, ...directObserved(2), executions: [first], events: [...state.events,
+    { sequence: 2, timestamp: 1, type: "started", execution: first },
   ] };
   // The edit commits before its replacement has an execution ID.
-  const receipt: Options["state"] = { ...before, supersededExecutionIds: [first.id], events: [...before.events,
-    { sequence: 2, timestamp: 3, type: "conversation_edited", target: "task", nodes: ["task"], first_turn: true,
-      from_execution_id: first.id, from_event_sequence: 1, old_instruction: message.text, instruction: message.text },
+  const receipt: Options["state"] = { ...before, ...directObserved(3), supersededExecutionIds: [first.id], events: [...before.events,
+    { sequence: 3, timestamp: 3, type: "conversation_edited", target: "task", nodes: ["task"], first_turn: true,
+      from_execution_id: first.id, from_event_sequence: 2, old_instruction: message.text, instruction: message.text },
   ] };
-  const after: Options["state"] = { ...receipt, ...observed(3), executions: [first, next], events: [...receipt.events,
-    { sequence: 3, timestamp: 5, type: "started", execution: next },
+  const after: Options["state"] = { ...receipt, ...directObserved(4), executions: [first, next], events: [...receipt.events,
+    { sequence: 4, timestamp: 5, type: "started", execution: next },
   ] };
   const edit = t.mock.method(conversationApi, "editNode", async (_input: Parameters<typeof conversationApi.editNode>[0]) => receipt);
   const files = [{ name: "notes.txt", type: "text/plain", size: 42 }];
@@ -454,7 +526,7 @@ test("switching an opening back to its image-only version replaces the cached ed
   const original = { id: "v1", text: "", executionId: "first", images, timestamp: 1 };
   const edited = { ...message, versions: [original, { id: "v2", text: message.text, timestamp: 2 }], currentVersionIndex: 1 };
   const prior = { ...state, executions: [executionFixture({ id: "first" })] };
-  const receipt = { ...prior, events: [{ sequence: 3, timestamp: 3, type: "conversation_edited", target: "task",
+  const receipt = { ...prior, ...directObserved(3), events: [...prior.events, { sequence: 3, timestamp: 3, type: "conversation_edited", target: "task",
     first_turn: true, instruction: "", images, selected_version: 0 }] };
   t.mock.method(conversationApi, "editNode", async () => receipt);
   let entries: Options["sessionEntries"] = [edited];
@@ -483,36 +555,36 @@ test("unchanged text retries with original, added or removed images", async () =
   const pastedImage: ImageAttachment = { type: "image", mimeType: "image/png", data: "BBBB", name: "pasted.png" };
   const messageWithImage = { ...message, images: [existingImage] };
   const submitted: Array<ImageAttachment[] | undefined> = [];
-  const unapprovedState = { ...emptySnapshot, originalGoal: message.text };
+  const localDraft = { ...emptySnapshot, originalGoal: message.text };
 
   const { actions, effects } = fixture({
-    state: unapprovedState,
+    state: localDraft,
     sessionEntries: [messageWithImage],
     effectiveMessages: [messageWithImage],
-    startPlanGoal: ({ options }) => {
+    startDirect: ({ options }) => {
       submitted.push(options.images);
-      effects.push("plan");
+      effects.push("direct");
       return { accepted: true, completion: Promise.resolve(true) };
     },
   });
 
   await actions.handleEditMessageSubmit(messageWithImage, messageWithImage.text, bodyEdit([existingImage]));
   assert.deepEqual(submitted, [[existingImage]]);
-  assert.deepEqual(effects, ["plan", "cancel"]);
+  assert.deepEqual(effects, ["direct", "cancel"]);
 
   // Unchanged text + added pasted image submits both images.
   submitted.length = 0;
   effects.length = 0;
   await actions.handleEditMessageSubmit(messageWithImage, messageWithImage.text, bodyEdit([existingImage, pastedImage]));
   assert.deepEqual(submitted, [[existingImage, pastedImage]]);
-  assert.ok(effects.includes("plan"));
+  assert.ok(effects.includes("direct"));
 
   // Unchanged text + removed all images submits undefined images.
   submitted.length = 0;
   effects.length = 0;
   await actions.handleEditMessageSubmit(messageWithImage, messageWithImage.text, bodyEdit([]));
   assert.deepEqual(submitted, [undefined]);
-  assert.ok(effects.includes("plan"));
+  assert.ok(effects.includes("direct"));
 });
 
 test("revoked Run permissions cannot authorize send or edit after a newer view appears", async () => {
@@ -533,7 +605,7 @@ test("revoked Run permissions cannot authorize send or edit after a newer view a
 for (const kind of ["send", "edit"] as const) {
   test(`${kind} captures the operation and reader before preparation, and dispatches only once`, async () => {
     const writer = { runId: state.runId, node: "task", executionId: "original" };
-    let viewed = conversationCursor({ ...state, ...observed(4), events: [{ type: "started", sequence: 4, timestamp: 4 }] },
+    let viewed = conversationCursor({ ...state, ...directObserved(4), events: [...state.events, { type: "started", sequence: 4, timestamp: 4 }] },
       { kind: "steer", role: "task", target: writer });
     let active = true, scroll = 0, follows = 0;
     const capture = () => {
@@ -543,7 +615,7 @@ for (const kind of ["send", "edit"] as const) {
     const submit = () => beginSubmission(kind, { text: "same" }, () => active, capture);
     const pending = submit();
     scroll++;
-    viewed = conversationCursor({ ...state, ...observed(5), events: [{ type: "paused", sequence: 5, timestamp: 5 }] }, null);
+    viewed = conversationCursor({ ...state, ...directObserved(5), events: [...state.events, { type: "paused", sequence: 5, timestamp: 5 }] }, null);
     const ids = new Set<string>();
     assert.equal(await pending.dispatch(({ requestId, cursor }) => {
       ids.add(requestId);
@@ -581,7 +653,7 @@ for (const route of ["direct", "node", "planner", "merger"] as const) {
     const images: ImageAttachment[] = [{ type: "image", data: "AQ==", mimeType: "image/png" }];
     const row = { ...message, id: "follow", text: `Old ${file} text`, images,
       ...route === "planner" ? {} : { executionId: writer.id, node: writer.node } };
-    const snapshot = { ...state, planningId: "plan", executions: route === "merger" ? [] : [writer],
+    const snapshot = { ...(route === "direct" ? state : { ...compile, planningId: "plan" }), executions: route === "merger" ? [] : [writer],
       mergers: route === "merger" ? [writer] : [] };
     const calls: { text: string; images?: ImageAttachment[] }[] = [];
     t.mock.method(conversationApi, "editNode", async (request: { instruction: string; images?: ImageAttachment[] }) => {
@@ -609,17 +681,17 @@ for (const route of ["direct", "node", "planner", "merger"] as const) {
 
 for (const phase of ["running", "stopping"]) {
   test(`a delayed Merger edit cannot continue a ${phase} writer that failed during conversion`, async t => {
-    const writer = executionFixture({ node: "merger", status: "running", completedAt: null });
+    const writer = executionFixture({ node: "merger", status: "running", completedAt: null, composer: phase === "running" ? "steer" : "blocked" });
     const row = { ...message, id: "follow", node: writer.node, executionId: writer.id };
-    const before = { ...state, mergers: [writer], events: phase === "running" ? [] : [
+    const before = { ...compile, mergers: [writer], events: phase === "running" ? [] : [
       { type: "execution_stop_requested", sequence: 1, timestamp: 1, execution_ids: [writer.id] },
     ] };
-    const destination = executionDestination(before, indexExecutionEvents(before).stopped, "merger", writer.node, writer);
+    const destination = executionDestination(before, "merger", writer.node, writer);
     assert.equal(destination?.kind, phase === "running" ? "steer" : undefined);
     const cursor = conversationCursor(before, destination);
     const send = t.mock.method(conversationApi, "control", async () => state);
     const { actions, errors } = fixture({ routeType: "graph",
-      state: { ...before, mergers: [{ ...writer, status: "failed", completedAt: 2 }] } });
+      state: { ...before, mergers: [{ ...writer, status: "failed", completedAt: 2, composer: "continue" }] } });
     assert.equal(await actions.handleEditMessageSubmit(row, "Edited", { ...bodyEdit(), cursor }), false);
     assert.equal(send.mock.callCount(), 0);
     assert.equal(errors.length, 1);
@@ -630,12 +702,12 @@ for (const route of ["Direct", "Planner"] as const) {
   test(`an opening edit cannot overwrite a newer same-text ${route} branch during image conversion`, async t => {
     const first = executionFixture();
     const planner = route === "Planner";
-    const opened = { ...state, executions: planner ? [] : [first], planningId: planner ? "plan" : undefined };
+    const opened = planner ? { ...compile, planningId: "plan" } : { ...state, executions: [first] };
     const cursor = conversationCursor(opened, planner ? { kind: "revision", target: { runId: state.runId } }
-      : { kind: "intervene", target: { runId: state.runId, node: first.node } });
+      : { kind: "intervene", target: { runId: state.runId, node: first.node, branchSequence: opened.eventCursor } });
     const session = openEditSession(opened, planner ? "graph" : "serial", message, cursor.destination);
-    const snapshot = { ...state, ...observed(2), executions: planner ? [] : [first], planningId: planner ? "new" : undefined,
-      events: [{ type: planner ? "planner_conversation_edited" : "conversation_edited", first_turn: true,
+    const snapshot = { ...opened, ...(planner ? { ...observed(2), planningId: "new" } : directObserved(2)),
+      events: [...opened.events, { type: planner ? "planner_conversation_edited" : "conversation_edited", first_turn: true,
         ...(planner ? { planner_cut: reservedCut("other") } : { retained_steer_sequences: [] }),
         sequence: 2, timestamp: 2, old_instruction: message.text, instruction: message.text,
         target: planner ? undefined : first.node }] };
@@ -650,16 +722,17 @@ for (const route of ["Direct", "Planner"] as const) {
   test(`a ${route} edit sends the observed branch sequence across unrelated updates`, async t => {
     const planner = route === "Planner";
     const first = executionFixture();
-    const before = { ...state, ...observed(4), events: [{ sequence: 4, timestamp: 4, type: "created" }] };
+    const before = { ...(planner ? { ...compile, ...observed(4) } : { ...state, ...directObserved(4) }),
+      events: [{ sequence: 4, timestamp: 4, type: planner ? "created" : "direct_opened" }] };
     const cursor = conversationCursor(before, null);
     const session = openEditSession({ ...before, executions: planner ? [] : [first], planningId: planner ? "new" : undefined },
       planner ? "graph" : "serial", message, cursor.destination);
-    const snapshot = { ...before, ...observed(5), executions: planner ? [] : [first], planningId: planner ? "new" : undefined,
+    const snapshot = { ...before, ...(planner ? observed(5) : directObserved(5)), executions: planner ? [] : [first], planningId: planner ? "new" : undefined,
       events: [...before.events, { type: "paused", sequence: 5, timestamp: 5 }] };
     const calls: number[] = [];
     t.mock.method(conversationApi, planner ? "editPlanner" : "editNode", async ({ branchSequence, requestId }: { branchSequence: number; requestId?: string }) => {
       calls.push(branchSequence);
-      return { ...snapshot, ...observed(6), plannerHistory: pendingHistory(6), events: [...snapshot.events, {
+      return { ...snapshot, ...(planner ? { ...observed(6), plannerHistory: pendingHistory(6) } : directObserved(6)), events: [...snapshot.events, {
         ...(planner ? { planner_cut: reservedCut(requestId!) } : { retained_steer_sequences: [] }),
         type: planner ? "planner_conversation_edited" : "conversation_edited",
         first_turn: true, sequence: 6, timestamp: 6, instruction: "Edited", target: planner ? undefined : first.node,
@@ -683,14 +756,15 @@ for (const route of ["Direct", "Planner", "Node", "Merger"] as const) {
     const row = { ...message, text: original, images, id: serial ? message.id : "same-row",
       ...(planner ? { plannerSource: { planningId: "original-plan", userTurnOffset: 123 } }
         : !serial ? { node: writer.node, executionId: writer.id, userTurnOffset: 123 } : {}) };
-    const before: Options["state"] = { ...state, ...observed(3), planType: mode, planningId: planner ? "original-plan" : undefined,
-      events: [{ type: "created", sequence: 3, timestamp: 3 }], originalGoal: original,
+    const before: Options["state"] = { ...(serial ? { ...state, ...directObserved(3) } : { ...compile, ...observed(3) }), planType: mode, planningId: planner ? "original-plan" : undefined,
+      events: [{ type: serial ? "direct_opened" : "created", sequence: 3, timestamp: 3 }], originalGoal: original,
       executions: merger || planner ? [] : [writer], mergers: merger ? [writer] : [] };
-    const destination = merger ? executionDestination(before, new Set(), "merger", writer.node, writer) : null;
+    const destination = merger ? executionDestination(before, "merger", writer.node, writer) : null;
     const session = openEditSession(before, mode, row, destination);
     const replacement = { ...row, text: "Newer ⬇", images: [{ ...images[0], data: "Ag==" }],
       executionId: "another", userTurnOffset: 789, plannerSource: { planningId: "another-plan", userTurnOffset: 789 } };
-    const current = { ...before, ...observed(4), paused: true, originalGoal: replacement.text, planningId: planner ? "another-plan" : undefined,
+    const current = { ...before, ...(serial ? directObserved(4, true) : observed(4)), paused: true, phase: "paused" as const,
+      originalGoal: replacement.text, planningId: planner ? "another-plan" : undefined,
       events: [...before.events, { type: "paused", sequence: 4, timestamp: 4 }],
       executions: serial || route === "Node" ? [{ ...writer, id: "another" }] : [] };
     const cursor = conversationCursor(current, destination);
@@ -711,7 +785,8 @@ for (const route of ["Direct", "Planner", "Node", "Merger"] as const) {
     });
     const recoveries: number[] = [], plans: (ImageAttachment[] | undefined)[] = [];
     const { actions } = fixture({ state: current, routeType: mode,
-      resumeAcceptedConversation: async (receipt, _generation, target) => {
+      resumeAcceptedConversation: async (receipt, _generation, target, authorized) => {
+        assert.equal(authorized, true, "the observed Save view authorized recovery");
         recoveries.push(target.recoverySequence);
         return receipt;
       },
@@ -774,12 +849,12 @@ test("a reopened identical Run does not inherit the old Save or the old editor",
 });
 
 test("a Merger editor cannot follow a replacement writer with the same continuation mode", async t => {
-  const prior = executionFixture({ id: "original", node: "merger", status: "failed" });
+  const prior = executionFixture({ id: "original", node: "merger", status: "failed", composer: "continue" });
   const later = { ...prior, id: "later" };
-  const view = { ...state, mergers: [prior, later] };
+  const view = { ...compile, mergers: [prior, later] };
   const row = { ...message, id: "input", node: "merger", executionId: prior.id };
-  const session = openEditSession(view, "graph", row, executionDestination(view, new Set(), "merger", prior.node, prior));
-  const cursor = conversationCursor(view, executionDestination(view, new Set(), "merger", later.node, later));
+  const session = openEditSession(view, "graph", row, executionDestination(view, "merger", prior.node, prior));
+  const cursor = conversationCursor(view, executionDestination(view, "merger", later.node, later));
   const send = t.mock.method(conversationApi, "control", async () => view);
   const { actions } = fixture({ state: view, routeType: "graph" });
   assert.equal(await actions.handleEditMessageSubmit(row, "Continue", { ...bodyEdit(), session, cursor }), false);
@@ -791,7 +866,7 @@ for (const text of ["", "/goal edited"]) {
   test(`a restored Planner edit can start only its saved ${text ? "text" : "image-only"} replacement`, async t => {
     const receipt = { type: "planner_conversation_edited", sequence: 3, timestamp: 4, planner_cut: reservedCut("request"),
       instruction: text, first_turn: true, literal_slash: true };
-    const graph = { ...state, ...observed(3), planType: "graph" as const, planningId: "old", events: [receipt] };
+    const graph = { ...compile, ...observed(3), planningId: "old", events: [receipt] };
     const { actions, effects } = fixture({ routeType: "graph", state: { ...graph, plannerHistory: pendingHistory(3) },
       startPlanGoal: ({ goal, options, target }) => {
         assert.equal(goal, text);
@@ -818,7 +893,7 @@ for (const text of ["", "/goal edited"]) {
 }
 
 test("a replayed projection cannot start a later identical Planner edit", async t => {
-  const graph = { ...state, planType: "graph" as const, planningId: "old" };
+  const graph = { ...compile, planningId: "old" };
   t.mock.method(conversationApi, "editPlanner", async () => ({
     ...graph, ...observed(4), plannerHistory: pendingHistory(4), events: [
       { sequence: 4, timestamp: 4, type: "planner_conversation_edited", planner_cut: reservedCut("another"), instruction: "Same" },

@@ -19,22 +19,7 @@ fn source() -> (tempfile::TempDir, Runtime, PathBuf) {
     fs::create_dir(&repo).unwrap();
     let mut runtime = Runtime::open(&temp.path().join("data")).unwrap();
     let config = serde_json::from_value(json!({"repository":repo, "model":"test/model"})).unwrap();
-    runtime
-        .create_with_goal(
-            "Opening".into(),
-            Graph {
-                nodes: vec![Node {
-                    isolated_workspace: None,
-                    id: "task".into(),
-                    task: "Opening".into(),
-                }],
-                edges: vec![],
-            },
-            config,
-        )
-        .unwrap();
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    runtime.open_direct_fixture("Opening".into(), config, None).unwrap();
     let execution = runtime.jobs().unwrap().remove(0).execution;
     runtime
         .emit(EventKind::ConversationRenamed {
@@ -90,6 +75,12 @@ fn compile_transfer_keeps_the_selected_history_without_importing_a_worker() {
         .save_default_config(&Config {
             model: "other/model".into(),
             isolated_workspaces_enabled: true,
+            feedback_enabled: true,
+            auto_approve: true,
+            post_task_review: true,
+            role_models: [("planner".into(), RoleModelConfig {
+                model: "other/planner".into(), thinking_level: Some("high".into()),
+            })].into(),
             ..config.clone()
         })
         .unwrap();
@@ -109,6 +100,10 @@ fn compile_transfer_keeps_the_selected_history_without_importing_a_worker() {
     assert!(response["planningId"].is_null());
     assert_eq!(response["config"]["model"], config.model);
     assert_eq!(response["config"]["isolatedWorkspacesEnabled"], true);
+    assert_eq!(response["config"]["feedbackEnabled"], true);
+    assert_eq!(response["config"]["autoApprove"], true);
+    assert_eq!(response["config"]["postTaskReview"], true);
+    assert_eq!(response["config"]["roleModels"]["planner"]["model"], "other/planner");
     let branch = response["events"].as_array().unwrap().last().unwrap();
     let output = reply("a1", "u1", 10, "same");
     assert_eq!(branch["planner_history_bytes"], output.len());
@@ -347,7 +342,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
 #[test]
 fn compile_rejects_sidebar_and_reply_branches() {
     let (_temp, mut runtime, _) = source();
-    runtime.state.plan_type = Some("graph".into());
+    runtime.state.entry = crate::model::RunEntry::Compile { approved: runtime.state.approved() };
     let point = Checkpoint {
         execution_id: Some(runtime.state.executions[0].id.clone()),
         timestamp: Some(10),
@@ -375,9 +370,11 @@ fn checkpoint_import_replays_only_the_selected_path_and_resumes_independently() 
     assert_eq!(child.state.title.as_deref(), Some("(2) My title"));
     assert_eq!(child.state.original_goal, "Opening");
     assert_eq!(child.state.phase, "completed");
-    assert!(child.is_serial() && child.state.approved);
+    assert!(child.is_serial() && child.state.execution_admitted() && !child.state.approved());
     assert!(child.state.events.iter().any(|e| matches!(&e.kind,
-        EventKind::Routed {images:Some(images), ..} if images[0].data == "AAAA")));
+        EventKind::DirectOpened { origin: crate::model::DirectOrigin::Imported, images: Some(images), .. }
+            if images[0].data == "AAAA")));
+    assert!(!child.state.events.iter().any(|event| event.kind.compile_only()));
     let execution = child.state.executions[0].clone();
     let page = runtime
         .store
@@ -445,7 +442,8 @@ fn direct_custom_opening_keeps_the_first_typed_followup_in_branch_history() {
         assert!(log.content.contains("Follow-up"), "{mode}: {}", log.content);
         assert!(!log.content.contains("private opening"));
         assert!(opening_timestamp.is_none());
-        assert!(!fork.events.iter().any(|e| matches!(e.kind, EventKind::Routed { images: Some(_), .. })));
+        assert!(!fork.events.iter().any(|e| matches!(e.kind,
+            EventKind::Routed { images: Some(_), .. } | EventKind::DirectOpened { images: Some(_), .. })));
     }
 }
 

@@ -280,7 +280,12 @@ test('steps preserve arguments/environment/cwd and stop at the first failure', t
 
 test('the TypeScript runner needs Pi sources only for Pi imports', t => {
   const cwd = fixture(t);
-  for (const file of ['node-ts.mjs', 'ts-resolver-enhanced.ts']) {
+  // The local resolver imports the installed output binding, even without
+  // a Pi checkout. Exercise its real dependency graph in the isolated tree.
+  mkdirSync(join(cwd, 'engine'));
+  copyFileSync(join(root, 'engine/pi-lock.json'), join(cwd, 'engine/pi-lock.json'));
+  for (const file of ['node-ts.mjs', 'ts-resolver-enhanced.ts', 'pi-baseline.mjs',
+    'cargo.mjs', 'pi-dependencies.mjs', 'model-data-manifest.mjs']) {
     copyFileSync(join(root, 'scripts', file), join(cwd, 'scripts', file));
   }
   writeFileSync(join(cwd, 'package.json'), JSON.stringify({ type: 'module' }));

@@ -102,7 +102,7 @@ export function usePlannerConversationState({
   // A run owns one Planner conversation, although each planning attempt has
   // its own durable output log. Replay every recorded turn after a reload —
   // including aborted revision turns — excluding turns still live-streaming.
-  const savedPlannerIds = useMemo(() => plannerHistoryIds({
+  const savedPlannerIds = useMemo(() => routeType === "serial" ? [] : plannerHistoryIds({
     branch,
     events: state.events,
     savedPlannerId,

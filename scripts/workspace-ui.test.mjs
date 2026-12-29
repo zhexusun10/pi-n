@@ -81,7 +81,8 @@ for (const reducedMotion of ["reduce", "no-preference"]) test(`workspace card Lo
   const empty = homeFixture();
 
   const runs = ["serial", "graph"].map(planType => ({
-    ...empty, config, ...settledFixture(planType, 1), originalGoal: planType, planType, phase: "completed",
+    ...empty, config, ...settledFixture(planType, 2), originalGoal: planType, planType, phase: "completed",
+    ...(planType === "graph" && { approved: true }),
     graph: { nodes: [{ id: "task", task: "Test" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, instruction: "" } },
   }));
@@ -1038,6 +1039,7 @@ test("workspace isolation, accessible home and delayed planning ownership", { ti
     await page.locator(".landing-screen").waitFor();
     await page.waitForFunction(() => !document.querySelector(".chat-messages-stream"));
     assert.equal(await page.locator(".run-item.chosen").count(), 0);
+    await page.getByRole("button", { name: "Compile", exact: true }).click();
     await page.locator(".landing-screen textarea").fill("Detached Alpha conversation");
     await page.locator(".landing-screen textarea").press("Enter");
     await page.waitForFunction(() => !!document.querySelector('.run-item[data-run-id^="pending-"]'));
@@ -1220,7 +1222,7 @@ test("desktop allows selecting Compile but rejects sending without clearing the 
     await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
-      if (command === "plan_goal_stream" || command === "write_workspace_attachment") sent.push(body);
+      if (["start_direct", "plan_goal_stream", "write_workspace_attachment"].includes(command)) sent.push(body);
       const responses = {
         bootstrap: { config, snapshot, conversations: [], repositoryInfo: project, dataPath: "/mock/.pi-n" },
         pick_repository: { supported: true, repository: desktop },
@@ -1260,10 +1262,10 @@ test("desktop allows selecting Compile but rejects sending without clearing the 
     await blocked();
     await page.locator(".landing-screen").getByRole("button", { name: "Direct", exact: true }).click();
     await composer.fill("Work directly on the desktop");
-    const request = page.waitForRequest("**/api/plan_goal_stream");
+    const request = page.waitForRequest("**/api/start_direct");
     await composer.press("Enter");
     const submitted = (await request).postDataJSON();
-    assert.equal(submitted.mode, "serial");
+    assert.equal(submitted.mode, undefined);
     assert.equal(submitted.config.repository, desktop.path);
   } finally { await context.close(); }
 });

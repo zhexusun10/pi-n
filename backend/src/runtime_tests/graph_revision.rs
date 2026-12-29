@@ -32,7 +32,7 @@ fn source_execution_alias_is_recognized() {
         run_id: "run".into(),
         ..Default::default()
     };
-    state.plan_type = Some("graph".into());
+    state.lifecycle = crate::model::RunState::fixture("running", true);
     state.config = Some(
         serde_json::from_value(serde_json::json!({
             "repository": source.to_string_lossy(), "model": "test/model"
@@ -263,7 +263,7 @@ fn planner_revision_keeps_approval_and_unaffected_node_results() {
     runtime.revise_graph(revised, planning).unwrap();
     assert_eq!(runtime.state.run_id, run_id);
     assert_eq!(runtime.state.base, base);
-    assert!(runtime.state.approved);
+    assert!(runtime.state.approved());
     assert_eq!(runtime.state.nodes["keep"].status, "completed");
     assert_eq!(runtime.state.nodes["keep"].head, keep_head);
     assert_eq!(runtime.state.nodes["change"].status, "dirty");
@@ -727,13 +727,6 @@ fn set_route_skips_duplicate_routed_and_unchanged_revise_graph_omits_graph_paylo
     workspace::git(&repo, &["add", "."]).unwrap();
     workspace::git(&repo, &["commit", "-qm", "init"]).unwrap();
     let mut runtime = Runtime::open(temp.path()).unwrap();
-    runtime.state.run_id = Uuid::new_v4().to_string();
-    runtime
-        .emit(EventKind::Routed {
-            plan_type: "graph".into(),
-            images: None,
-        })
-        .unwrap();
     let cfg: Config = serde_json::from_value(serde_json::json!({
         "repository": repo,
         "model": "test",
@@ -743,6 +736,7 @@ fn set_route_skips_duplicate_routed_and_unchanged_revise_graph_omits_graph_paylo
     runtime
         .create_with_planning(String::new(), single(), cfg, None, None)
         .unwrap();
+    runtime.set_route("graph").unwrap();
     // Already routed to "graph" with no images: second set_route is a no-op.
     runtime.set_route("graph").unwrap();
     let routed_count = runtime

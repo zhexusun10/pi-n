@@ -121,7 +121,7 @@ impl<'a> PlannerTools<'a> {
         if runtime.state.run_id != self.lifecycle.owner {
             return Err(ApiError::conflict("Run changed before Planner launch"));
         }
-        if runtime.state.approved
+        if runtime.state.approved()
             && runtime.state.planner_workspaces()
             && (!continuing || runtime.state.preview_graph.is_some())
         {

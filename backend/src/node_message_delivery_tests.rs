@@ -14,6 +14,7 @@ fn node_message_delivery_batches_only_marked_rpc_rows_before_the_terminal_barrie
             sequence: (i + 1) as i64,
             timestamp: 1,
             kind: EventKind::Steered {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                 execution_id: "same".into(),
                 node: "task".into(),
                 instruction: "same".into(),
@@ -232,8 +233,8 @@ fn node_message_delivery_waiting_input_only_queues_even_during_planning() {
     assert_eq!(replay.events.len(), dispatched_count);
     assert!(replay.paused);
     assert!(replay.nodes["task"].pending_messages.is_empty());
-    // A retry can switch from passive input to interrupt once dispatch is visible.
-    // Resolve both replays and conflicts before trying to abort the live turn.
+    // Started is proof of the dispatch, not permission to turn a passive
+    // submission into a different action after the worker has claimed it.
     let interrupt = |text: &str, execution: &str| {
         control_with_request_id(
             "interrupt_steer".into(),
@@ -246,15 +247,32 @@ fn node_message_delivery_waiting_input_only_queues_even_during_planning() {
             &service,
         )
     };
-    assert_eq!(
-        interrupt("extra input", &replay.executions[0].id).unwrap().events.len(),
-        dispatched_count
-    );
+    assert_eq!(interrupt("extra input", &replay.executions[0].id).unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(service.runtime.lock().unwrap().state.events.len(), dispatched_count);
     assert!(interrupt("extra input", "unrelated-attempt").is_err());
     assert!(interrupt("changed payload", &replay.executions[0].id)
         .unwrap_err()
         .message
         .contains("already used"));
+    let at_claim = |execution: &str| {
+        control_with_request_id(
+            "intervene".into(), Some("task".into()), Some("extra input".into()), Some(run_id.clone()),
+            Some(execution.to_owned()), None, Some(id.clone()), &service,
+        )
+    };
+    let first = &replay.executions[0];
+    assert_eq!(at_claim(&first.id).unwrap().events.len(), dispatched_count);
+    let (later, after) = {
+        let mut rt = service.runtime.lock().unwrap();
+        rt.finish(first, Err("failed before creating Pi session".into())).unwrap();
+        rt.resume_node("task").unwrap();
+        let attempt = rt.jobs().unwrap().remove(0).execution;
+        assert_ne!(attempt.id, first.id);
+        (attempt.id, rt.state.event_cursor())
+    };
+    assert_eq!(at_claim(&later).unwrap_err().code, ErrorCode::Conflict);
+    assert_eq!(at_claim(&first.id).unwrap().event_cursor(), after);
+    assert_eq!(service.runtime.lock().unwrap().store.load(&run_id).unwrap().event_cursor(), after);
     assert!(!service.driving.load(Ordering::SeqCst));
     assert_eq!(*service.drive_signal.0.lock().unwrap(), 0);
 }
@@ -509,13 +527,12 @@ sys.stdin.read()
             })
             .unwrap();
         Uuid::parse_str(&request_id).unwrap();
-        // An HTTP retry of Alt+S must neither abort again nor enqueue twice.
-        let retried = control_with_request_id(
-            "interrupt_steer".into(),
+        let retry = |action: &str, target| control_with_request_id(
+            action.into(),
             Some("task".into()),
             Some(text.into()),
             Some(run_id.clone()),
-            Some(execution_id.clone()),
+            target,
             Some(vec![crate::model::ImageAttachment {
                 r#type: "image".into(),
                 mime_type: "image/png".into(),
@@ -523,10 +540,17 @@ sys.stdin.read()
                 name: None,
                 original_path: None,
             }]),
-            Some(request_id),
+            Some(request_id.clone()),
             &service,
-        )
-        .unwrap();
+        );
+        // Changing the action cannot abort a worker even if the message
+        // already went to that exact execution through a passive request.
+        assert_eq!(retry("interrupt_steer", Some(execution_id.clone())).unwrap_err().code, ErrorCode::Conflict);
+        let retried = if index == 0 {
+            retry("intervene", None)
+        } else {
+            retry("steer", Some(execution_id.clone()))
+        }.unwrap();
         assert_eq!(
             retried
                 .events
@@ -767,14 +791,23 @@ for line in sys.stdin:
         for action in ["interrupt_steer", "interrupt_steer", "steer"] {
             refused["action"] = json!(action);
             let error = dispatch(&service, "control", refused.clone()).unwrap_err();
-            assert_eq!(error.message, "abort refused");
+            assert_eq!(error.code, ErrorCode::Conflict);
+            if action == "interrupt_steer" {
+                assert_eq!(error.message, "abort refused");
+            } else {
+                assert!(error.message.contains("already used"));
+            }
         }
         let mut ordinary = request.clone();
         ordinary["action"] = json!("steer");
         ordinary["requestId"] = json!(Uuid::new_v4());
         for action in ["steer", "steer", "interrupt_steer"] {
             ordinary["action"] = json!(action);
-            post(ordinary.clone());
+            if action == "steer" {
+                post(ordinary.clone());
+            } else {
+                assert_eq!(dispatch(&service, "control", ordinary.clone()).unwrap_err().code, ErrorCode::Conflict);
+            }
         }
         thread::scope(|s| {
             let first = s.spawn(|| post(request.clone()));
@@ -793,10 +826,18 @@ for line in sys.stdin:
                 if action == "intervene" {
                     body.as_object_mut().unwrap().remove("executionId");
                 }
-                s.spawn(move || post(body))
+                let service = &service;
+                s.spawn(move || {
+                    let result = dispatch(service, "control", body);
+                    if action == "interrupt_steer" {
+                        result.unwrap();
+                    } else {
+                        assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
+                    }
+                })
             });
             let deadline = std::time::Instant::now() + TIMEOUT;
-            // Observer, interrupt, conflicting retry and all equivalent retries.
+            // Observer, interrupt, conflicting retry and all queued contenders.
             while Arc::strong_count(&gate) < 3 + retries.len() {
                 assert!(std::time::Instant::now() < deadline, "retry bypassed the gate");
                 thread::sleep(Duration::from_millis(1));
@@ -863,6 +904,11 @@ for line in sys.stdin:
         let merger = {
             let mut rt = service.runtime.lock().unwrap();
             rt.emit(EventKind::Steered {
+                identity: crate::model::InputIdentity {
+                    execution_id: Some(task.id.clone()),
+                    literal_slash: true,
+                    ..crate::model::InputIdentity::fixture(crate::model::InputAction::InterruptSteer)
+                },
                 node: task.node.clone(), execution_id: task.id.clone(),
                 instruction: "/literal".into(), images: None,
                 request_id: a["requestId"].as_str().unwrap().into(),
@@ -878,7 +924,11 @@ for line in sys.stdin:
         for action in ["intervene", "steer", "interrupt_steer"] {
             let mut retry = a.clone();
             retry["action"] = json!(action);
-            post(retry.clone()).unwrap();
+            if action == "interrupt_steer" {
+                post(retry.clone()).unwrap();
+            } else {
+                assert_eq!(post(retry.clone()).unwrap_err().code, ErrorCode::Conflict);
+            }
             for (key, different) in [
                 ("executionId", json!(b)), ("executionId", json!(merger)),
                 ("instruction", json!("other")), ("node", json!("other")),
@@ -948,8 +998,9 @@ for line in sys.stdin:
             assert_eq!(key.status(&rt.state), Some(DeliveryStatus::Submitted));
             rt.state.events.len()
         };
+        dispatch(&service, "control", request.clone()).unwrap();
         request["action"] = json!("interrupt_steer");
-        dispatch(&service, "control", request).unwrap();
+        assert_eq!(dispatch(&service, "control", request).unwrap_err().code, ErrorCode::Conflict);
         assert_eq!(service.runtime.lock().unwrap().state.events.len(), count);
     }
 }

@@ -32,12 +32,12 @@ pub(crate) fn observer(
 ) -> impl FnMut(CommittedEvent<'_>) + '_ {
     move |event| {
         if let CommittedEvent::Projected { state, event, .. } = &event {
-            // A planned Run starts before Created; a manual graph starts at Created.
+            // Each entry owns exactly one opening event.
             // Neither retries, later revisions nor replay may resample defaults.
             if state.events.len() == 1
                 && matches!(
                     event.kind,
-                    EventKind::PlanningStarted { .. } | EventKind::Created { .. }
+                    EventKind::DirectOpened { .. } | EventKind::PlanningStarted { .. } | EventKind::Created { .. }
                 )
             {
                 crate::pi_extensions::initialize_run_speed(&state.run_id);

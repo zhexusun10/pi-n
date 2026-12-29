@@ -1,5 +1,5 @@
 import { MODEL_ROLES, THINKING_LEVELS } from "../../engine/contracts/run-vocabulary.generated";
-import { defaultConfig, DEFAULT_ROLE_MODELS, DEFAULT_THINKING, type Config, type RoleModelConfig, type ThinkingLevel } from "../types";
+import { defaultConfig, DEFAULT_ROLE_MODELS, DEFAULT_THINKING, type Config, type DirectConfig, type RoleModelConfig, type ThinkingLevel } from "../types";
 
 const record = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === "object" && !Array.isArray(value);
@@ -11,6 +11,34 @@ function validModel(value: unknown): value is string {
   if (typeof value !== "string") return false;
   const slash = value.indexOf("/");
   return value === "" || (slash > 0 && !!value.slice(0, slash).trim() && !!value.slice(slash + 1).trim());
+}
+
+/** Opening a Direct conversation never transfers graph preferences or a
+ * Planner profile. Keep the saved defaults and optional Node overrides
+ * separate, including inherited fields that a later model change may use. */
+export function directConfig({ repository, model, thinkingLevel, roleModels }: Config | DirectConfig): DirectConfig {
+  const node = roleModels?.nodeAgent;
+  return {
+    repository, model, thinkingLevel,
+    ...(node && { roleModels: { nodeAgent: {
+      model: node.model, ...(node.thinkingLevel !== undefined && { thinkingLevel: node.thinkingLevel }),
+    } } }),
+  };
+}
+
+export function validDirectProfile(value: unknown, repository = false) {
+  if (!record(value) || !validModelProfile(value) ||
+      Object.keys(value).some(key => key !== "model" && key !== "thinkingLevel" && key !== "roleModels" &&
+        !(repository && key === "repository"))) return false;
+  if (value.roleModels === undefined) return true;
+  const roles = value.roleModels;
+  if (!record(roles) || Object.keys(roles).some(role => role !== "nodeAgent")) return false;
+  const node = roles.nodeAgent;
+  return node === undefined || (record(node) && Object.keys(node).every(key => key === "model" || key === "thinkingLevel"));
+}
+
+export function validDirectConfig(value: unknown): value is DirectConfig {
+  return record(value) && typeof value.repository === "string" && validDirectProfile(value, true);
 }
 
 export function settingsFields(value: unknown): Partial<Config> | null {

@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     cleanup::shadow_retention_for_repository as collect,
-    model::{EventKind, Graph, Snapshot},
+    model::{direct_graph, EventKind, Snapshot},
     runtime::Runtime,
     store::ACCESS_COUNTS,
 };
@@ -20,7 +20,7 @@ fn create(store: &Store, id: &str, repository: &Path) -> Snapshot {
             &mut state,
             EventKind::Created {
                 goal: String::new(),
-                graph: Graph::default(),
+                graph: direct_graph("work"),
                 config: serde_json::from_value(serde_json::json!({
                     "repository": repository, "model": "test", "maxParallel": 1
                 }))
@@ -33,6 +33,7 @@ fn create(store: &Store, id: &str, repository: &Path) -> Snapshot {
     store
         .append(&mut state, EventKind::Approved { base: id.into() })
         .unwrap();
+    assert!(state.approved());
     state
 }
 

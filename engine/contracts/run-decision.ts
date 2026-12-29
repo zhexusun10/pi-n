@@ -6,7 +6,7 @@ type History = { events: readonly { sequence: number; type?: string }[] };
 type Version = { runId: string; version: number };
 export type RunView = History & {
   runId: string; eventCursor?: number; approvalSequence?: number; capabilities?: Version;
-  phase?: string; approved?: boolean; paused?: boolean; activityFacts?: object; turnOutcome?: { status: string; sequence?: number };
+  phase?: string; planType?: string; approved?: boolean; paused?: boolean; activityFacts?: object; turnOutcome?: { status: string; sequence?: number };
   canResume?: boolean; canContinuePlanner?: boolean;
 };
 
@@ -66,15 +66,19 @@ export function decisionError(view: unknown): string | undefined {
   if (!wireRecord(view) || "snapshot" in view) return invalid;
   const { runId, eventCursor, approvalSequence, events, turnOutcome, activityFacts, capabilities: c } = view;
   const home = runId === "";
+  const direct = view.planType === "serial";
+  if (home ? view.planType !== undefined : !direct && view.planType !== "graph") return invalid;
+  if (view.planType === "graph" ? typeof view.approved !== "boolean" :
+      "approved" in view || "approvalSequence" in view || view.canContinuePlanner) return invalid;
   if (typeof runId !== "string" || typeof eventCursor !== "number" ||
       (home ? eventCursor !== 0 : !validDecisionId(runId) || !validSequence(eventCursor)) ||
       !wireRecord(c) || c.runId !== runId || c.version !== eventCursor ||
       !Array.isArray(events) || Object.getPrototypeOf(events) !== Array.prototype ||
       !wireRecord(activityFacts) || typeof view.phase !== "string" ||
-      typeof view.approved !== "boolean" || typeof view.paused !== "boolean" ||
+      typeof view.paused !== "boolean" ||
       typeof view.canResume !== "boolean" || typeof view.canContinuePlanner !== "boolean" ||
       typeof c.active !== "boolean" || typeof c.live !== "boolean" || typeof c.scheduling !== "boolean") return invalid;
-  if (home && (events.length || view.phase || view.approved || view.paused || view.canResume ||
+  if (home && (events.length || view.phase || view.paused || view.canResume ||
       view.canContinuePlanner || c.active || c.live || c.scheduling)) return invalid;
   for (const key of activity) {
     if (!Object.hasOwn(activityFacts, key) || typeof activityFacts[key] !== "boolean" || (home && activityFacts[key])) return invalid;
@@ -90,9 +94,12 @@ export function decisionError(view: unknown): string | undefined {
   for (const key of RUN_ACTION_KEYS) {
     const action = c[key];
     if (!Object.hasOwn(c, key) || !validAction(action) || (action.reason === "no_run") !== home ||
+        (direct && ["approve", "reject", "editGraph", "editPlanner", "continuePlanner", "addManualNode", "retryPublication"].includes(key) && action.allowed) ||
         ((key === "approve" || key === "reject") && action.allowed && approvalSequence === undefined)) return invalid;
   }
   const { planningId, planning } = view;
+  if (direct && (planningId !== undefined || planning != null || activityFacts.plannerRunning ||
+      !["running", "followup", "paused", "needs_attention", "completed"].includes(view.phase))) return invalid;
   if ((planningId !== undefined && !validDecisionId(planningId)) ||
       (planning != null && (!wireRecord(planning) || (planningId !== undefined && planningId !== planning.planningId) ||
         (planning.runId !== undefined && planning.runId !== runId)))) return "Invalid Run planning identity";
@@ -111,7 +118,10 @@ export function decisionError(view: unknown): string | undefined {
 }
 
 export function currentDecision(view: Partial<RunView>) {
-  return view?.runId !== "" && !decisionError(view);
+  // The wire decoder checks mode while reading the event prefix. A local
+  // view may have been spread or relabelled since it was received.
+  return view?.runId !== "" && !decisionError(view)
+    && (view.planType === "serial") === (view.events?.[0]?.type === "direct_opened");
 }
 
 export function decisionVersion(view: RunView) {

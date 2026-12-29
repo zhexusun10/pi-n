@@ -170,6 +170,11 @@ export async function runBash(jobs: ForegroundJobs,
         : timeout && message !== timeout ? message.slice(0, -timeout.length - 2) : '';
       return bashOutput(call.format, output, tail, undefined, timeout ?? message);
     },
+  }).catch(error => {
+    // Explicit launches suppress progress. A rejection before the receipt
+    // is still an inline Pi error, so forward only the native limit bit.
+    if (background && last?.details?.truncation?.truncated) call.handoff?.bashLimited?.();
+    throw error;
   });
   // An inline spill can be replaced while the executor releases its handles.
   // Do not send a link to a file that no longer belongs to this invocation.

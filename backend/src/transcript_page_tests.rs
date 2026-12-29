@@ -498,6 +498,7 @@ fn execution_steer_offsets_survive_chunk_boundaries_and_partial_tail_reads() {
     for (req, text) in [(req1, "first"), (req2, "second"), (req_unread, "still queued")] {
         runtime
             .emit(EventKind::Steered {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                 execution_id: "exec-1".into(),
                 node: "task".into(),
                 instruction: text.into(),
@@ -705,6 +706,7 @@ fn steer_offsets_handle_multibyte_utf8_split_oversized_images_and_quoted_tool_pa
     for (req, text) in [(req_split, "split"), (req_image, "image")] {
         runtime
             .emit(EventKind::Steered {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                 execution_id: "exec-1".into(),
                 node: "task".into(),
                 instruction: text.into(),

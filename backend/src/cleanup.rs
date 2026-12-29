@@ -272,7 +272,7 @@ pub(crate) fn remember_event(
     state: &Snapshot,
     kind: &EventKind,
 ) -> Result<(), String> {
-    remember_event_with_plan_type(root, store, state, kind, state.plan_type.as_deref())
+    remember_event_with_plan_type(root, store, state, kind, state.plan_type())
 }
 
 pub(crate) fn remember_event_with_plan_type(
@@ -283,6 +283,8 @@ pub(crate) fn remember_event_with_plan_type(
     plan_type: Option<&str>,
 ) -> Result<(), String> {
     let mut targets = BTreeSet::new();
+    // The Store adopts Direct opening inputs and source protection at
+    // COMMIT. No provisional ownership can precede that transaction.
     let config = match kind {
         EventKind::Created { config, .. }
         | EventKind::PlanningStarted { config, .. }
@@ -294,10 +296,9 @@ pub(crate) fn remember_event_with_plan_type(
         | EventKind::ManualGraphRevised { .. } => state.config.as_ref(),
         _ => None,
     };
-    if let Some(config) = config {
+    if let Some(config) = config.filter(|_| plan_type != Some("serial")) {
         store.remember_cleanup_source(Path::new(&config.repository))?;
-        let include_shadow = plan_type != Some("serial")
-            && !matches!(kind, EventKind::PlanningStarted { .. });
+        let include_shadow = !matches!(kind, EventKind::PlanningStarted { .. });
         targets.extend(configuration_targets(
             root,
             &state.run_id,
@@ -367,9 +368,8 @@ pub(crate) fn manifest(
     deleted: bool,
 ) -> Result<Manifest, String> {
     let mut targets = store.owned_cleanup_targets(&state.run_id)?;
-    if let Some(config) = &state.config {
-        let include_shadow = state.plan_type.as_deref() != Some("serial");
-        match configuration_targets(root, &state.run_id, config, include_shadow) {
+    if let Some(config) = state.config.as_ref().filter(|_| !state.is_direct()) {
+        match configuration_targets(root, &state.run_id, config, true) {
             Ok(current) => targets.extend(current),
             Err(_)
                 if targets
@@ -383,7 +383,8 @@ pub(crate) fn manifest(
         .config
         .as_ref()
         .filter(|config| {
-            Path::new(&config.repository).is_absolute()
+            !state.is_direct()
+                && Path::new(&config.repository).is_absolute()
                 && !Path::new(&config.repository).is_dir()
                 && Uuid::parse_str(&state.run_id).is_ok()
                 && !targets
@@ -414,14 +415,16 @@ pub(crate) fn manifest(
         }
         // Automatic discovery can materialize records before its first
         // EnvironmentPolicyResolved transaction commits (or after a crash).
-        if state.plan_type.as_deref() != Some("serial")
+        if !state.is_direct()
             && state.environment_policy.is_some()
             && Uuid::parse_str(&state.run_id).is_ok()
         {
             targets.insert(Target::data("environments", &state.run_id));
         }
         if safe_id(&state.run_id) {
-            targets.insert(Target::data("planner-sessions", &state.run_id));
+            if !state.is_direct() {
+                targets.insert(Target::data("planner-sessions", &state.run_id));
+            }
             targets.insert(Target::data("file-changes", &state.run_id));
             targets.insert(Target::data(
                 crate::attachment_inputs::BUCKET,
@@ -436,8 +439,8 @@ pub(crate) fn manifest(
         targets.retain(|target| matches!(target, Target::Workspace { .. }));
     }
     let mut protected_sources = store.cleanup_sources()?;
-    let mut protect = |config: &Config| {
-        let path = PathBuf::from(&config.repository);
+    let mut protect = |repository: &str| {
+        let path = PathBuf::from(repository);
         if path.is_absolute() {
             let resolved = crate::path_identity::actual_path(&path)
                 .or_else(|_| path.canonicalize())
@@ -446,15 +449,10 @@ pub(crate) fn manifest(
         }
     };
     if let Some(config) = &state.config {
-        protect(config);
+        protect(&config.repository);
     }
-    for event in &state.events {
-        if let EventKind::Created { config, .. }
-        | EventKind::PlanningStarted { config, .. }
-        | EventKind::DraftEdited { config, .. } = &event.kind
-        {
-            protect(config);
-        }
+    for repository in state.events.iter().filter_map(|event| event.kind.repository_binding()) {
+        protect(repository);
     }
     let manifest = Manifest {
         targets,
@@ -589,7 +587,7 @@ impl RunRetention {
 }
 
 fn latest_batch_result_is_current(state: &Snapshot) -> bool {
-    if state.plan_type.as_deref() == Some("serial") {
+    if state.is_direct() {
         return true;
     }
     state
@@ -656,7 +654,7 @@ pub(crate) fn retains_workspaces(root: &Path, state: &Snapshot) -> bool {
     if retains_managed_environment_workspaces(root, state) {
         return true;
     }
-    let serial = state.plan_type.as_deref() == Some("serial");
+    let serial = state.is_direct();
     !serial
         && (!state.pending_feedback.is_empty()
             || state.nodes.values().any(|node| node.status != "completed")

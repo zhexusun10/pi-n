@@ -62,9 +62,9 @@ pub(super) fn pending_rework_note(snapshot: &Snapshot, revision: Option<&str>) -
 
 pub(super) fn planner_rework_note_pending(snapshot: &Snapshot, revision_run_id: Option<&str>) -> bool {
     revision_run_id == Some(snapshot.run_id.as_str())
-        && snapshot.approved
+        && snapshot.approved()
         && snapshot.phase != RunPhase::AwaitingApproval
-        && snapshot.plan_type.as_deref() == Some("graph")
+        && snapshot.plan_type() == Some("graph")
         && !snapshot
             .events
             .iter()

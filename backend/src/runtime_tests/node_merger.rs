@@ -347,6 +347,7 @@ fn failed_node_merger_marks_posterior_node_blocked_and_descendants_recover_on_no
         .unwrap();
     runtime
         .emit(EventKind::Steered {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
             execution_id: merger_retry_id.clone(),
             node: "merge:join".into(),
             instruction: "please fix conflict".into(),

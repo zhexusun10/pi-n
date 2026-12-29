@@ -2,6 +2,39 @@
 //! projections or cache cursors.
 use super::*;
 
+/// Errors before COMMIT cannot publish the batch. Once COMMIT has been
+/// attempted a failed acknowledgement alone cannot settle resource ownership.
+#[derive(Debug)]
+pub(crate) enum CommitError {
+    RolledBack(String),
+    Unknown(String),
+}
+
+impl From<String> for CommitError {
+    fn from(message: String) -> Self { Self::RolledBack(message) }
+}
+
+impl From<&str> for CommitError {
+    fn from(message: &str) -> Self { Self::RolledBack(message.into()) }
+}
+
+impl From<CommitError> for String {
+    fn from(error: CommitError) -> Self {
+        match error {
+            CommitError::RolledBack(message) | CommitError::Unknown(message) => message,
+        }
+    }
+}
+
+impl std::fmt::Display for CommitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::RolledBack(message) => f.write_str(message),
+            Self::Unknown(message) => write!(f, "Commit outcome unknown: {message}"),
+        }
+    }
+}
+
 /// Selecting a newly created Run and recording its receipt are part of the
 /// same logical commit. A fork, by contrast, leaves the selection unchanged.
 #[derive(Default)]
@@ -23,7 +56,7 @@ fn commit(
     fallback: Option<&crate::model::Config>,
     settings: Option<SettingsUpdate<'_>>,
     receipt: Option<&CommandReceipt>,
-) -> Result<(), String> {
+) -> Result<(), CommitError> {
     if let Some(update) = settings {
         if update.run != run {
             return Err("Settings belong to another Run".into());
@@ -33,7 +66,7 @@ fn commit(
     if let Some(receipt) = receipt {
         receipt.insert(&tx, run)?;
     }
-    tx.commit().map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| CommitError::Unknown(e.to_string()))?;
     // Observers may fail or unwind. Transfer evidence before calling them.
     if let Some(receipt) = receipt {
         receipt.committed.set(true);
@@ -61,8 +94,9 @@ impl Store {
         let tx = rusqlite::Transaction::new_unchecked(
             &self.connection, rusqlite::TransactionBehavior::Immediate,
         ).map_err(|e| e.to_string())?;
-        commit(tx, state.map(|s| s.run_id.as_str()), state.and_then(|s| s.config.as_ref()),
-            Some(update), receipt)
+        let fallback = state.and_then(Snapshot::settings_seed);
+        commit(tx, state.map(|s| s.run_id.as_str()), fallback.as_ref(),
+            Some(update), receipt).map_err(String::from)
     }
 
     pub(super) fn append_events(
@@ -79,7 +113,7 @@ impl Store {
         kinds: Vec<EventKind>,
         observe: impl FnMut(CommittedEvent<'_>),
     ) -> Result<bool, String> {
-        self.commit_command(state, kinds, observe, CommitOptions::default())
+        self.commit_command(state, kinds, observe, CommitOptions::default()).map_err(String::from)
     }
 
     pub(crate) fn commit_command(
@@ -88,7 +122,7 @@ impl Store {
         kinds: Vec<EventKind>,
         mut observe: impl FnMut(CommittedEvent<'_>),
         options: CommitOptions<'_>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, CommitError> {
         if kinds
             .iter()
             .all(|kind| matches!(kind, EventKind::Output { .. }))
@@ -98,16 +132,21 @@ impl Store {
             {
                 return Err("A command receipt requires a business event".into());
             }
-            return self.append_logs(state, kinds, observe);
+            return self.append_logs(state, kinds, observe).map_err(CommitError::from);
         }
+        let mut entry = EntryCheck::from_state(state);
         for kind in &kinds {
             kind.validate_current_format()?;
+            entry.observe(kind)?;
         }
         state.node_turns.validate_commit(&kinds, &state.executions)?;
         let messages = match &self.producer {
             Some(producer) => producer.prepare(state, &kinds)?,
             None => Vec::new(),
         };
+        let opening = kinds.first().and_then(|kind| {
+            cleanup::DirectOwnership::prepare(self, &state.run_id, kind)
+        });
         let count = kinds.len();
         let mut changes = Vec::with_capacity(count);
         let mut offsets = HashMap::new();
@@ -130,6 +169,20 @@ impl Store {
                 .connection
                 .unchecked_transaction()
                 .map_err(|e| e.to_string())?;
+            // The Home identity can outlive an in-memory projection. Check the
+            // durable owner in the same transaction as the opening row.
+            if let Some(opening) = opening {
+                if state.run_id.is_empty() || self.contains_run(&state.run_id)? {
+                    return Err("Direct opening requires an unused Run identity".into());
+                }
+                opening.insert(&tx, &state.run_id)?;
+            } else if state.events.is_empty() && kinds.iter().any(EventKind::compile_only)
+                && self.direct_entry(&state.run_id)?
+            {
+                // A stale, unprojected owner cannot append Compile facts to
+                // the Direct identity that won a concurrent admission.
+                return Err("Invalid Compile event on an existing Direct Run".into());
+            }
             let mut withdrawal = options.withdrawal;
             for mut kind in kinds {
                 // Allocate inside the same write transaction as the new Run. Two
@@ -208,13 +261,17 @@ impl Store {
                 message.insert(&tx, &state.run_id, source.event.sequence)?;
             }
             if options.select_run {
-                tx.execute(
+                let selected = tx.execute(
                     "INSERT INTO workspace_selection(id,run_id) VALUES(1,?1)
                      ON CONFLICT(id) DO UPDATE SET run_id=excluded.run_id",
                     [&state.run_id],
                 ).map_err(|e| e.to_string())?;
+                if selected != 1 {
+                    return Err("Workspace selection was not persisted".into());
+                }
             }
-            commit(tx, Some(&state.run_id), state.config.as_ref(), options.settings, options.receipt)?;
+            let fallback = options.settings.as_ref().and_then(|_| state.settings_seed());
+            commit(tx, Some(&state.run_id), fallback.as_ref(), options.settings, options.receipt)?;
         }
         if let Some(transfer) = options.after_commit {
             transfer();
@@ -275,6 +332,9 @@ impl Store {
         Ok(metrics_changed)
     }
 }
+
+#[cfg(test)]
+mod direct;
 
 #[cfg(test)]
 mod tests {

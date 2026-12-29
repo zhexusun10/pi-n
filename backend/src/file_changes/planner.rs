@@ -27,7 +27,7 @@ fn planner_history_requires_a_recorded_turn_not_a_snapshot_label() {
 
 impl PlannerLog {
     pub(crate) fn for_run(state: &Snapshot) -> Vec<Self> {
-        if state.plan_type.as_deref() == Some("serial") {
+        if state.plan_type() == Some("serial") {
             return Vec::new();
         }
         let branch = state.planner_branch();

@@ -754,6 +754,7 @@ mod tests {
     fn explicit_cut_retires_later_submissions_reusing_a_removed_label() {
         let send = |sequence| Event {
             sequence, timestamp: 1, kind: EventKind::PlannerSteerSubmitted {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
                 planning_id: "plan".into(), request_id: format!("request-{sequence}"),
                 instruction: "same".into(), images: None, receipt_in_metadata: true,
             },

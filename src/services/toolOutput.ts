@@ -23,18 +23,6 @@ export function toolReadImage(toolName: string, content: unknown): TranscriptIte
 export const TOOL_OUTPUT_PREVIEW_BYTES = TRANSCRIPT.payload.previewBytes;
 const ELLIPSIS = "\n...";
 
-interface ResultDetails {
-  truncation?: { truncated?: boolean };
-}
-
-/** A log path alone also appears in background receipts and complete results. */
-export function toolResultTruncated(details: ResultDetails | undefined, text: string): boolean {
-  return details?.truncation?.truncated ??
-    (text.includes("[Showing lines") || text.includes("[Showing last ") || text.includes("[Output truncated") ||
-      (text.includes("Warning: truncated output (original token count: ") && text.includes("\nTotal output lines: ")) ||
-      (text.includes("[Line 1 is ") && text.includes("Full output:")));
-}
-
 /** Scan only the bounded prefix, without encoding/copying a giant whole string. */
 export function truncateToolText(text: string): { text: string; truncated: boolean } {
   let bytes = 0, end = 0, previewEnd = 0;

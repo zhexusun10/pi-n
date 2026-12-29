@@ -232,6 +232,25 @@ impl Runtime {
         }
     }
 
+    /// For a selected Direct retry whose original launch is no longer
+    /// required, the writer must still agree with its durable turn. Use the
+    /// same evidence as dispatch. A fresh launch failure can predate the file.
+    pub(crate) fn check_direct_delivery(&self) -> Result<bool, String> {
+        if !self.state.is_direct() || self.state.opening_claim("task").is_some() {
+            return Ok(false);
+        }
+        let Some(writer) = self.state.latest_attempt("task")
+            .filter(|writer| writer.status == "failed" && !self.state.stale_node_attempt(writer))
+        else { return Ok(false) };
+        let Some(owner) = self.state.active_input(writer)? else { return Ok(false) };
+        if self.node_session_missing(owner) && !self.node_session_has_activity(owner)
+            && self.input_deferred(owner)
+        {
+            return self.turn_pending_at_writer(owner).map(|pending| !pending);
+        }
+        self.reconcile_turn(writer).map(|turn| matches!(turn, Reconciliation::Received { .. }))
+    }
+
     /// A prepared call cannot absorb a previous unread payload. Use the
     /// same writer evidence as dispatch, before committing the new claim.
     /// A late delivery belongs in the *same* transaction as that claim.

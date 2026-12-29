@@ -9,6 +9,7 @@ use resident::ParkedRpcError;
 pub(crate) struct Reservation {
     slot: Arc<Slot>,
     first: Option<FirstTurnBinding>,
+    isolated: bool,
 }
 
 #[must_use = "the admitted Run must own the selected Pi host"]
@@ -71,7 +72,7 @@ pub(crate) fn reserve(
         checkout: lingering_pool().begin(key, slot.identity.session.clone()),
         identity: slot.identity.clone(), role, host, reservation_id, input,
     };
-    Ok(Reservation { slot, first: Some(first) })
+    Ok(Reservation { slot, first: Some(first), isolated: false })
 }
 
 impl Reservation {
@@ -80,7 +81,24 @@ impl Reservation {
         self.first.as_ref().expect("uncommitted reservation").input()
     }
 
-    pub(crate) fn commit(mut self) -> FirstTurnBinding {
+    /// A lost COMMIT acknowledgement is neither permission to reuse the
+    /// original Home nor permission to promote its host to a new Run.
+    pub(crate) fn isolate(&mut self) {
+        self.isolated = true;
+        self.slot.close();
+    }
+
+    /// Both entry points transfer the host at the same durable boundary.
+    pub(crate) fn transfer(self, started: Instant) -> FirstTurnBinding {
+        let committed = Instant::now();
+        let first = self.commit();
+        let transfer = committed.elapsed();
+        trace_stage(first.run_id(), "admission_commit", committed.duration_since(started));
+        trace_stage(first.run_id(), "binding_transfer", transfer);
+        first
+    }
+
+    pub(super) fn commit(mut self) -> FirstTurnBinding {
         let first = self.first.take().expect("single-use workbench reservation");
         let mut state = self.slot.inner.lock().unwrap_or_else(|e| e.into_inner());
         self.slot.close();
@@ -100,6 +118,11 @@ impl Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         let Some(first) = self.first.take() else { return };
+        if self.isolated {
+            let _ = thread::Builder::new().name("pi-n-retire-uncertain-home".into())
+                .spawn(move || drop(first));
+            return;
+        }
         // Drop never waits on IPC. A retry racing the worker completes the
         // same rollback under this slot's lock before accessing the host.
         let slot = self.slot.clone();
@@ -135,12 +158,20 @@ impl FirstTurnBinding {
     pub(crate) fn role(&self) -> PiRole { self.role }
     pub(crate) fn input(&self) -> WorkbenchInput { self.input }
     pub(crate) fn run_id(&self) -> &str { &self.identity.session }
+    /// A live reservation must still own the same writer generation and
+    /// process tree. This check never promotes, consumes or probes Pi.
+    pub(crate) fn owns_launch(&self) -> bool {
+        self.checkout.current()
+            && self.host.resource_generation == current_resource_generation()
+            && !self.host.tree().is_stopping()
+    }
+
     pub(crate) fn first_execution(&self) -> Option<&str> {
         (self.role == PiRole::NodeAgent).then_some(&self.identity.first_execution)
     }
 
     pub(in crate::engine) fn validate(&self, request: &PiRequest<'_>) -> Result<(), String> {
-        if !self.checkout.current() || self.role() != request.role || !self.identity.owns_request(request)?
+        if !self.owns_launch() || self.role() != request.role || !self.identity.owns_request(request)?
             || host::requires_fresh_binding(request)
         {
             return Err("Home session does not belong to this execution".into());

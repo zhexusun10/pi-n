@@ -53,7 +53,7 @@ impl MergerWorker {
             execution: &self.execution,
             instruction: crate::engine::ExecutionInput::Text {
                 text: &self.input.instruction,
-                literal_slash: self.input.literal_slash,
+                literal_slash: self.input.identity.literal_slash,
             },
             images: self.input.images.as_deref(),
             config: &self.config,

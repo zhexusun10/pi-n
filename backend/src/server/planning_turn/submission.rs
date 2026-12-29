@@ -56,7 +56,12 @@ impl TurnRequest {
     /// Called before opening a stream so lookup contention is still an
     /// undispatched operation, not an error on an already admitted turn.
     pub(in crate::server) fn route(self, primary: &Arc<Service>) -> ApiResult<RoutedTurn> {
-        validate_planning_preflight(&self.config, Some(self.target.mode()))?;
+        if let Some(run) = self.target.run_id() {
+            if opening::is_direct(primary, run)? {
+                return Err(ApiError::conflict("Direct has no Planner conversation"));
+            }
+        }
+        validate_planning_preflight(&self.config)?;
         let owner = match &self.target {
             TurnTarget::New {
                 workbench: Some(_), ..
@@ -88,13 +93,12 @@ impl TurnRequest {
         #[cfg(not(feature = "fixture"))]
         if let TurnTarget::New {
             workbench: Some(workbench),
-            mode,
         } = &self.target
         {
             let reservation = crate::engine::home::reserve(
                 workbench,
                 &self.config,
-                mode,
+                "graph",
                 &self.goal,
                 self.images.as_deref(),
             )?;
@@ -137,17 +141,13 @@ impl PendingAdmission<'_> {
         running: &PlanningSummary,
     ) -> ApiResult<()> {
         #[cfg(not(feature = "fixture"))]
-        let mut handoff = None;
-        #[cfg(not(feature = "fixture"))]
         let transfer = {
-            let mark = &mut handoff;
+            let admission = std::time::Instant::now();
             let home = &mut self.home;
             let owner = &mut self.first_turn;
             home.is_some().then(|| {
                 Box::new(move || {
-                    let committed = std::time::Instant::now();
-                    *owner = home.take().map(|reservation| reservation.commit());
-                    *mark = Some((committed, committed.elapsed()));
+                    *owner = home.take().map(|reservation| reservation.transfer(admission));
                 }) as Box<dyn FnOnce() + '_>
             })
         };
@@ -157,8 +157,6 @@ impl PendingAdmission<'_> {
             .run_id
             .as_deref()
             .ok_or_else(|| ApiError::internal("Missing planning Run"))?;
-        #[cfg(not(feature = "fixture"))]
-        let admission = std::time::Instant::now();
         let start = |receipt: Option<&crate::store::CommandReceipt>| {
             runtime
                 .start_planning(
@@ -180,24 +178,7 @@ impl PendingAdmission<'_> {
                 Box::new(|receipt| start(Some(receipt))),
             ),
             None => start(None),
-        }?;
-        #[cfg(not(feature = "fixture"))]
-        if let Some((committed, transfer)) = handoff {
-            crate::engine::home::trace_stage(
-                run,
-                "admission_commit",
-                committed.duration_since(admission),
-            );
-            crate::engine::home::trace_stage(run, "binding_transfer", transfer);
         }
-        #[cfg(not(feature = "fixture"))]
-        if let Some(first) = self
-            .first_turn
-            .take_if(|first| first.role() == PiRole::NodeAgent)
-        {
-            runtime.adopt_direct(first);
-        }
-        Ok(())
     }
 
     pub(super) fn publish_existing(&mut self, run: &str, planning: &str) {

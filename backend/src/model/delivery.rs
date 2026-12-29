@@ -794,6 +794,7 @@ mod tests {
             state,
             match target {
                 DeliveryTarget::Planner(id) => EventKind::PlannerSteerSubmitted {
+                    identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
                     receipt_in_metadata: true,
                     planning_id: id.into(),
                     request_id: "same".into(),
@@ -801,6 +802,7 @@ mod tests {
                     images: None,
                 },
                 DeliveryTarget::Execution(id) => EventKind::Steered {
+                    identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                     execution_id: id.into(),
                     node: "task".into(),
                     request_id: "same".into(),
@@ -1036,6 +1038,7 @@ mod tests {
         assert_eq!(rows(&state)[2], json!({"submission":4,"receipt":6}));
         assert_eq!(queues(&state), json!([]));
         append(&mut state, EventKind::Steered {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
             execution_id: "worker".into(), node: "task".into(), request_id: "after".into(),
             instruction: "too late".into(), images: None,
         });
@@ -1060,6 +1063,7 @@ mod tests {
             });
         }
         append(&mut state, EventKind::Steered {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
             execution_id: "other".into(), node: "task".into(), request_id: "later".into(),
             instruction: "original".into(), images: None,
         });

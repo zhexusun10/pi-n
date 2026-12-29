@@ -115,7 +115,7 @@ impl Snapshot {
         let stopped_planner = summary
             .is_some_and(|p| p.stopped_by_user && p.status.as_deref() == Some("failed"));
         let background = self.phase == P::Planning && self.review_graph.is_some()
-            && self.approved && self.all_nodes_completed();
+            && self.approved() && self.all_nodes_completed();
         let status = if activity.has_active_executions() || activity.publishing
             || (activity.planner_running && !background) || self.phase == P::LaunchingResult
             || self.pending_planner_edit().is_some()
@@ -138,7 +138,7 @@ impl Snapshot {
                 P::Followup if self.scheduling_in_progress()
                     || self.nodes.values().any(|n| matches!(n.status.as_str(), "waiting" | "dirty")) => Pending,
                 P::Planning if background => Completed,
-                P::AwaitingApproval if self.plan_type.as_deref() != Some("serial") => AwaitingApproval,
+                P::AwaitingApproval if self.awaiting_approval() => AwaitingApproval,
                 P::Completed | P::Followup => Completed,
                 _ => Pending,
             }

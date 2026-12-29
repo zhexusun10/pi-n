@@ -1,6 +1,5 @@
-//! Run phase and scheduling authority move together. The four fields on
-//! the wire are a read-only view. Only a transition can produce a new view.
-use super::{RunActivityFacts, Snapshot};
+//! Run phase and admission move together. A transition is the only writer.
+use super::{DirectOrigin, RunActivityFacts, RunEntry, Snapshot};
 use serde::{Deserialize, Serialize};
 use std::ops::Deref;
 
@@ -86,12 +85,12 @@ impl PartialEq<RunPhase> for String {
     }
 }
 
-/// A Stop is a separate request: it can precede Direct approval and arrive
-/// during a non-interruptible publication. Neither interval is a paused Run.
+/// A Stop can arrive during a non-interruptible publication. Recording
+/// the intent and pausing the scheduler are separate transitions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunView {
-    pub approved: bool,
+    pub entry: RunEntry,
     pub paused: bool,
     #[serde(default)]
     pub stop_requested: bool,
@@ -107,12 +106,12 @@ impl Snapshot {
     /// dirty node protects the graph without keeping a poller awake. Direct
     /// can drain its sole writer one commit before the scheduler settles.
     pub(crate) fn graph_scheduling(&self) -> bool {
-        self.plan_type.as_deref() == Some("graph") && self.scheduling_in_progress()
+        self.plan_type() == Some("graph") && self.scheduling_in_progress()
     }
 
     pub(crate) fn topology_active(&self, facts: RunActivityFacts) -> bool {
         self.phase.owns_publication() || self.graph_scheduling() || facts.has_active_executions()
-            || (self.approved && self.nodes.values().any(|n| n.status == "dirty"))
+            || (self.execution_admitted() && self.nodes.values().any(|n| n.status == "dirty"))
     }
 
     pub(crate) fn turn_live(&self, facts: RunActivityFacts) -> bool {
@@ -121,7 +120,7 @@ impl Snapshot {
         {
             return true;
         }
-        if self.plan_type.as_deref() == Some("serial") && self.phase == RunPhase::Running {
+        if self.is_direct() && matches!(self.phase, RunPhase::Running | RunPhase::Followup) {
             return self.nodes.is_empty() || self.nodes.values().any(|n|
                 matches!(n.status.as_str(), "running" | "dirty" | "waiting"));
         }
@@ -133,12 +132,27 @@ impl<'de> Deserialize<'de> for RunState {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use RunPhase::*;
         let view = RunView::deserialize(deserializer)?;
-        let valid = match view.phase {
+        // Checkpoints never grant a phase that the entry cannot own.
+        let valid_entry = match view.entry {
+            RunEntry::Empty => view.phase == Empty && !view.stop_requested,
+            RunEntry::Direct { .. } => {
+                matches!(view.phase, Running | Followup | Paused | NeedsAttention | Completed)
+            }
+            RunEntry::Compile { approved } => match view.phase {
+                Empty => false,
+                Running | Followup | Publishing | Merging | PublicationFailed | LaunchingResult => approved,
+                AwaitingApproval | Rejected | PlanningFailed => !approved,
+                // A background review keeps the committed graph's approval.
+                // A newly created, empty graph can already be complete.
+                _ => true,
+            },
+        };
+        let valid = valid_entry && match view.phase {
             Paused | PublicationFailed => view.paused,
-            AwaitingApproval | Rejected | PlanningFailed => !view.approved && !view.paused,
+            AwaitingApproval | Rejected | PlanningFailed => !view.paused,
             // A failed native result is a hold, a failed node need not be.
             NeedsAttention | Draft | Failed => true,
-            Empty => !view.approved && !view.paused,
+            Empty => !view.paused,
             Planning | Running | Followup | Publishing | Merging | LaunchingResult | Completed => {
                 !view.paused
             }
@@ -180,7 +194,16 @@ impl RunState {
     pub(crate) fn fixture(phase: &str, approved: bool) -> Self {
         Self(RunView {
             phase: phase.into(),
-            approved,
+            entry: RunEntry::Compile { approved },
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn direct_fixture(phase: &str) -> Self {
+        Self(RunView {
+            phase: phase.into(),
+            entry: RunEntry::Direct { origin: DirectOrigin::Standalone },
+            paused: phase == "paused",
             ..Default::default()
         })
     }
@@ -189,6 +212,7 @@ impl RunState {
 /// Explicit authority changes are separate from worker progress. A late
 /// worker can never approve a draft, resume a hold or retire a handoff.
 pub(super) enum Transition {
+    OpenDirect(DirectOrigin),
     Plan,
     PlanFailed,
     Review,
@@ -199,9 +223,7 @@ pub(super) enum Transition {
     Draft {
         empty: bool,
     },
-    Approve {
-        direct: bool,
-    },
+    Approve,
     Reject,
     Stop,
     ClearStop,
@@ -234,42 +256,50 @@ impl RunState {
         let current = self.0;
         let mut stopped = current.stop_requested;
         let scheduled = |standalone| if standalone { P::Followup } else { P::Running };
-        let (phase, approved) = match transition {
-            Plan => (P::Planning, false),
-            PlanFailed => (P::PlanningFailed, false),
-            Review => (P::Planning, current.approved),
-            Reviewed {
-                approval_required: true,
-                ..
-            } => (P::AwaitingApproval, false),
-            Reviewed { .. } if stopped || current.paused => (P::Paused, current.approved),
-            Reviewed { complete, .. } => (
-                if complete { P::Completed } else { P::Running },
-                current.approved,
-            ),
-            Draft { empty } => (
-                if empty {
-                    P::Completed
-                } else {
-                    P::AwaitingApproval
-                },
-                false,
-            ),
-            // An early Stop must survive Direct's automatic approval.
-            Approve { direct: true } if stopped => (P::Paused, true),
-            Approve { .. } => {
-                stopped = false;
-                (P::Running, true)
+        let draft = RunEntry::Compile { approved: false };
+        let mut entry = current.entry;
+        let phase = match transition {
+            OpenDirect(origin) if entry == RunEntry::Empty => {
+                entry = RunEntry::Direct { origin };
+                P::Running
             }
-            Reject => (P::Rejected, false),
+            OpenDirect(_) => return,
+            Plan | PlanFailed | Review | Reviewed { .. } | Draft { .. } | Approve | Reject
+                if current.is_direct() => return,
+            Plan => {
+                entry = draft;
+                P::Planning
+            }
+            PlanFailed => {
+                entry = draft;
+                P::PlanningFailed
+            }
+            Review => P::Planning,
+            Reviewed { approval_required: true, .. } => {
+                entry = draft;
+                P::AwaitingApproval
+            }
+            Reviewed { .. } if stopped || current.paused => P::Paused,
+            Reviewed { complete, .. } => if complete { P::Completed } else { P::Running },
+            Draft { empty } => {
+                entry = draft;
+                if empty { P::Completed } else { P::AwaitingApproval }
+            }
+            Approve | Reject if entry != draft || current.phase != P::AwaitingApproval => return,
+            Approve => {
+                stopped = false;
+                entry = RunEntry::Compile { approved: true };
+                P::Running
+            }
+            Reject => P::Rejected,
             Stop | ClearStop => {
                 self.0.stop_requested = matches!(transition, Stop);
                 return;
             }
-            Pause => (P::Paused, current.approved),
+            Pause => P::Paused,
             Resume => {
                 stopped = false;
-                (P::Running, current.approved)
+                P::Running
             }
             Schedule { .. } | Recover { .. } | Settle { .. }
                 if current.phase.owns_publication() || current.phase == P::LaunchingResult =>
@@ -277,34 +307,23 @@ impl RunState {
                 return
             }
             Recover { .. } if !matches!(current.phase, P::NeedsAttention | P::Failed) => return,
-            Schedule { .. } | Recover { .. } | Settle { .. } if current.paused || stopped => {
-                (P::Paused, current.approved)
-            }
-            Schedule { standalone } | Recover { standalone } => {
-                (scheduled(standalone), current.approved)
-            }
-            Publish => (P::Publishing, current.approved),
-            Merge => (P::Merging, current.approved),
-            Published { handoff: true } if stopped => (P::Paused, current.approved),
-            Published { handoff: true } => (P::Running, current.approved),
-            Published { handoff: false } => (P::Completed, current.approved),
-            PublicationFailed => (P::PublicationFailed, current.approved),
-            LaunchResult => (P::LaunchingResult, current.approved),
-            ResultFailed => (P::NeedsAttention, current.approved),
-            ResultFinished if stopped => (P::Paused, current.approved),
-            ResultFinished => (P::Running, current.approved),
-            Settle { complete } => (
-                if complete {
-                    P::Completed
-                } else {
-                    P::NeedsAttention
-                },
-                current.approved,
-            ),
+            Schedule { .. } | Recover { .. } | Settle { .. } if current.paused || stopped => P::Paused,
+            Schedule { standalone } | Recover { standalone } => scheduled(standalone),
+            Publish => P::Publishing,
+            Merge => P::Merging,
+            Published { handoff: true } if stopped => P::Paused,
+            Published { handoff: true } => P::Running,
+            Published { handoff: false } => P::Completed,
+            PublicationFailed => P::PublicationFailed,
+            LaunchResult => P::LaunchingResult,
+            ResultFailed => P::NeedsAttention,
+            ResultFinished if stopped => P::Paused,
+            ResultFinished => P::Running,
+            Settle { complete } => if complete { P::Completed } else { P::NeedsAttention },
         };
         self.0 = RunView {
             phase,
-            approved,
+            entry,
             stop_requested: stopped,
             paused: matches!(phase, P::Paused | P::PublicationFailed)
                 || matches!(transition, ResultFailed),
@@ -323,7 +342,7 @@ mod tests {
         for &phase in RunPhase::ALL {
             let mut state = Snapshot::default();
             state.phase = phase;
-            state.approved = matches!(
+            let approved = matches!(
                 phase,
                 Running
                     | Followup
@@ -335,12 +354,17 @@ mod tests {
                     | NeedsAttention
                     | Completed
             );
+            if phase != Empty {
+                state.entry = RunEntry::Compile { approved };
+            }
             state.paused = matches!(phase, Paused | PublicationFailed);
             state.stop_requested = phase == Paused;
             let mut wire = serde_json::to_value(&state).unwrap();
             assert_eq!(wire["phase"], phase.as_str());
             assert_eq!(wire["paused"], state.paused);
-            assert_eq!(wire["approved"], state.approved);
+            assert_eq!(wire["entry"], json!(state.entry));
+            assert_eq!(state.approved(), approved);
+            assert!(wire.get("approved").is_none());
             assert_eq!(wire["stopRequested"], state.stop_requested);
             assert!(wire.get("lifecycle").is_none());
             let round_trip: Snapshot = serde_json::from_value(wire.clone()).unwrap();
@@ -352,29 +376,48 @@ mod tests {
     }
 
     #[test]
+    fn direct_checkpoints_cannot_gain_planning_authority() {
+        let state = RunState::direct_fixture("running");
+        let mut wire = json!(state);
+        assert_eq!(serde_json::from_value::<RunState>(wire.clone()).unwrap(), state);
+        for phase in ["planning", "planning_failed", "awaiting_approval", "rejected", "publishing"] {
+            wire["phase"] = json!(phase);
+            assert!(serde_json::from_value::<RunState>(wire.clone()).is_err());
+        }
+        assert!(serde_json::from_value::<RunState>(json!(RunState::fixture("running", false))).is_err());
+    }
+
+    #[test]
     fn approval_and_worker_progress_cannot_override_the_wrong_scheduling_owner() {
         use Transition::*;
-        for direct in [true, false] {
+        let mut direct = Snapshot::default();
+        assert!(!direct.execution_admitted());
+        direct.lifecycle.advance(Approve);
+        assert!(!direct.execution_admitted());
+        direct.lifecycle.advance(OpenDirect(DirectOrigin::HomePrompt));
+        assert!(direct.execution_admitted());
+        direct.lifecycle.advance(Stop);
+        direct.lifecycle.advance(Pause);
+        for invalid in [Plan, PlanFailed, Review, Approve, Reject, Draft { empty: false },
+            OpenDirect(DirectOrigin::Standalone)] {
+            direct.lifecycle.advance(invalid);
+            assert!(direct.execution_admitted() && !direct.approved());
+            assert_eq!(direct.direct_origin(), Some(DirectOrigin::HomePrompt));
+            assert!(direct.paused && direct.stop_requested);
+            assert_eq!(direct.phase, RunPhase::Paused);
+        }
+
+        for transition in [Pause, Publish, Merge, PublicationFailed, LaunchResult] {
             let mut state = Snapshot::default();
             state.lifecycle.advance(Plan);
             state.lifecycle.advance(Stop);
             state.lifecycle.advance(Draft { empty: false });
-            state.lifecycle.advance(Approve { direct });
-            assert!(state.approved);
-            assert_eq!(state.paused, direct);
-            assert_eq!(state.stop_requested, direct);
-            assert_eq!(
-                state.phase,
-                if direct {
-                    RunPhase::Paused
-                } else {
-                    RunPhase::Running
-                }
-            );
-        }
-        for transition in [Pause, Publish, Merge, PublicationFailed, LaunchResult] {
-            let mut state = Snapshot::default();
-            state.lifecycle.advance(Approve { direct: false });
+            state.lifecycle.advance(OpenDirect(DirectOrigin::Standalone));
+            assert!(!state.execution_admitted());
+            state.lifecycle.advance(Approve);
+            assert!(state.approved() && state.execution_admitted());
+            assert!(!state.paused && !state.stop_requested);
+            assert_eq!(state.phase, RunPhase::Running);
             state.lifecycle.advance(transition);
             let owner = state.lifecycle;
             for progress in [

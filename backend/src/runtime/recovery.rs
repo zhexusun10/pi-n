@@ -56,7 +56,7 @@ impl Runtime {
         }
         self.sync_failed_node_models(None)?;
         self.recover_publication()?;
-        if self.state.approved
+        if self.state.execution_admitted()
             && !matches!(
                 self.state.phase,
                 RunPhase::Completed
@@ -74,7 +74,7 @@ impl Runtime {
     /// source: after Finished only Settled remains, never a write-back or retry.
     pub(crate) fn interrupt_scheduling(&mut self) -> Result<(), String> {
         if self.is_serial()
-            && self.state.phase == RunPhase::Running
+            && matches!(self.state.phase, RunPhase::Running | RunPhase::Followup)
             && !self.state.paused
             && !self.state.stop_requested
             && self

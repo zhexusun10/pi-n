@@ -1,6 +1,5 @@
 import type { Snapshot } from "../../../types";
 import { runPermissions, capabilityReason } from "../../../lib/runCapabilities";
-import { resolveGraphPhase } from "../../../lib/graphPhase";
 
 export function manualNodeControl(state: Snapshot) {
   const action = runPermissions(state).addManualNode;
@@ -9,13 +8,12 @@ export function manualNodeControl(state: Snapshot) {
 
 // Presentation may explain why a control is disabled. Only its projection
 // authorizes it; a paused Run can still have draining or publishing writers.
-export function graphControls(state: Snapshot, isPlanning: boolean, active: boolean, publishing: boolean, publicationFailed: boolean) {
+export function graphControls(state: Snapshot, isPlanning: boolean) {
   const permissions = runPermissions(state);
   const retry = permissions.retryPublication;
   const resumable = permissions.resume.allowed;
-  const graphPhase = resolveGraphPhase({ isPlanning, approved: state.approved, paused: state.paused,
-    canResume: resumable, publishing, publicationFailed, phase: state.phase, active,
-    nodes: state.nodes, executions: state.executions, mergers: state.mergers });
+  // A local Planner preview may precede its first committed observation.
+  const graphPhase = isPlanning && !state.approved ? "planning" : state.workbench?.graphOverride ?? state.phase;
   const canContinue = resumable || (!permissions.pause.allowed && state.paused);
   const toggle = canContinue ? "resume" : "pause";
   const enabled = permissions[toggle].allowed;

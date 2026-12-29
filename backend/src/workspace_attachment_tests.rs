@@ -432,7 +432,7 @@ fn pre_run_attachments_are_adopted_into_new_runs_exposed_read_only_and_isolated_
 }
 
 #[test]
-fn serial_initial_route_delivers_images_to_first_job_and_survives_replay() {
+fn direct_opening_delivers_images_to_first_job_and_survives_replay() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("data");
     let repo = temp.path().join("repo");
@@ -446,22 +446,15 @@ fn serial_initial_route_delivers_images_to_first_job_and_survives_replay() {
         original_path: None,
     };
     let mut runtime = Runtime::open(&root).unwrap();
-    let graph: Graph = serde_json::from_value(serde_json::json!({
-        "nodes": [{ "id": "task", "task": "Explain this screenshot" }],
-        "edges": [],
-    }))
-    .unwrap();
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": repo,
         "model": "test/model",
         "maxParallel": 1,
     }))
     .unwrap();
-    runtime.create(graph, config).unwrap();
     runtime
-        .set_route_with_images("serial", Some(vec![image.clone()]))
+        .open_direct_fixture("Explain this screenshot".into(), config, Some(vec![image.clone()]))
         .unwrap();
-    runtime.approve().unwrap();
     let run_id = runtime.state.run_id.clone();
 
     // Replay from SQLite before dispatch must retain the initial images.
@@ -660,24 +653,18 @@ fn prune_orphaned_unscoped_removes_only_stale_unowned_directories() {
 }
 
 #[test]
-fn snapshot_metadata_strips_duplicate_node_images_while_preserving_routed_event_images() {
+fn snapshot_metadata_strips_duplicate_node_images_while_preserving_direct_opening_images() {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("repo");
     init_repo(&repo);
     let root = temp.path().join("data");
     let mut runtime = Runtime::open(&root).unwrap();
-    let graph: Graph = serde_json::from_value(serde_json::json!({
-        "nodes": [{ "id": "task", "task": "Inspect image" }],
-        "edges": [],
-    }))
-    .unwrap();
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": repo,
         "model": "test/model",
         "maxParallel": 1,
     }))
     .unwrap();
-    runtime.create(graph, config).unwrap();
     let image = crate::model::ImageAttachment {
         r#type: "image".into(),
         mime_type: "image/png".into(),
@@ -686,7 +673,7 @@ fn snapshot_metadata_strips_duplicate_node_images_while_preserving_routed_event_
         original_path: None,
     };
     runtime
-        .set_route_with_images("serial", Some(vec![image]))
+        .open_direct_fixture("Inspect image".into(), config, Some(vec![image]))
         .unwrap();
 
     let view = crate::snapshot_view::snapshot_metadata(&runtime.state).unwrap();
@@ -694,13 +681,13 @@ fn snapshot_metadata_strips_duplicate_node_images_while_preserving_routed_event_
         view["nodes"]["task"].get("instructionImages").is_none(),
         "node state must not duplicate base64 images already carried on events"
     );
-    let routed = view["events"]
+    let opening = view["events"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|event| event["type"] == "routed")
+        .find(|event| event["type"] == "direct_opened")
         .unwrap();
-    assert_eq!(routed["images"][0]["data"], "iVBORw0KGgo=");
+    assert_eq!(opening["images"][0]["data"], "iVBORw0KGgo=");
 }
 
 #[test]
@@ -839,11 +826,6 @@ fn pre_run_original_image_paths_are_adopted_by_run_and_preserved_from_orphan_pru
     let original_display = attachment_inputs::display_path(&original);
 
     let mut runtime = Runtime::open(&root).unwrap();
-    let graph: Graph = serde_json::from_value(serde_json::json!({
-        "nodes": [{ "id": "task", "task": "Inspect this photo" }],
-        "edges": [],
-    }))
-    .unwrap();
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": repo,
         "model": "test/model",
@@ -851,7 +833,6 @@ fn pre_run_original_image_paths_are_adopted_by_run_and_preserved_from_orphan_pru
         "maxFeedback": 1,
     }))
     .unwrap();
-    runtime.create(graph, config).unwrap();
     let image = crate::model::ImageAttachment {
         r#type: "image".into(),
         mime_type: "image/webp".into(),
@@ -860,7 +841,7 @@ fn pre_run_original_image_paths_are_adopted_by_run_and_preserved_from_orphan_pru
         original_path: Some(original_display.clone()),
     };
     runtime
-        .set_route_with_images("serial", Some(vec![image]))
+        .open_direct_fixture("Inspect this photo".into(), config, Some(vec![image]))
         .unwrap();
 
     // Cleanup ownership must include the adopted pre-run original image directory.

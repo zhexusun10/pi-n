@@ -81,11 +81,22 @@ fn mixed_live_batch_rebuilds_once_when_a_session_first_activates_a_charge() {
     }
 }
 
+fn graph_draft() -> EventKind {
+    EventKind::Created {
+        goal: "work".into(),
+        graph: crate::model::direct_graph("work"),
+        config: Default::default(),
+        planning_id: None,
+        planning: None,
+    }
+}
+
 #[test]
 fn unsupported_checkpoint_is_reported_and_preserved_across_reads_and_saves() {
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     let mut state = Snapshot { run_id: "adaptive".into(), ..Default::default() };
     store.append_batch(&mut state, vec![
+        graph_draft(),
         EventKind::Approved { base: String::new() },
         EventKind::SourceSnapshotted { head: "first".into() },
         EventKind::ManualGraphRevised {
@@ -114,6 +125,7 @@ fn retention_keeps_covered_and_later_heads_but_releases_only_completed_views() {
     let mut store = Store::open(Path::new(":memory:")).unwrap();
     let mut live = Snapshot { run_id: "graph".into(), ..Default::default() };
     store.append_batch(&mut live, vec![
+        graph_draft(),
         EventKind::Approved { base: "base".into() },
         EventKind::Prepared { execution_id: "old".into(), head: "prepared".into() },
         EventKind::ManualGraphRevised {
@@ -130,7 +142,7 @@ fn retention_keeps_covered_and_later_heads_but_releases_only_completed_views() {
     assert_eq!(state.latest_source_base, live.latest_source_base);
     assert!(state.events.is_empty());
     assert_eq!(covered, BTreeSet::from(["base".into(), "prepared".into(), "revision".into(), "published".into()]));
-    store.append(&mut live, EventKind::Approved { base: "next".into() }).unwrap();
+    store.append_batch(&mut live, vec![graph_draft(), EventKind::Approved { base: "next".into() }]).unwrap();
     let collect = || crate::cleanup::shadow_retention_for_repository(&store, "", None).unwrap();
     let mut expected = covered;
     expected.insert("next".into());

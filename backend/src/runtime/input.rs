@@ -129,9 +129,8 @@ impl Runtime {
                     ..
                 } => target == node && (!repairing || !human)
                     && has_message_content(instruction, images.as_deref()),
-                // Direct's opening images live on Routed, not Invalidated.
-                // They belong to that dispatch, not a later empty Continue.
-                EventKind::Routed { plan_type, images: Some(_) } => plan_type == "serial" && node == "task",
+                // The opening belongs to the first dispatch, never a later Continue.
+                EventKind::DirectOpened { .. } => node == "task",
                 EventKind::ConversationEdited { target, .. } => target == node,
                 EventKind::FeedbackContinuationQueued { node: target, .. } => target == node,
                 _ => false,
@@ -197,7 +196,8 @@ impl Runtime {
         let literal_slash = match &source {
             InputSource::Bound { input, .. } => input.literal_slash,
             InputSource::NewSession | InputSource::FailedBeforeSession if self.is_serial() && state.edit_execution_id.is_none() => {
-                self.state.planning.as_ref().is_some_and(|p| p.literal_slash)
+                matches!(self.state.events.first().map(|event| &event.kind),
+                    Some(EventKind::DirectOpened { literal_slash: true, .. }))
             }
             _ if include_instruction && !state.instruction.is_empty() => literal_instruction,
             _ => state.pending_messages.first().is_some_and(|m| m.literal_slash),

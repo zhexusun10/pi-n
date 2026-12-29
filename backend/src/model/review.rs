@@ -135,7 +135,7 @@ impl Snapshot {
         }
         (owner.trim().is_empty()
             || self.run_id != owner
-            || self.plan_type.as_deref() != Some("graph")
+            || self.plan_type() != Some("graph")
             || self.config.is_none()
             || self.phase.owns_publication())
         .then_some("Graph is no longer available for revision")
@@ -229,10 +229,10 @@ impl Snapshot {
     /// Determine which delivery a new or admitted review may refer to.
     /// A standalone follow-up has no automatic graph review of its own.
     fn review_delivery(&self) -> Option<Delivery<'_>> {
-        if self.plan_type.as_deref() != Some("graph")
+        if self.plan_type() != Some("graph")
             || !self.config.as_ref().is_some_and(|config| config.post_task_review)
             || (self.phase != RunPhase::Completed && self.review_graph.is_none())
-            || !self.approved
+            || !self.approved()
             || self.paused
             || self.stop_requested
             || self.activity_facts().has_active_executions()

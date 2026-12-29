@@ -12,7 +12,17 @@ enum Target<'a> {
     Startup { index: usize, seen: i64 },
 }
 
+impl ControlRequest {
+    pub(in crate::server) fn stop_requires_direct(&self) -> ApiResult<bool> {
+        Target::decode(self).map(|(_, target)| target.requires_direct())
+    }
+}
+
 impl<'a> Target<'a> {
+    fn requires_direct(&self) -> bool {
+        matches!(self, Self::Direct(_) | Self::Startup { .. })
+    }
+
     fn decode(request: &'a ControlRequest) -> ApiResult<(&'a str, Self)> {
         use ControlAction::*;
         let run = request.run_id.as_deref().filter(|id| !id.trim().is_empty())
@@ -41,13 +51,18 @@ impl<'a> Target<'a> {
         Ok((run, target))
     }
 
-    fn decide(self, state: &Snapshot, serial: bool, published: Option<&str>) -> ApiResult<Decision> {
+    fn decide(self, state: &Snapshot, published: Option<&str>) -> ApiResult<Decision> {
         let stale = || ApiError::conflict("Stop target changed; reload this conversation");
+        // The request shape does not select the mode. Even a Compile graph
+        // with just a single node named task needs a node-scoped Stop.
+        if state.is_direct() != self.requires_direct() || state.phase == RunPhase::Empty {
+            return Err(stale());
+        }
         match self {
             Self::Planner(id) => {
                 // A revision may be published before its first summary. It
                 // can also have committed while its lifecycle is retiring.
-                if serial || published != Some(id) || state.planning_turns.get(id)
+                if published != Some(id) || state.planning_turns.get(id)
                     .is_some_and(|summary| summary.status.as_deref() != Some("running"))
                 {
                     return Err(stale());
@@ -55,7 +70,7 @@ impl<'a> Target<'a> {
                 Ok(Decision::Planner(Uuid::parse_str(id).map_err(|_| stale())?))
             }
             Self::Run => {
-                if serial || state.stop_requested || matches!(state.phase,
+                if state.stop_requested || matches!(state.phase,
                     RunPhase::Empty | RunPhase::Rejected | RunPhase::Completed | RunPhase::LaunchingResult)
                 {
                     return Err(stale());
@@ -80,7 +95,7 @@ impl<'a> Target<'a> {
                 }
                 Ok(Decision::Commit(plan))
             }
-            Self::Direct(id) if serial => {
+            Self::Direct(id) => {
                 if state.latest_attempt("task").is_some_and(|e| e.id == id && e.status == "completed")
                     && state.nodes.get("task").is_some_and(|n| n.status == "completed")
                 {
@@ -93,7 +108,7 @@ impl<'a> Target<'a> {
                 plan.workers.push(("task".into(), id.into()));
                 Ok(Decision::Commit(plan))
             }
-            Self::Startup { index, seen } if serial => {
+            Self::Startup { index, seen } => {
                 // Both coordinates must describe the same pre-Started view.
                 // A cursor from another Run or after Started is not a slot.
                 if !RunDecision::DirectDispatch.is_current(state, seen)
@@ -104,31 +119,19 @@ impl<'a> Target<'a> {
                     return Err(stale());
                 }
                 if let Some(attempt) = state.executions.get(index) {
-                    return Target::Direct(&attempt.id).decide(state, serial, published);
+                    return Target::Direct(&attempt.id).decide(state, published);
                 }
                 if index != state.executions.len() {
                     return Err(stale());
                 }
-                if index == 0 && state.phase == RunPhase::Planning && !state.approved {
-                    // Preserve the opening message and attachments. Approval
-                    // will pause before the first dispatch; no Planner to kill.
-                    if state.stop_requested {
-                        return Ok(Decision::Unchanged);
-                    }
-                    return Ok(Decision::Commit(Batch {
-                        events: vec![EventKind::StopRequested],
-                        ..Default::default()
-                    }));
-                }
                 match state.nodes.get("task").map(|node| node.status.as_str()) {
                     Some("completed") => Ok(Decision::Unchanged),
-                    Some("waiting" | "dirty") if state.approved && !state.paused => {
+                    Some("waiting" | "dirty") if state.execution_admitted() && !state.paused && !state.stop_requested => {
                         Ok(Decision::Commit(Batch::pause(state)))
                     }
                     _ => Err(stale()),
                 }
             }
-            _ => Err(ApiError::invalid("Direct Stop requires a Direct Run")),
         }
     }
 }
@@ -210,7 +213,7 @@ impl RunCommand<'_> {
         } else {
             None
         };
-        match target.decide(&runtime.state, runtime.is_serial(), published.as_deref())? {
+        match target.decide(&runtime.state, published.as_deref())? {
             Decision::Unchanged => Ok(runtime.capture_snapshot()),
             Decision::Planner(id) => {
                 // Only the Planner lifecycle can commit its own terminal.

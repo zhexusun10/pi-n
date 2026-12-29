@@ -394,20 +394,11 @@ fn ambient_outbox_startup_retry_freezes_direct_state_before_accepting_followups(
         let _inbox = changes::Inbox::register(&root);
         let encoded = inspect_subscription(&repo);
         changes::subscription(&root, "inspect", Some((repo, &encoded, true)));
-        let graph = Graph {
-            nodes: vec![Node {
-                isolated_workspace: None,
-                id: "task".into(),
-                task: "test".into(),
-            }],
-            edges: vec![],
-        };
         let config =
             serde_json::from_value(json!({"repository":repo,"model":"test/model"})).unwrap();
-        runtime.create(graph, config).unwrap();
+        runtime.open_direct_fixture("test".into(), config, None).unwrap();
         let run = runtime.state.run_id.clone();
-        runtime.set_route("serial").unwrap();
-        runtime.approve().unwrap();
+        assert!(store.provisional(&run, TURN).unwrap().is_none(), "opening is not a reply");
         let first = runtime.jobs().unwrap().remove(0);
         runtime.finish_test_turn(&first, "first");
         let dir = root.join("sessions").join(&first.execution.id);

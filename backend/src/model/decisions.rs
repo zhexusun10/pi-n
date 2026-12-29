@@ -165,6 +165,9 @@ impl RunDecision<'_> {
                             | EventKind::Invalidated { .. }
                             | EventKind::ConversationEdited { .. }
                             | EventKind::DraftEdited { .. }
+                            | EventKind::NodeTaskUpdated { .. }
+                            | EventKind::NodeMessaged { .. }
+                            | EventKind::Steered { .. }
                     )
             }
             Self::Recovery(action) => action.replaced_by(state, event),
@@ -191,7 +194,8 @@ impl Snapshot {
     }
 
     pub(crate) fn awaiting_approval(&self) -> bool {
-        !self.approved && self.phase == RunPhase::AwaitingApproval
+        matches!(self.entry, super::RunEntry::Compile { approved: false })
+            && self.phase == RunPhase::AwaitingApproval
     }
 
     pub(crate) fn approval_sequence(&self) -> Option<i64> {
@@ -325,6 +329,7 @@ mod tests {
                     NodeEdit("a"),
                     PlannerContinuation,
                     Draft,
+                    DirectDispatch,
                     resume,
                     retry,
                     resolve,

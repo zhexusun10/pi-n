@@ -7,15 +7,16 @@ import { availableCatalogModels, modelRoles, normalizeModelThinkingLevels, resol
 import { LazyScopedModelsModal } from "./modals/lazyDialogs";
 import { SettingsSelect } from "./ui/SettingsSelect";
 
-export function roleModelFields(config: Config, catalog?: ProviderCatalog) {
-  const draft = normalizeModelThinkingLevels(config, catalog);
+export function roleModelFields(config: Config, catalog?: ProviderCatalog, directConversation = false) {
+  const draft = normalizeModelThinkingLevels(config, catalog, directConversation);
   const isHidden = (key: string) => catalog?.hiddenModels?.includes(key) || catalog?.models.some(model => `${model.provider}/${model.id}` === key && model.hidden);
   const available = availableCatalogModels(catalog).map(item => {
     const value = `${item.provider}/${item.id}`;
     return { value, label: item.name || item.id, description: value, valueDetail: item.provider };
   });
   const nodeDefault = available.find(item => item.value === draft.model);
-  const fields = modelRoles.map(role => {
+  const roles = directConversation ? modelRoles.filter(role => role.id === "nodeAgent") : modelRoles;
+  const fields = roles.map(role => {
     const model = draft.roleModels?.[role.id]?.model || (role.id === "nodeAgent" ? draft.model : "");
     const missing = model && !available.some(item => item.value === model);
     // Capabilities follow the saved/inherited model, not an environment override.
@@ -49,15 +50,16 @@ export function roleModelFields(config: Config, catalog?: ProviderCatalog) {
   return { draft, available, fields, isHidden };
 }
 
-export function RoleModelSettings({ config, setConfig, catalog, envOverrides = {}, busy }: {
+export function RoleModelSettings({ config, setConfig, catalog, envOverrides = {}, busy, directConversation = false }: {
   config: Config;
   setConfig: React.Dispatch<React.SetStateAction<Config>>;
   catalog?: ProviderCatalog;
   envOverrides?: Record<string, string>;
+  directConversation?: boolean;
   busy: boolean;
 }) {
   const [scopedModelsOpen, setScopedModelsOpen] = useState(false);
-  const { available, fields, isHidden } = React.useMemo(() => roleModelFields(config, catalog), [config, catalog]);
+  const { available, fields, isHidden } = React.useMemo(() => roleModelFields(config, catalog, directConversation), [config, catalog, directConversation]);
   const displayOverride = (role: ModelRole, { model, thinkingLevel }: ReturnType<typeof roleModelConfig>) => {
     if (!model) return t("未设置模型");
     const selected = catalog?.models.find(item => `${item.provider}/${item.id}` === model);
@@ -88,13 +90,13 @@ export function RoleModelSettings({ config, setConfig, catalog, envOverrides = {
               <label className="form-field">
                 <span>{t("模型")}</span>
                 <SettingsSelect label={t("模型")} menuClassName="settings-model-menu" {...model} disabled={busy || model.disabled} onChange={value => {
-                  setConfig(prev => normalizeModelThinkingLevels(updateRoleModelConfig(prev, role.id, { model: value }), catalog));
+                  setConfig(prev => normalizeModelThinkingLevels(updateRoleModelConfig(prev, role.id, { model: value }), catalog, directConversation));
                 }} />
               </label>
               <label className="form-field">
                 <span>{t("思维等级")}</span>
                 <SettingsSelect label={t("思维等级")} {...thinking} disabled={busy || thinking.disabled} onChange={value => {
-                  setConfig(prev => normalizeModelThinkingLevels(updateRoleModelConfig(prev, role.id, { thinkingLevel: value }), catalog));
+                  setConfig(prev => normalizeModelThinkingLevels(updateRoleModelConfig(prev, role.id, { thinkingLevel: value }), catalog, directConversation));
                 }} />
               </label>
             </div>
@@ -107,7 +109,7 @@ export function RoleModelSettings({ config, setConfig, catalog, envOverrides = {
             )}
             {hidden && <small className="role-model-warning">{t("已选模型被全局隐藏；现有配置保持不变，可在管理可见模型中恢复显示。")}</small>}
             {unavailable && <small className="role-model-warning">{t("当前使用的模型不可用，请先认证对应 Provider 或重新选择可用模型。")}</small>}
-            {role.id === "nodeAgent" && (envOverrides.merger || envOverrides.mergerThinking) && (
+            {!directConversation && role.id === "nodeAgent" && (envOverrides.merger || envOverrides.mergerThinking) && (
               <small className="role-model-warning">
                 {t("Merger 环境变量覆盖：")}{displayOverride("nodeAgent", roleModelConfig(config, "merger", envOverrides))}
               </small>

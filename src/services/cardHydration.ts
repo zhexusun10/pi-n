@@ -272,7 +272,7 @@ export function applyHydratedCardPatches(
       ...(patch?.args !== undefined ? { args: patch.args } : {}),
       ...(patch?.argsTruncated !== undefined ? { argsTruncated: patch.argsTruncated } : {}),
       ...(patch?.result !== undefined ? { result: patch.result, codeModeOutput: patch.codeModeOutput } : {}),
-      ...(patch?.truncated !== undefined ? { truncated: item.truncated || patch.truncated } : {}),
+      ...(patch?.truncated !== undefined ? { truncated: item.truncated ?? patch.truncated } : {}),
       argsOmitted: argsOmitted || undefined,
       resultOmitted: resultOmitted || undefined,
       bodyOmitted: bodyOmitted || undefined,

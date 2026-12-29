@@ -255,6 +255,7 @@ impl MergerTarget {
             },
             EventKind::MergerContinued {
                 execution_id: execution.id.clone(),
+                identity: input.identity.clone(),
                 previous_execution_id: previous.id.clone(),
                 node: previous.node.clone(),
                 instruction: input.instruction.clone(),
@@ -292,7 +293,7 @@ impl Input {
                 .find(|m| m.id == previous_id && m.node == node)
                 .ok_or_else(|| ApiError::missing("Merger execution not found in this Run"))?;
             // A retry remains valid after the new writer has already settled.
-            if self.node_recorded(&runtime.state, &node, Some(&previous_id))? {
+            if self.recorded(&runtime.state, &node)? {
                 return Ok(runtime.capture_snapshot());
             }
             MergerTarget::select(service, &runtime, previous)?

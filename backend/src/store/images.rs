@@ -1,4 +1,4 @@
-//! Run-local content storage for image data shared by routing, queued turns,
+//! Run-local content storage for image data shared by openings, queued turns,
 //! dispatch receipts and checkpoints. References exist only in SQLite JSON;
 //! an ordinary ImageAttachment always carries a string, never a lookup token.
 use crate::model::EventKind;
@@ -87,10 +87,13 @@ impl Blobs {
                     ))
                 }
                 None => {
-                    tx.prepare_cached(
+                    let inserted = tx.prepare_cached(
                         "INSERT INTO event_images(run_id,digest,data) VALUES(?1,?2,?3)",
                     )?
                     .execute(params![run, key, data])?;
+                    if inserted != 1 {
+                        return Err(rusqlite::Error::StatementChangedRows(inserted));
+                    }
                 }
             }
         }
@@ -102,6 +105,7 @@ pub(super) fn encode(kind: &EventKind) -> Result<(String, Blobs), String> {
     // Preserve the single-pass encoder for everything except image-bearing events.
     let has_images = match kind {
         EventKind::PlannerSteerSubmitted { images, .. }
+        | EventKind::DirectOpened { images, .. }
         | EventKind::Routed { images, .. }
         | EventKind::NodeInputBound { images, .. }
         | EventKind::MergerContinued { images, .. }

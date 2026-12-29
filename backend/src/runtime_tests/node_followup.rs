@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn messaging_completed_node_preserves_its_result_and_running_downstream() {
+fn queued_child_input_keeps_its_completed_parent_and_running_writer_protected() {
     let graph = Graph {
         nodes: ["parent", "child"]
             .into_iter()
@@ -18,8 +18,27 @@ fn messaging_completed_node_preserves_its_result_and_running_downstream() {
         }],
     };
     let (_temp, _source, mut runtime) = setup(true, graph);
+    let images = Some(vec![ImageAttachment {
+        r#type: "image".into(),
+        mime_type: "image/png".into(),
+        data: "abc".into(),
+        name: None,
+        original_path: None,
+    }]);
+    let draft = runtime.state.event_cursor();
+    assert!(runtime.intervene_with_images("child", "not approved", images.clone()).is_err());
+    assert_eq!(runtime.state.event_cursor(), draft);
     runtime.approve().unwrap();
     let parent = runtime.jobs().unwrap().remove(0);
+    runtime.intervene_with_images("child", "  new instruction  ", images.clone()).unwrap();
+    let queued = runtime.store.load(&runtime.state.run_id).unwrap();
+    let message = queued.events.last().unwrap();
+    assert!(matches!(&message.kind, EventKind::NodeMessaged {
+        node, instruction, images: saved, queued: true, ..
+    } if node == "child" && instruction == "new instruction" && saved == &images));
+    assert_eq!(queued.nodes["child"].pending_messages.len(), 1);
+    assert_eq!(queued.nodes["child"].pending_messages[0].sequence, message.sequence);
+    assert!(runtime.jobs().unwrap().is_empty(), "the parent still owns the dependency");
     runtime
         .finish(
             &parent.execution,
@@ -29,42 +48,37 @@ fn messaging_completed_node_preserves_its_result_and_running_downstream() {
     let child = runtime.jobs().unwrap().remove(0);
     let before = runtime.state.nodes.clone();
     let executions = runtime.state.executions.len();
-    let images = Some(vec![ImageAttachment {
-        r#type: "image".into(),
-        mime_type: "image/png".into(),
-        data: "abc".into(),
-        name: None,
-        original_path: None,
-    }]);
-    runtime
-        .message_completed_node("parent", "  new instruction  ", images.clone())
-        .unwrap();
-    assert_eq!(
-        serde_json::to_value(&runtime.state.nodes).unwrap(),
-        serde_json::to_value(before).unwrap()
-    );
+    assert_eq!(child.execution.node, "child");
+    assert_eq!(child.task.matches("new instruction").count(), 1);
+    assert_eq!(child.images, images);
+    assert!(runtime.state.nodes["child"].pending_messages.is_empty());
+    assert_eq!(runtime.state.nodes["parent"].status, "completed");
+    let cursor = runtime.state.event_cursor();
+    // Once the dependent owns its input the parent's result cannot be
+    // invalidated. Neither producer is a waiting queue target anymore.
+    let blocked = runtime.intervene_with_images("parent", "new instruction", images).unwrap_err();
+    assert!(blocked.contains("dependent nodes"), "{blocked}");
+    for node in ["parent", "child"] {
+        assert!(!runtime.queue_waiting_node_message(node, "no", None, None).unwrap());
+    }
+    assert!(runtime.intervene("parent", "   ").is_err());
+    assert_eq!(serde_json::to_value(&runtime.state.nodes).unwrap(), serde_json::to_value(&before).unwrap());
     assert_eq!(runtime.state.executions.len(), executions);
     assert_eq!(runtime.state.nodes["child"].status, "running");
     assert!(runtime.jobs().unwrap().is_empty());
     let replayed = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert!(
-        matches!(replayed.events.last().unwrap().kind, EventKind::NodeMessaged {
-        ref node, ref instruction, images: ref saved, queued: false, ..
-    } if node == "parent" && instruction == "new instruction" &&
-        serde_json::to_value(saved).unwrap() == serde_json::to_value(&images).unwrap())
-    );
-    assert!(runtime.message_completed_node("child", "no", None).is_err());
-    assert!(runtime
-        .message_completed_node("parent", "   ", None)
-        .is_err());
-    assert_eq!(
-        runtime.state.executions.last().unwrap().id,
-        child.execution.id
-    );
+    for state in [&runtime.state, &replayed] {
+        assert_eq!(state.event_cursor(), cursor);
+        assert_eq!(state.executions.last().unwrap().id, child.execution.id);
+        assert_eq!(state.nodes["parent"].head, before["parent"].head);
+        assert_eq!(state.nodes["child"].status, "running");
+        assert!(state.nodes["child"].pending_messages.is_empty());
+        assert_eq!(state.events.iter().filter(|e| matches!(e.kind, EventKind::NodeMessaged { .. })).count(), 1);
+    }
 }
 
 #[test]
-fn message_after_run_completed_keeps_it_completed() {
+fn completed_run_cannot_accept_an_input_into_a_waiting_queue() {
     let (_temp, _source, mut runtime) = setup(true, single());
     runtime.approve().unwrap();
     let job = runtime.jobs().unwrap().remove(0);
@@ -76,14 +90,21 @@ fn message_after_run_completed_keeps_it_completed() {
         .unwrap();
     runtime.emit(EventKind::Settled).unwrap();
     let head = runtime.state.nodes["task"].head.clone();
-    runtime
-        .message_completed_node("task", "hello", None)
-        .unwrap();
-    assert_eq!(runtime.state.phase, "completed");
-    assert_eq!(runtime.state.nodes["task"].head, head);
-    assert_eq!(runtime.state.nodes["task"].status, "completed");
-    assert_eq!(runtime.state.executions.len(), 1);
+    let cursor = runtime.state.event_cursor();
+    assert!(!runtime.queue_waiting_node_message("task", "hello", None, None).unwrap());
+    assert!(runtime.intervene("task", "  ").is_err());
     assert!(runtime.jobs().unwrap().is_empty());
+    let replayed = runtime.store.load(&runtime.state.run_id).unwrap();
+    for state in [&runtime.state, &replayed] {
+        assert_eq!(state.event_cursor(), cursor);
+        assert_eq!(state.phase, "completed");
+        assert!(state.approved());
+        assert_eq!(state.nodes["task"].head, head);
+        assert_eq!(state.nodes["task"].status, "completed");
+        assert!(state.nodes["task"].pending_messages.is_empty());
+        assert_eq!(state.executions.len(), 1);
+        assert_eq!(state.executions[0].id, job.execution.id);
+    }
 }
 
 #[test]
@@ -117,9 +138,7 @@ fn intervention_continues_the_previous_result_in_place() {
 
 #[test]
 fn serial_followup_resumes_completed_pi_session_with_images_after_settlement() {
-    let (_temp, _source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let (_temp, _source, mut runtime) = setup_direct(true);
     let first = runtime.jobs().unwrap().remove(0);
     record_session(&runtime, &first.execution);
     runtime
@@ -162,9 +181,7 @@ fn serial_followup_resumes_completed_pi_session_with_images_after_settlement() {
 fn messaging_a_failed_node_resumes_its_session_without_a_successful_result() {
     for route in ["graph", "serial"] {
         for paused in [false, true] {
-            let (_temp, _source, mut runtime) = setup(true, single());
-            runtime.set_route(route).unwrap();
-            runtime.approve().unwrap();
+            let (_temp, _source, mut runtime) = setup_admitted(route, single());
             let failed = runtime.jobs().unwrap().remove(0);
             runtime
                 .finish(&failed.execution, Err("Provider failed".into()))
@@ -374,9 +391,7 @@ fn failed_preflight_edit_requires_a_genuinely_unwritten_session() {
 #[cfg(feature = "fixture")]
 #[test]
 fn failed_followup_cannot_claim_a_deleted_completed_session_as_preflight() {
-    let (_temp, _source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let (_temp, _source, mut runtime) = setup_direct(true);
     let first = runtime.jobs().unwrap().remove(0);
     let file = feedback_workspace::history(&runtime, &first, &first.task);
     runtime.finish(&first.execution, Ok((runtime.state.base.clone(), "done".into()))).unwrap();
@@ -466,7 +481,7 @@ fn messaging_a_failed_followup_keeps_the_original_session_and_last_result() {
 }
 
 #[test]
-fn mid_run_completed_node_message_keeps_worktree_semantics() {
+fn mid_run_intervention_on_a_completed_node_keeps_worktree_semantics() {
     let graph = Graph {
         nodes: vec![
             Node {
@@ -543,6 +558,7 @@ fn failed_node_intervention_resumes_running_phase_and_clears_needs_attention() {
     runtime.state.phase = "needs_attention".into();
     runtime
         .emit(EventKind::Steered {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
             execution_id: retry_job.execution.id.clone(),
             node: "task".into(),
             instruction: "steer msg".into(),

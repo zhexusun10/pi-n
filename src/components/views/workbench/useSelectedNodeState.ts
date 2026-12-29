@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { t } from "../../../i18n";
 import type { Config, Execution } from "../../../types";
 import { graphCardIds, selectedMergerNode } from "../../../lib/graphNodeIdentity";
-import { hasPendingNodeInput, isNodeWorking, nodeDependenciesCompleted } from "../../../lib/nodeWorking";
+import { isNodeWorking } from "../../../lib/nodeWorking";
 import { getMergerSystemPrompt } from "../../../services/mergerPrompt";
 import { transcriptApi } from "../../../services/backend/transcripts";
 import { indexConversationBranch, type ConversationTurnShape } from "../../../services/conversationBranch";
@@ -56,8 +56,8 @@ export function useSelectedNodeState(options: UseSelectedNodeStateParams) {
   const selectedMerger = requested?.status === "running" ? requested :
     mergerAttempts.find(item => item.status === "running") ?? requested ?? mergerAttempts.at(-1);
   const selectedMergerRunning = selectedMerger?.status === "running";
-  const completedMergerReadOnly = selectedMerger?.status === "completed";
-  const selectedMergerContinuable = selectedMerger?.status === "failed";
+  const completedMergerReadOnly = selectedMerger?.composer === "read_only";
+  const selectedMergerContinuable = selectedMerger?.composer === "continue";
   // Publication can be an intermediate handoff. Wait for its recorded prompt
   // instead of guessing it from the user's goal.
   const fallback = useMemo(() => isNodeMergerSelected
@@ -97,15 +97,11 @@ export function useSelectedNodeState(options: UseSelectedNodeStateParams) {
     { id: `turn-0-${selectedNode.id}`, isInitial: true, executions: [] }, nodeMessages, attempts,
     (message, executions) => ({ id: message.id, isInitial: false, userMessage: message, executions }),
   ) : [], [selectedNode?.id, attempts, nodeMessages]);
-  // A Merger has its own process, independent of the node's preparation cycle.
-  const readyForDispatch = state.approved && !!selectedNode &&
-    nodeDependenciesCompleted(state.graph, state.nodes, selectedNode.id);
   const latest = nodeTurns.at(-1);
   const unassigned = !!latest && !latest.executions.length && !latest.userMessage?.executionId;
   const isSelectedNodeWorking = selectedMerger
     ? selectedMergerRunning || (pendingRequest && !completedMergerReadOnly && !selectedMergerContinuable)
-    : isNodeWorking(selectedState?.status, execution, pendingRequest, unassigned ? latest.userMessage : undefined,
-      state.paused, readyForDispatch, hasPendingNodeInput(selectedState));
+    : isNodeWorking(selectedState, execution, pendingRequest, unassigned ? latest.userMessage : undefined);
   const isSelectedNodeCompacting = isSelectedNodeWorking && !!execution?.id && !!compactingAttempts[execution.id];
   const waitingForNodeExecution = unassigned && latest.userMessage?.delivery !== "steered" &&
     (isSelectedNodeWorking || (pendingRequest && !latest.userMessage?.delivery));

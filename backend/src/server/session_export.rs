@@ -17,7 +17,7 @@ pub(super) fn main_session<'a>(
     Uuid::parse_str(&state.run_id).map_err(|_| "Invalid Run ID")?;
     // Export launches from the installation, not the caller's working directory.
     let root = root.canonicalize().map_err(|e| e.to_string())?;
-    if state.plan_type.as_deref() != Some("serial") {
+    if state.plan_type() != Some("serial") {
         return Ok(Some(MainSession {
             directory: root.join("planner-sessions").join(&state.run_id),
             id: &state.run_id,
@@ -226,7 +226,7 @@ mod tests {
             main_session_file(&root, &state).unwrap().unwrap().0,
             planner
         );
-        state.plan_type = Some("serial".into());
+        state.entry = crate::model::RunEntry::Direct { origin: crate::model::DirectOrigin::Standalone };
         state.graph.nodes.push(Node {
             isolated_workspace: None,
             id: "task".into(),

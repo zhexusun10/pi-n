@@ -140,7 +140,7 @@ impl Lifecycle {
             return;
         };
         let state = &runtime.state;
-        if !state.approved || !state.paused || state.phase != RunPhase::Paused || state.stop_requested {
+        if !state.approved() || !state.paused || state.phase != RunPhase::Paused || state.stop_requested {
             return;
         }
         // A later Pause belongs to the user even when the graph was already
@@ -209,7 +209,7 @@ impl Lifecycle {
             let schedule = same_run
                 && stop != Some(StopScope::Run)
                 && (self.revision || result.is_ok())
-                && runtime.state.approved
+                && runtime.state.approved()
                 && runtime.state.scheduling_in_progress()
                 && !runtime.state.stop_requested
                 && !runtime.state.paused;
@@ -248,12 +248,9 @@ impl Drop for Lifecycle {
 
 pub(super) fn approve_committed(
     runtime: &mut Runtime,
-    mode: &str,
     auto_approve: bool,
 ) -> ApiResult<()> {
-    if mode == "serial"
-        || (auto_approve && !runtime.state.approved && !runtime.state.graph.nodes.is_empty())
-    {
+    if auto_approve && !runtime.state.approved() && !runtime.state.graph.nodes.is_empty() {
         runtime.approve()?;
     }
     Ok(())
@@ -336,7 +333,7 @@ impl PendingDraft {
             Approval::Saved => {
                 if planning
                     || state.stop_requested
-                    || state.plan_type.as_deref() != Some("graph")
+                    || state.plan_type() != Some("graph")
                     || saved_auto_approve(&runtime) != Some(true)
                 {
                     return Ok(None);

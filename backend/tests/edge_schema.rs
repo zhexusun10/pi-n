@@ -58,6 +58,107 @@ fn edges_reject_retired_and_unknown_fields_and_missing_required_fields() {
 }
 
 #[test]
+fn graph_records_require_named_fields_at_every_depth() {
+    use serde::Deserialize as _;
+    let a = json!({"id":"a","task":"first"});
+    let b = json!({"id":"b","task":"second"});
+    for invalid in [
+        json!([[a], []]),
+        json!({"nodes":[["a","first",true]],"edges":[]}),
+        json!({"nodes":[a,b],"edges":[["a","b",false]]}),
+    ] {
+        let raw = invalid.to_string();
+        assert!(Graph::deserialize(&mut serde_json::Deserializer::from_str(&raw)).is_err(), "{raw}");
+        assert!(serde_json::from_str::<Graph>(&raw).is_err(), "{raw}");
+        assert!(serde_json::from_value::<Graph>(invalid).is_err(), "{raw}");
+    }
+}
+
+#[test]
+fn graph_edits_distinguish_omitted_fields_from_invalid_instructions() {
+    use pi_n::compiler::GraphPatch;
+
+    for invalid in [
+        json!([[], []]),
+        json!({"nodes":[["a","new",true,false]]}),
+        json!({"nodes":[{"id":"a","task":null}]}),
+        json!({"nodes":[{"id":"a","isolatedWorkspace":null}]}),
+        json!({"edges":[{"from":"a","to":"b","feedback":null}]}),
+        json!({"edges":[{"from":"a","to":"b","delet":true}]}),
+        json!({"nodes":[{"id":"a","task":"A"}],"edge":[]}),
+    ] {
+        assert!(serde_json::from_value::<GraphPatch>(invalid.clone()).is_err(), "{invalid}");
+    }
+    let patch: GraphPatch = serde_json::from_value(json!({
+        "nodes":[{"id":"a","isolatedWorkspace":false}], "edges":[{"from":"a","to":"b"}]
+    })).unwrap();
+    assert_eq!(patch.nodes[0].isolated_workspace, Some(false));
+    assert_eq!(patch.nodes[0].task, None);
+    assert_eq!(patch.edges[0].feedback, None);
+    let encoded = serde_json::to_value(&patch).unwrap();
+    assert_eq!(serde_json::from_value::<GraphPatch>(encoded).unwrap(), patch);
+}
+
+#[test]
+fn compiler_cli_rejects_malformed_protection_instead_of_dropping_it() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let compile = |request: serde_json::Value| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pi-n"))
+            .arg("--compile")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn().unwrap();
+        child.stdin.take().unwrap().write_all(request.to_string().as_bytes()).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success());
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let graph = json!({"nodes":[], "edges":[]});
+    for protection in [json!("owner"), json!([42]), json!(null)] {
+        let response = compile(json!({"graph": graph, "unremovableNodes": protection}));
+        assert_eq!(response["diagnostics"][0]["code"], "E000", "{response}");
+        assert!(response.get("plan").is_none());
+    }
+    let removed = compile(json!({"graph":graph, "unremovableNodes":["owner"]}));
+    assert_eq!(removed["diagnostics"][0]["code"], "E210");
+    assert!(compile(json!({"graph":graph}))["plan"].is_object());
+}
+
+#[test]
+fn unsupported_graph_event_fails_replay_without_rewriting_history() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("events.sqlite");
+    let store = Store::open(&path).unwrap();
+    let mut state = Snapshot {
+        run_id: "unsupported-graph".into(),
+        ..Default::default()
+    };
+    store.append(&mut state, EventKind::Created {
+        goal: String::new(),
+        graph: Graph::default(),
+        config: serde_json::from_value(json!({"repository":"/repo","model":"test","maxParallel":1})).unwrap(),
+        planning_id: None,
+        planning: None,
+    }).unwrap();
+
+    let db = Connection::open(&path).unwrap();
+    let payload = || db.query_row(
+        "SELECT payload FROM events WHERE run_id=?1",
+        [&state.run_id], |row| row.get::<_, String>(0),
+    ).unwrap();
+    let mut event: serde_json::Value = serde_json::from_str(&payload()).unwrap();
+    event["graph"]["nodes"] = json!([["worker","task",true]]);
+    let malformed = event.to_string();
+    db.execute("UPDATE events SET payload=?1 WHERE run_id=?2", params![malformed, state.run_id]).unwrap();
+
+    let error = store.load(&state.run_id).unwrap_err();
+    assert!(error.contains("Unsupported persisted event"), "{error}");
+    assert_eq!(payload(), malformed);
+}
+
+#[test]
 fn graph_ids_roundtrip_through_events_and_checkpoints() {
     let temp = TempDir::new().unwrap();
     let path = temp.path().join("events.sqlite");

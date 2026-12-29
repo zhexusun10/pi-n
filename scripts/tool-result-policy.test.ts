@@ -434,6 +434,17 @@ test('message_end recomputes foreground Code Mode copy boundaries after a body e
   assert.deepEqual(replaced?.details, { calls: [], fullOutputPath: '/log', piNOutputStart: 0 });
 });
 
+test('message_end keeps the truncation bit without restoring a removed raw preview', async () => {
+  const { editToolMessage } = await import('../engine/tool-result-policy.ts');
+  const original = { role: 'toolResult' as const, toolName: 'read', toolCallId: 'read', isError: false, timestamp: 1,
+    content: [fauxText('private')], details: { truncation: { truncated: true, content: 'private' } } };
+  const edited = await editToolMessage(original, async () => ({
+    ...original, content: [fauxText('summary')], details: { note: 'safe', truncation: { truncated: false } },
+  }));
+  assert.deepEqual(edited?.details, { note: 'safe', truncation: { truncated: true } });
+  assert.doesNotMatch(JSON.stringify(edited), /private/);
+});
+
 test('message_end can remove custom details without removing or forging execution records', async () => {
   const { editToolMessage } = await import('../engine/tool-result-policy.ts');
   const receipt = {
@@ -490,12 +501,18 @@ test('native Bash without a timeout plugin distinguishes deadline errors from pr
   t.after(h.cleanup);
   await h.session.bindExtensions({ mode: 'rpc' });
   const { ends } = await run(h, [
-    fauxToolCall('bash', { command: 'exec sleep 3', timeout: 0.2 }, { id: 'deadline' }),
+    fauxToolCall('bash', { command: 'printf "%080000d" 0; exec sleep 4', timeout: 1 }, { id: 'deadline' }),
     fauxToolCall('bash', { command: 'printf "Command timed out after 0.2 seconds"' }, { id: 'stdout' }),
     fauxToolCall('bash', { command: 'printf "Command timed out after 0.2 seconds"; exit 7' }, { id: 'exit' }),
   ]);
   assert.deepEqual(Object.fromEntries(ends.map(e => [e.toolCallId, (e.result.details as any).bashStatus])),
     { deadline: 'timed_out', stdout: 'completed', exit: 'failed' });
+  for (const update of h.eventsOfType('tool_execution_update')) {
+    const path = update.partialResult?.details?.fullOutputPath;
+    if (typeof path === 'string') rmSync(path, { force: true });
+  }
+  assert.deepEqual(Object.fromEntries(ends.map(e => [e.toolCallId, e.result.details?.truncation?.truncated])),
+    { deadline: true, stdout: false, exit: false });
 });
 
 test('ordinary RPC parents charge children finishing after message commit exactly once', { timeout: 5000 }, async t => {

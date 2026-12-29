@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Check, MessageSquare, Search, Workflow, X } from "lucide-react";
-import type { HookConversationIndex } from "../../services/composerCommands";
+import type { HookConversationIndex } from "../../features/conversation/composerModels";
 import { t } from "../../i18n";
 import { ambientHookSummary } from "../../services/ambientHookMessage";
 import { workspaceKey } from "../../services/workspaceConversations";

@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { WorkspaceBannerContext } from "../../src/components/ui/prompt-input/shared";
 import { PromptBox } from "../../src/components/ui/chatgpt-prompt-input";
 import { useWorkbenchRefs, useWorkbenchSession, WorkbenchSessionContext } from "../../src/hooks/useWorkbenchSession";
-import { ComposerModels, type ComposerModelPatch, type ComposerScope } from "../../src/services/composerCommands";
+import { ComposerModels, type ComposerModelPatch, type ComposerScope } from "../../src/features/conversation/composerModels";
 import type { ComposerDestination } from "../../src/features/conversation/domain/composerTarget";
 import { piExtensions } from "../../src/services/piExtensions";
 import { conversationApi } from "../../src/services/backend/conversation";
@@ -22,7 +22,10 @@ function Fixture() {
   const [bannerHost, setBannerHost] = useState<HTMLDivElement | null>(null);
   const [mode, setMode] = useState<"graph" | "serial">("graph");
   const [config, setConfig] = useState({ ...defaultConfig, repository: "/project", model: "test/one" });
-  const composerRun = (runId: string) => runFixture(runId, 1, { active: true, live: true, activity: ["nodeRunning"] });
+  const composerRun = (runId: string) => ({
+    ...runFixture(runId, 1, { active: true, live: true, activity: ["nodeRunning"] }),
+    planType: "graph" as const, approved: true, phase: "running" as const,
+  });
   const initial: Snapshot = { ...emptySnapshot,
     nodes: { a: { status: "running", revision: 1, head: null, instruction: "", error: null }, b: { status: "waiting", revision: 1, head: null, instruction: "", error: null } } };
   const [snapshot, setSnapshot] = useState<Snapshot>(() =>
@@ -77,7 +80,7 @@ function Fixture() {
         conversationModel={conversationModel} planMode={mode} isWorking={working} isMerger={publication} destination={destination}
         value={value} onChange={event => setValue(event.target.value)}
         onSubmit={async (text, options) => {
-          const ref = await home?.scope.ready();
+          const ref = await (options?.opening ? home?.scope.ready() : home?.scope.readyForNewConversation());
           if (home && (!ref || !home.scope.current(ref))) return false;
           setCalls(calls => [...calls, { prompt: text, ...ref, openingTicket: options?.opening?.ticket,
             ...(options?.commandInstance && { commandInstance: options.commandInstance, requestId: options.requestId }),

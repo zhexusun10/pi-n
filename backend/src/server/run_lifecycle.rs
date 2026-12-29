@@ -139,10 +139,12 @@ impl RunLifecycle {
         // driver was draining output. Never resume after a writer failure.
         let state = &runtime.state;
         let resume = allow_restart
-            && state.approved
+            && state.execution_admitted()
             && !state.paused
             && (state.phase == RunPhase::Publishing
-                || (matches!(state.phase, RunPhase::Running | RunPhase::Followup) && !runtime.active()));
+                || (!state.stop_requested
+                    && matches!(state.phase, RunPhase::Running | RunPhase::Followup)
+                    && !runtime.active()));
         let next = if resume { Self::Schedule } else { Self::Settle };
         next.finalize(service, runtime, owner);
     }

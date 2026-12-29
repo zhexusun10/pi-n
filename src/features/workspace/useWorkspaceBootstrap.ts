@@ -125,7 +125,7 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
     }
 
     const targetRepo = activeRepo || data.config.repository || data.repositoryInfo?.path;
-    if (targetRepo && isActivelyRunning) {
+    if (targetRepo && isActivelyRunning && data.snapshot.planType === "graph") {
       void planningRecovery.restore(planningRecovery.begin(targetRepo), data.snapshot);
     }
     setIsInitialViewReady(true);

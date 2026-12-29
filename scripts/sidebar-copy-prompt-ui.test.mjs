@@ -1,4 +1,4 @@
-import { fixtureExecutionPage, fixtureFileChanges } from "./fixtures/current-api.mjs";
+import { fixtureExecutionPage, fixtureFileChanges, fixtureSummary } from "./fixtures/current-api.mjs";
 import { homeFixture, runFixture, settledFixture, workerActivity } from "./fixtures/run-snapshot.ts";
 import { fixturePoll, completeFrame, fixtureTrace, missingRun, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
@@ -159,9 +159,9 @@ test("conversation multi-select exports Markdown or traces and confirms a batch 
     { sequence: 3, timestamp: 4, type: "steered", request_id: "second", execution_id: "exec", instruction: "Same text" },
     { sequence: 4, timestamp: 5, type: "planner_steer_submitted", planning_id: "plan", receipt_in_metadata: true, request_id: "p", instruction: "Recalled planner input" },
     { sequence: 5, timestamp: 6, type: "planner_steer_status", planning_id: "plan", request_id: "p", status: "withdrawn" },
-    { sequence: 6, timestamp: 7, type: "node_messaged", node: "task", instruction: "Discarded draft" },
-    { sequence: 7, timestamp: 7, type: "node_messaged", node: "sibling", instruction: "Keep sibling" },
-    { sequence: 8, timestamp: 7, type: "conversation_edited", retained_steer_sequences: [], target: "task", nodes: ["task"], from_event_sequence: 6, instruction: "Replacement" },
+    { sequence: 6, timestamp: 7, type: "node_messaged", queued: true, node: "task", instruction: "Discarded draft" },
+    { sequence: 7, timestamp: 7, type: "node_messaged", queued: true, node: "sibling", instruction: "Keep sibling" },
+    { sequence: 8, timestamp: 7, type: "conversation_edited", retained_steer_sequences: [], target: "task", nodes: ["task"], from_execution_id: "exec", from_event_sequence: 6, instruction: "Replacement" },
     { sequence: 9, timestamp: 8, type: "steers_withdrawn", execution_id: "different-exec", message_sequences: [3] },
   ];
   const log = [
@@ -172,7 +172,9 @@ test("conversation multi-select exports Markdown or traces and confirms a batch 
     let result;
     if (command === "history" && body.view === "pi-session") result = { runId: body.runId,
       content: JSON.stringify({ type: "session", version: 3, id: body.runId }) + "\n" };
-    else if (command === "history" && !body.view) result = { ...snapshot(body.runId, `Prompt ${body.runId}`), ...runFixture(body.runId, 9), events,
+    else if (command === "history" && !body.view) result = { ...snapshot(body.runId, `Prompt ${body.runId}`), ...runFixture(body.runId, 9),
+      planType: "graph", approved: true, events,
+      graph: { nodes: [{ id: "task", task: "Work" }, { id: "sibling", task: "Other" }], edges: [] },
       executions: [{ id: "exec", node: "task", startedAt: 1, status: "completed", outputBytes: log.length }] };
     else if (command === "get_execution_output") {
       const nextOffset = body.offset === 0 ? 35 : log.length;
@@ -352,11 +354,11 @@ test("branch from a sidebar card or an exact reply and copy only its final text"
   first.message.durationMs = 61_000;
   const log = [first, { type: "message", id: "user2", message: { role: "user", content: "Follow up" } },
     answer("entry2", 21, "Second answer")].map(JSON.stringify).join("\n") + "\n";
-  const history = { ...snapshot("fork", "Opening"), title: "(2) Old summary a", approved: true,
+  const history = { ...snapshot("fork", "Opening"), ...runFixture("fork", 2), title: "(2) Old summary a",
     originalGoal: "Opening", graph: { nodes: [{ id: "task", task: "Opening" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } },
     executions: [{ id: "import", node: "task", startedAt: 1, completedAt: 22, status: "completed", outputBytes: log.length }],
-    events: [{ type: "conversation_branched", execution_id: "import", sequence: 1, timestamp: 23, opening_timestamp: started - 5000,
+    events: [{ type: "conversation_branched", execution_id: "import", sequence: 2, timestamp: 23, opening_timestamp: started - 5000,
       lineage: [{ parent: "a", ordinal: 2, entry_id: "entry2" }] }] };
   const { context, page, calls, errors } = await openApp(async (route, command, body) => {
     let result;
@@ -470,6 +472,21 @@ const exportUser = (text, id, planner = false) => ["message_start", "message_end
 const exportReply = text => JSON.stringify({ type: "message_end", message: {
   role: "assistant", content: [{ type: "text", text }], timestamp: 10 } }) + "\n";
 
+test("Direct Markdown exports a queued input once from the worker without a Planner log", async t => {
+  const render = await exportFixture(t);
+  const execution = { id: "worker", node: "task", startedAt: 10, status: "completed" };
+  const events = [
+    { type: "direct_opened" },
+    { type: "node_messaged", queued: true, node: "task", instruction: "Also check tests" },
+    { type: "started", execution, message_sequences: [2] },
+  ];
+  const run = { planType: "serial", events, executions: [execution],
+    graph: { nodes: [{ id: "task", task: "Start" }], edges: [] },
+    logs: { worker: exportUser("internal combined prompt") + exportReply("Done") } };
+  assert.deepEqual(await render(run), ["U: Start", "U: Also check tests", "A: Done"]);
+  assert.deepEqual((await render(run, "trace")).logs.map(row => row.id), ["worker"]);
+});
+
 test("Markdown chronology pairs repeated requests with their own replies after Pi rewrites", async t => {
   const render = await exportFixture(t);
   const execution = { id: "e", node: "task", startedAt: 10, status: "completed" };
@@ -539,8 +556,8 @@ test("Markdown chronology keeps merged openings, repeated messages and Merger co
   const execution = { id: "e", node: "merger", startedAt: 10 };
   const merger = { ...execution, id: "m" };
   const events = [
-    { type: "node_messaged", node: "merger", instruction: 'Ambient Hook · First\n\n---\n\nhook.json: /ambient-hooks/run/note/hook.json' },
-    { type: "node_messaged", node: "merger", instruction: "Repeat" },
+    { type: "node_messaged", queued: true, node: "merger", instruction: 'Ambient Hook · First\n\n---\n\nhook.json: /ambient-hooks/run/note/hook.json' },
+    { type: "node_messaged", queued: true, node: "merger", instruction: "Repeat" },
     { type: "started", execution, message_sequences: [1, 2] },
     { type: "steered", node: "merger", execution_id: "e", request_id: exportRequest(2), instruction: "Repeat" },
     { type: "steered", node: "merger", execution_id: "e", request_id: exportRequest(3), instruction: "Repeat" },
@@ -570,8 +587,8 @@ test("Markdown chronology shares scoped task and Merger visibility across a fres
   const other = { node: "planner", id: "literal", startedAt: 10 };
   const events = [
     { type: "started", execution: old },
-    { type: "node_messaged", node: "merger", instruction: "stale" },
-    { type: "node_messaged", node: "merger", instruction: "queued" },
+    { type: "node_messaged", queued: true, node: "merger", instruction: "stale" },
+    { type: "node_messaged", queued: true, node: "merger", instruction: "queued" },
     { type: "started", execution: task, fresh_restart: true, message_sequences: [3] },
     { type: "steered", node: "merger", execution_id: "task", request_id: "keep", instruction: "same" },
     { type: "started", execution: other },
@@ -580,8 +597,8 @@ test("Markdown chronology shares scoped task and Merger visibility across a fres
       from_event_sequence: 3, instruction: "foreign cut" },
     { type: "merger_started", execution: merge },
     { type: "merger_continued", request_id: exportRequest(1), node: "merger", execution_id: "publish", instruction: "continued" },
-    { type: "node_messaged", node: "removed", instruction: "not in graph" },
-    { type: "node_messaged", node: "planner", instruction: "/literal" },
+    { type: "node_messaged", queued: true, node: "removed", instruction: "not in graph" },
+    { type: "node_messaged", queued: true, node: "planner", instruction: "/literal" },
   ];
   const state = { planType: "graph", events, graph: { nodes: [{ id: "merger" }, { id: "planner" }], edges: [] },
     executions: [old, task, other], mergers: [merge], supersededExecutionIds: ["old"], logs: {
@@ -773,7 +790,7 @@ test("Planner Markdown exports the selected branch while raw traces retain the f
     { type: "created", planning: attempt("first", "Original", 1) },
     { type: "planner_steer_submitted", receipt_in_metadata: true, planning_id: "first", request_id: edited, instruction: "abandoned request" },
     { type: "planner_steer_submitted", receipt_in_metadata: true, planning_id: "first", request_id: keep, instruction: "keep me" },
-    { type: "planner_steer_status", planning_id: "other", request_id: keep, status: "withdrawn" },
+    { type: "planner_steer_status", planning_id: "first", request_id: keep, status: "consumed" },
     { type: "graph_revised", planning: attempt("dropped", "abandoned turn", 5) },
     { type: "planner_conversation_edited", instruction: "replacement", old_instruction: "changed by extension",
       planner_cut: {
@@ -784,8 +801,10 @@ test("Planner Markdown exports the selected branch while raw traces retain the f
   ].map((e, index) => ({ sequence: index + 1, timestamp: index + 1, ...e }));
   const { context, page, errors, calls } = await openApp(async (route, command, body) => {
     let result;
-    if (command === "history" && body.runId === "edited") {
-      result = { ...snapshot(body.runId, "Original"), ...runFixture(body.runId, 7), planType: "graph", events };
+    if (command === "history" && ["edited", "foreign-receipt"].includes(body.runId)) {
+      const history = body.runId === "edited" ? events : events.map(event =>
+        event.type === "planner_steer_status" ? { ...event, planning_id: "other", status: "withdrawn" } : event);
+      result = { ...snapshot(body.runId, "Original"), ...runFixture(body.runId, 7), planType: "graph", approved: true, events: history };
     }
     else if (command === "get_planning_output") {
       const data = Buffer.from(logs[body.planningId]);
@@ -797,12 +816,16 @@ test("Planner Markdown exports the selected branch while raw traces retain the f
   });
   try {
     const download = async (format, id = "edited") => {
-      const file = page.waitForEvent("download");
-      await page.evaluate(async args => (await import("/src/services/conversationExport.ts")).exportConversation(...args), [id, format]);
+      const [file] = await Promise.all([
+        page.waitForEvent("download"),
+        page.evaluate(async args => (await import("/src/services/conversationExport.ts")).exportConversation(...args), [id, format]),
+      ]);
       const chunks = [];
-      for await (const chunk of await (await file).createReadStream()) chunks.push(chunk);
+      for await (const chunk of await file.createReadStream()) chunks.push(chunk);
       return Buffer.concat(chunks).toString();
     };
+    await assert.rejects(page.evaluate(async () => (await import("/src/services/conversationExport.ts"))
+      .exportConversation("foreign-receipt", "markdown")), /Invalid delivery facts/);
     const md = await download("markdown");
     assert.doesNotMatch(md, /abandoned|obsolete|changed by extension/);
     assert.match(md, /Original.*keep me.*保留这条答复.*replacement.*new answer/s);
@@ -820,11 +843,11 @@ test("switch to Compile from a Direct reply or the sidebar and continue with the
   const first = answer("first", 10, "First answer: `docs/guide.md` 🦆");
   const log = first + JSON.stringify({ type: "message", id: "u2", message: { role: "user", content: "Follow up" } }) + "\n" +
     answer("last", 20, "Second answer");
-  const direct = { ...snapshot("a", "Opening"), approved: true,
+  const direct = { ...snapshot("a", "Opening"), ...runFixture("a", 2),
     originalGoal: "Opening", graph: { nodes: [{ id: "task", task: "Opening" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } },
     executions: [{ id: "source", node: "task", startedAt: 1, completedAt: 21, status: "completed", outputBytes: Buffer.byteLength(log) }],
-    events: [{ type: "conversation_branched", execution_id: "source", sequence: 1, timestamp: 23 }] };
+    events: [{ type: "conversation_branched", execution_id: "source", sequence: 2, timestamp: 23 }] };
   const compile = (runId, output) => ({ ...snapshot(runId, "Opening"), ...runFixture(runId, 3), planType: "graph",
     events: [{ type: "created", sequence: 1, timestamp: 30 }, { type: "routed", plan_type: "graph", sequence: 2, timestamp: 31 },
       { type: "conversation_branched", execution_id: runId, planner_history_bytes: Buffer.byteLength(output), sequence: 3, timestamp: 32 }] });
@@ -2578,7 +2601,7 @@ test("a rejected first message preserves home drafts edited in another window", 
   let reject;
   const gate = new Promise(resolve => { reject = resolve; });
   const { context, page } = await openApp(async (route, command) => {
-    if (command !== "plan_goal_stream") return false;
+    if (command !== "start_direct") return false;
     await gate;
     await route.fulfill({ status: 400, json: { error: "First message rejected" } });
     return true;
@@ -2610,12 +2633,11 @@ test("a provisional conversation keeps its prompt when the durable ID arrives", 
   const gate = new Promise(resolve => { releasePlanning = resolve; });
   const prompt = "创建中的完整中文提示词";
   const { context, page, calls, errors } = await openApp(async (route, command, body) => {
-    if (command !== "plan_goal_stream") return false;
+    if (command !== "start_direct") return false;
     assert.equal(body.goal, prompt);
     requested = true;
     await gate;
-    await route.fulfill({ contentType: "text/event-stream", body:
-      `event: run_started\ndata: ${JSON.stringify({ runId: "new-run" })}\n\nevent: complete\ndata: ${completeFrame(snapshot("new-run", prompt))}\n\n` });
+    await route.fulfill({ json: { result: snapshot("new-run", prompt) } });
     return true;
   }, "zh-CN");
   try {
@@ -2637,7 +2659,7 @@ test("a provisional conversation keeps its prompt when the durable ID arrives", 
 
     await pending.click({ button: "right" });
     for (let i = 0; !requested && i < 500; i++) await page.waitForTimeout(10);
-    assert.equal(requested, true, "planning request should start before releasing");
+    assert.equal(requested, true, "Direct request should start before releasing");
     releasePlanning();
     await page.locator('.run-item[data-run-id="new-run"]').waitFor();
     await page.getByRole("menuitem", { name: "复制提示词", exact: true }).click();
@@ -2652,10 +2674,10 @@ test("/name renames sidebar conversation cards in main Graph and Serial dialogs,
   const renamed = new Map();
   const buildSnapshot = (runId, goal) => ({
     ...empty,
-    ...settledFixture(runId, 1),
+    ...settledFixture(runId, 2),
     title: renamed.get(runId),
     config,
-    approved: true,
+    ...(runId === "a" && { approved: true }),
     phase: "completed",
     planType: runId === "a" ? "graph" : "serial",
     originalGoal: goal,
@@ -2753,10 +2775,9 @@ test("adding workspace and conversation cards opens space smoothly without opaci
         await route.fulfill({ json: { result: { supported: true, cancelled: false, repository: { path, name: `Workspace ${pickCount}`, branch: "main", head: "", clean: true } } } });
         return;
       }
-      if (command === "plan_goal_stream") {
+      if (command === "start_direct") {
         await planningGate;
-        await route.fulfill({ contentType: "text/event-stream", body:
-          `event: run_started\ndata: ${JSON.stringify({ runId: "conv-3" })}\n\nevent: complete\ndata: ${completeFrame({ ...snapshot("conv-3", body.goal), config: body.config })}\n\n` });
+        await route.fulfill({ json: { result: { ...snapshot("conv-3", body.goal), config: body.config } } });
         return;
       }
       const defaults = {
@@ -2907,7 +2928,7 @@ for (const reducedMotion of ["no-preference"]) {
         const runRepo = id => (id && id.startsWith("b") ? ws2 : ws1);
         const runSnap = id => ({
           ...empty,
-          ...settledFixture(id, 1),
+          ...settledFixture(id, 2),
           config: { ...wsConfig, repository: runRepo(id) },
           phase: "completed",
           planType: "serial",
@@ -3092,11 +3113,10 @@ test("accepted serial and graph follow-ups move conversations to the top without
   const graphFollowUpGate = new Promise(resolve => { releaseGraphFollowUp = resolve; });
   const serialSnap = (runId, goal, events = []) => ({
     ...empty,
-    ...runFixture(runId, 1),
+    ...runFixture(runId, 2),
     config,
     planType: "serial",
     phase: "completed",
-    approved: true,
     originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } },
     executions: [{
@@ -3122,7 +3142,7 @@ test("accepted serial and graph follow-ups move conversations to the top without
     "conv-3": serialSnap("conv-3", "Newest conversation"),
     "conv-2": graphSnap("conv-2", "Middle graph conversation"),
     "conv-1": serialSnap("conv-1", "Oldest serial conversation", [
-      { sequence: 1, type: "finished", timestamp: Date.now(), execution_id: "exec-conv-1" },
+      { sequence: 2, type: "finished", timestamp: Date.now(), execution_id: "exec-conv-1" },
     ]),
   };
   const yesterday = new Date();
@@ -3151,6 +3171,7 @@ test("accepted serial and graph follow-ups move conversations to the top without
       }
       if (command === "control" && body.action === "intervene") {
         const current = snapshots[body.runId];
+        assert.equal(body.branchSequence, current.eventCursor);
         const next = {
           ...current, ...runFixture(current.runId, 10),
           events: [...(current.events || []), { sequence: 10, timestamp: 10, type: "invalidated", target: body.node || "task", instruction: body.instruction, request_id: body.requestId }],
@@ -3305,8 +3326,15 @@ test("unpinning the last conversation glides both cards up when only the heading
   } finally { await context.close(); }
 });
 
+function runningDirect(previous, cursor) {
+  return { ...previous, ...runFixture(previous.runId, cursor, workerActivity), phase: "running",
+    graph: { nodes: [{ id: "task", task: previous.originalGoal }], edges: [] },
+    nodes: { task: { status: "running" } }, events: [],
+    executions: [{ id: "active", node: "task", status: "running" }] };
+}
+
 test("pinning the top running conversation keeps its title steady and remembers the selected pin color", { timeout: 30_000 }, async () => {
-  const running = { ...snapshot("a", "Running conversation"), ...runFixture("a", 1, workerActivity), phase: "running" };
+  const running = runningDirect(snapshot("a", "Running conversation"), 1);
   const { context, page, errors } = await openApp(async (route, command, body) => {
     if (command === "snapshot_if_changed" && body.runId === running.runId) {
       await route.fulfill({ json: { result: fixturePoll(body, running) } });
@@ -3316,7 +3344,7 @@ test("pinning the top running conversation keeps its title steady and remembers 
     await route.fulfill({ json: { result: {
       config, snapshot: empty, runs: ["a", "b"], dataPath: "/mock", repositoryInfo: null,
       conversations: [
-        { runId: "a", repository, title: "Running conversation", updatedAt: Date.now(), phase: "running", planType: "serial", hasActiveExecutions: true },
+        { ...fixtureSummary(running), updatedAt: Date.now() },
         { runId: "b", repository, title: "Another conversation", updatedAt: Date.now(), phase: "completed", planType: "serial" },
       ],
     } } });
@@ -3435,7 +3463,7 @@ test("conversations can be pinned with customizable dot colors, stay above new c
   ].map(summary => ({ ...summary, updatedAt: Date.now() }));
   const snapshots = Object.fromEntries(summaries.map(s => [s.runId, {
     ...empty,
-    ...settledFixture(s.runId, 1),
+    ...settledFixture(s.runId, 2),
     config: wsConfig,
     phase: "completed",
     planType: "serial",
@@ -3455,22 +3483,20 @@ test("conversations can be pinned with customizable dot colors, stay above new c
     await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
       const body = route.request().postDataJSON();
-      if (command === "plan_goal_stream") {
+      if (command === "start_direct") {
         newRunCounter += 1;
         const newId = `fresh-${newRunCounter}`;
-        const snap = { ...empty, ...settledFixture(newId, 1), config: wsConfig, phase: "completed", planType: "serial",
+        const snap = { ...empty, ...settledFixture(newId, 2), config: wsConfig, phase: "completed", planType: "serial",
           originalGoal: body.goal, graph: { nodes: [{ id: "task", task: body.goal }], edges: [] },
           nodes: { task: { status: "completed", revision: 1, head: null, instruction: body.goal, error: null } } };
         snapshots[newId] = snap;
         summaries.unshift({ runId: newId, repository: ws, title: body.goal, phase: "completed", planType: "serial" });
-        await route.fulfill({
-          contentType: "text/event-stream",
-          body: `event: run_started\ndata: ${JSON.stringify({ runId: newId })}\n\nevent: complete\ndata: ${completeFrame(snap)}\n\n`,
-        });
+        await route.fulfill({ json: { result: snap } });
         return;
       }
       if (command === "control" && body.action === "intervene") {
         const current = snapshots[body.runId];
+        assert.equal(body.branchSequence, current.eventCursor);
         const next = {
           ...current, ...runFixture(current.runId, 10),
           events: [...(current.events || []), { sequence: 10, timestamp: 10, type: "invalidated", target: body.node || "task", instruction: body.instruction, request_id: body.requestId }],
@@ -3562,9 +3588,8 @@ test("conversations can be pinned with customizable dot colors, stay above new c
     const c2Summary = summaries.find(s => s.runId === "c2");
     // The first poll must agree with the sidebar index, not immediately settle the Run.
     const completedC2 = snapshots.c2;
-    snapshots.c2 = { ...completedC2, ...runFixture("c2", 2, workerActivity), phase: "running", events: [] };
-    c2Summary.phase = "running";
-    c2Summary.hasActiveExecutions = true;
+    snapshots.c2 = runningDirect(completedC2, 2);
+    Object.assign(c2Summary, fixtureSummary(snapshots.c2));
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.locator('.run-item[data-run-id="c2"] .run-pin-dot.is-working').waitFor();
     assert.equal(await page.locator('.run-item[data-run-id="c2"] .run-dot.running-pulse').count(), 0,
@@ -3574,8 +3599,7 @@ test("conversations can be pinned with customizable dot colors, stay above new c
       "pin-pulse-glow",
     );
     snapshots.c2 = { ...completedC2, ...settledFixture("c2", 3) };
-    c2Summary.phase = "completed";
-    c2Summary.hasActiveExecutions = false;
+    Object.assign(c2Summary, fixtureSummary(snapshots.c2));
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.locator('.run-item[data-run-id="c2"] .run-pin-dot').waitFor();
     assert.equal(await page.locator('.run-item[data-run-id="c2"] .run-pin-dot.is-working').count(), 0);
@@ -4152,15 +4176,13 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
       await finalPage.promise;
       result = { runId: "author", executionId: "create-hook", content, startOffset: 0, nextOffset: content.length,
         totalBytes: content.length, complete: true, status: "completed" };
-    } else if (command === "plan_goal_stream") {
+    } else if (command === "start_direct") {
       await writing;
-      author = { ...snapshot("author", body.goal), approved: true,
+      author = { ...snapshot("author", body.goal),
         originalGoal: body.goal, graph: { nodes: [{ id: "task", task: body.goal }], edges: [] },
         nodes: { task: { status: "completed", revision: 1 } },
         executions: [{ id: "create-hook", node: "task", startedAt: 1, completedAt: 2, status: "completed", outputBytes: content.length }] };
-      const complete = { snapshot: author };
-      await route.fulfill({ contentType: "text/event-stream", body:
-        `event: run_started\ndata: {"runId":"author"}\n\nevent: complete\ndata: ${completeFrame(complete.snapshot)}\n\n` });
+      await route.fulfill({ json: { result: author } });
       return true;
     } else return false;
     await route.fulfill({ json: { result } });
@@ -4251,7 +4273,7 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
     await page.keyboard.press("ArrowUp");
     await page.keyboard.press("Enter");
     await expect(target).toHaveText("Script only");
-    assert.ok(!calls.some(c => ["ambient_hook_draft", "plan_goal_stream", "ambient_hook_artifacts"].includes(c.command)));
+    assert.ok(!calls.some(c => ["ambient_hook_draft", "start_direct", "plan_goal_stream", "ambient_hook_artifacts"].includes(c.command)));
     await create.click();
     await expect(page.getByRole("dialog")).toHaveCount(0);
     const card = page.getByRole("region", { name: "Ambient Hook artifacts" });
@@ -4273,9 +4295,10 @@ test("ambienthook tools menu starts Direct and lists only generated artifacts", 
     const center = box => box.x + box.width / 2;
     assert.ok(Math.abs(center(artifacts) - center(column)) < 1, "the narrower card stays centered in the transcript");
     assert.equal(calls.filter(c => c.command === "ambient_hook_draft").length, 1);
-    const plans = calls.filter(c => c.command === "plan_goal_stream");
+    const plans = calls.filter(c => c.command === "start_direct");
     assert.equal(plans.length, 1);
-    assert.equal(plans[0].body.mode, "serial");
+    assert.equal(plans[0].body.mode, undefined);
+    assert.ok(!calls.some(c => c.command === "plan_goal_stream"));
     assert.ok(plans[0].body.goal.startsWith(`Ambient Hook · ${description}\nTarget conversation: Run the script only. Do not wake an agent.`));
     assert.doesNotMatch(plans[0].body.goal, /that source conversation/);
     const bubble = page.locator(".chat-bubble-user").first();
@@ -4321,10 +4344,8 @@ test("ambienthook requires an explicit choice for matching conversation titles",
   const extra = [...ids, "outside"].map(runId => ({ ...hookBootstrap.conversations[0], runId,
     repository: runId === "outside" ? "/other" : repository, title }));
   const { context, page, calls } = await openApp(async (route, command, body) => {
-    if (command === "plan_goal_stream") {
-      const complete = { snapshot: snapshot("author", body.goal) };
-      await route.fulfill({ contentType: "text/event-stream", body:
-        `event: run_started\ndata: {"runId":"author"}\n\nevent: complete\ndata: ${completeFrame(complete.snapshot)}\n\n` });
+    if (command === "start_direct") {
+      await route.fulfill({ json: { result: snapshot("author", body.goal) } });
       return true;
     }
     const results = {
@@ -4362,7 +4383,7 @@ test("ambienthook requires an explicit choice for matching conversation titles",
     await search.fill(ids[1]);
     await search.press("Enter");
     await expect(selected).toBeVisible();
-    const request = page.waitForRequest("**/api/plan_goal_stream");
+    const request = page.waitForRequest("**/api/start_direct");
     await create.click();
     const { goal } = (await request).postDataJSON();
     assert.ok(goal.includes(`Continue an existing conversation (ID: ${ids[1]})`));
@@ -4374,7 +4395,7 @@ test("ambienthook status, activity and edits stay with the selected Hook", async
   const directory = "/data/ambient-hooks/owner/hook-123";
   const definition = `${directory}/hook.json`;
   const goal = `Ambient Hook · Check CI\n\n---\n\nhook.json: ${definition}\nPI_N_LOCAL_DATA`;
-  const writer = { ...snapshot("b", goal), approved: true,
+  const writer = { ...snapshot("b", goal),
     originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, head: "h1", instruction: "", error: null } } };
   let acknowledge;
@@ -4541,7 +4562,7 @@ test("ambienthook concurrent confirmations stay with their own cards", async () 
   });
   const prompt = group => `Ambient Hook · ${group.name}\n\n---\n\nhook.json: ${group.files[0]}`;
   const goal = prompt(groups[0]);
-  const writer = { ...snapshot("b", goal), approved: true,
+  const writer = { ...snapshot("b", goal),
     ...runFixture("b", 3), originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } },
     events: [{ type: "invalidated", human: true, sequence: 3, timestamp: 3, target: "task", instruction: prompt(groups[1]) }] };
@@ -4580,7 +4601,7 @@ test("ambienthook keeps rule drafts across unrelated requests and rejected sends
   const directory = "/data/ambient-hooks/owner/hook-123";
   const definition = `${directory}/hook.json`;
   const goal = `Ambient Hook · Watch CI\nRun tests.\nCheck coverage.\nReport failures.\n\n---\n\nhook.json: ${definition}`;
-  const writer = { ...snapshot("b", goal), approved: true,
+  const writer = { ...snapshot("b", goal),
     originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, head: "h1", instruction: "", error: null } } };
   const deletion = Promise.withResolvers(), submission = Promise.withResolvers();
@@ -4702,7 +4723,7 @@ test("ambienthook keeps rule drafts across unrelated requests and rejected sends
 test("ambienthook Chinese Direct slash command retries and restores Windows artifacts from a follow-up", async () => {
   const directory = String.raw`D:\用户 数据\ambient-hooks\owner\hook-123`;
   const definitionPath = `${directory}\\hook.json`;
-  const existing = { ...snapshot("b", "Existing Direct"), approved: true,
+  const existing = { ...snapshot("b", "Existing Direct"),
     originalGoal: "Existing Direct", graph: { nodes: [{ id: "task", task: "Existing Direct" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, head: "h1", instruction: "", error: null } } };
   const { context, page, calls } = await openApp(async (route, command, body) => {
@@ -4747,7 +4768,7 @@ test("ambienthook Chinese Direct slash command retries and restores Windows arti
     assert.deepEqual(calls.filter(c => c.command === "ambient_hook_draft").map(c => c.body.sourceRunId), ["b"]);
     assert.ok(existing.events[0].instruction.startsWith(`Ambient Hook · ${description}\n\n---`));
     assert.doesNotMatch(existing.events[0].instruction, /该来源对话/);
-    assert.ok(!calls.some(c => c.command === "plan_goal_stream"));
+    assert.ok(!calls.some(c => ["start_direct", "plan_goal_stream"].includes(c.command)));
     await expect(page.getByRole("heading", { name: "Ambient Hook", exact: true })).toBeVisible();
     await page.reload();
     await expect(page.getByRole("heading", { name: "Ambient Hook", exact: true })).toBeVisible();
@@ -4776,17 +4797,15 @@ for (const [source, entry] of [["Compile", "slash"], ["Compile", "toolbar"], ["D
 async function verifyHookHandoff(source, entry) {
   const toolbar = entry !== "slash";
   const override = entry === "toolbar override";
-  const existing = source === "Direct" ? { ...snapshot("b", "Existing Direct"), approved: true,
+  const existing = source === "Direct" ? { ...snapshot("b", "Existing Direct"),
     originalGoal: "Existing Direct", graph: { nodes: [{ id: "task", task: "Existing Direct" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, head: "h1", instruction: "", error: null } } }
     : { ...snapshot("b", "Existing Compile"), planType: "graph", phase: "awaiting_approval",
     originalGoal: "Existing Compile", graph: { nodes: [{ id: "a", task: "Task A" }], edges: [] },
     nodes: { a: { status: "waiting", revision: 1 } } };
   const { context, page, calls } = await openApp(async (route, command, body) => {
-    if (command === "plan_goal_stream") {
-      const complete = { snapshot: snapshot("author", body.goal) };
-      await route.fulfill({ contentType: "text/event-stream", body:
-        `event: run_started\ndata: {"runId":"author"}\n\nevent: complete\ndata: ${completeFrame(complete.snapshot)}\n\n` });
+    if (command === "start_direct") {
+      await route.fulfill({ json: { result: snapshot("author", body.goal) } });
     } else if (command === "bootstrap") {
       await route.fulfill({ json: { result: hookBootstrap } });
     } else if (command === "ambient_hook_runs") {
@@ -4831,14 +4850,15 @@ async function verifyHookHandoff(source, entry) {
       await expect(page.locator(".prompt-command-notice.is-error")).toContainText("The conversation changed");
       await expect(input).toHaveValue(`/ambient hook ${description}`);
     }
-    assert.ok(!calls.some(call => call.command === "plan_goal_stream"));
+    assert.ok(!calls.some(call => ["start_direct", "plan_goal_stream"].includes(call.command)));
     assert.ok(!calls.some(call => call.command === "ambient_hook_draft"));
-    const request = page.waitForRequest(req => req.url().endsWith("/api/plan_goal_stream"));
+    const request = page.waitForRequest(req => req.url().endsWith("/api/start_direct"));
     if (toolbar) await create.click();
     else await input.press("Enter");
     const body = (await request).postDataJSON();
     assert.equal(calls.find(call => call.command === "ambient_hook_draft").body.sourceRunId, "b");
-    assert.equal(body.mode, "serial");
+    assert.equal(body.mode, undefined);
+    assert.ok(!calls.some(c => c.command === "plan_goal_stream"));
     assert.ok(!body.revisionRunId);
     assert.ok(body.goal.includes('"target":"current"'));
     if (toolbar) {
@@ -4859,7 +4879,7 @@ async function verifyHookHandoff(source, entry) {
     const card = page.getByRole("region", { name: toolbar ? "Ambient Hook 产物" : "Ambient Hook artifacts" });
     await card.getByRole("button", { name: toolbar ? "1 个文件" : "1 file" }).click();
     await expect(card).toContainText("hook.json");
-    assert.equal(calls.filter(c => c.command === "plan_goal_stream").length, 1);
+    assert.equal(calls.filter(c => c.command === "start_direct").length, 1);
     assert.ok(!calls.some(c => c.command === "control" && c.body.runId === "b" && c.body.action === "intervene"));
     await page.reload();
     await expect(home).toHaveValue("Unrelated home draft");
@@ -4871,10 +4891,8 @@ async function verifyHookHandoff(source, entry) {
 
 test("ambienthook home completion keeps typing inline and sends only the request and guide", async () => {
   const { context, page, calls } = await openApp(async (route, command, body) => {
-    if (command === "plan_goal_stream") {
-      const complete = { snapshot: snapshot("author", body.goal) };
-      await route.fulfill({ contentType: "text/event-stream", body:
-        `event: run_started\ndata: {"runId":"author"}\n\nevent: complete\ndata: ${completeFrame(complete.snapshot)}\n\n` });
+    if (command === "start_direct") {
+      await route.fulfill({ json: { result: snapshot("author", body.goal) } });
       return true;
     }
     const results = { bootstrap: hookBootstrap, ambient_hook_runs: { runs: [], hasHooks: false }, ambient_hook_draft: hookDraft(),
@@ -4897,9 +4915,10 @@ test("ambienthook home completion keeps typing inline and sends only the request
     const bubble = page.locator(".chat-bubble-user").first();
     await expect(bubble).toContainText(request);
     await expect(bubble).not.toContainText("/ambienthook");
-    const plans = calls.filter(c => c.command === "plan_goal_stream");
+    const plans = calls.filter(c => c.command === "start_direct");
     assert.equal(plans.length, 1);
-    assert.equal(plans[0].body.mode, "serial");
+    assert.equal(plans[0].body.mode, undefined);
+    assert.ok(!calls.some(c => c.command === "plan_goal_stream"));
     assert.ok(plans[0].body.goal.startsWith(`Ambient Hook · ${request}\n\n---\n\n`));
     assert.doesNotMatch(plans[0].body.goal, /\/ambient ?hook\b/);
     await page.getByRole("button", { name: "New conversation", exact: true }).click();
@@ -4908,7 +4927,7 @@ test("ambienthook home completion keeps typing inline and sends only the request
 });
 
 test("ambienthook authored in an existing Direct conversation stays in that conversation", async () => {
-  const existing = { ...snapshot("b", "Existing Direct conversation"), approved: true,
+  const existing = { ...snapshot("b", "Existing Direct conversation"),
     originalGoal: "Existing Direct conversation", graph: { nodes: [{ id: "task", task: "Existing task" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, head: "h1", instruction: "", error: null } } };
   const { context, page, calls } = await openApp(async (route, command, body) => {
@@ -4945,6 +4964,76 @@ test("ambienthook authored in an existing Direct conversation stays in that conv
     assert.match(body.instruction, /Use a managed listener and call scripts\/process.py/);
     assert.match(body.instruction, /For project \/work\/other/);
     assert.ok(!body.instruction.includes(repository));
-    assert.equal(calls.some(call => call.command === "plan_goal_stream"), false);
+    assert.equal(calls.some(call => ["start_direct", "plan_goal_stream"].includes(call.command)), false);
   } finally { await context.close(); }
 });
+
+for (const replaced of [false, true]) {
+  test("ambienthook captures the Direct branch before preparing the draft " +
+    (replaced ? "and refuses a replacement" : "and allows an ordinary append"), { timeout: 30_000 }, async () => {
+    const original = { type: "invalidated", sequence: 2, timestamp: 2, target: "task", nodes: ["task"],
+      human: true, request_id: "queued", instruction: "Observed pending question" };
+    const observed = { ...snapshot("b", "Existing Direct"), ...runFixture("b", 2, { direct: "none" }),
+      phase: "paused", paused: true, graph: { nodes: [{ id: "task", task: "Existing Direct" }], edges: [] },
+      nodes: { task: { status: "dirty", instruction: original.instruction,
+        pendingMessages: [{ sequence: 2, instruction: original.instruction }] } },
+      events: [{ type: "direct_opened", sequence: 1, timestamp: 1 }, original] };
+    const text = replaced ? "Replaced pending question" : "Extra queued question";
+    const event = replaced ? { ...original, sequence: 3, timestamp: 3, instruction: text,
+      request_id: undefined, replaces_sequence: 2 } : {
+      type: "node_messaged", queued: true, request_id: "extra", sequence: 3, timestamp: 3, node: "task", instruction: text,
+    };
+    const next = { ...observed, ...runFixture("b", 3, { direct: "none" }), events: [...observed.events, event],
+      nodes: { task: { status: "dirty", instruction: replaced ? text : original.instruction,
+        pendingMessages: [...(replaced ? [] : observed.nodes.task.pendingMessages), { sequence: 3, instruction: text }] } } };
+    let current = observed;
+    const release = Promise.withResolvers();
+    const { context, page, calls, errors } = await openApp(async (route, command, body) => {
+      let result;
+      if (command === "bootstrap") result = hookBootstrap;
+      else if (command === "ambient_hook_runs") result = { runs: [], hasHooks: false };
+      else if (command === "ambient_hook_artifacts") result = [];
+      else if (["history", "load_run", "snapshot"].includes(command) && body.runId === "b") result = current;
+      else if (command === "snapshot_if_changed" && body.runId === "b") result = fixturePoll(body, current, String(current.eventCursor));
+      else if (command === "ambient_hook_draft") {
+        await release.promise;
+        result = hookDraft("direct");
+      } else if (command === "control" && body.runId === "b") {
+        if (replaced && body.branchSequence === observed.eventCursor) {
+          await route.fulfill({ status: 409, json: { error: "Conversation branch changed", errorInfo: {
+            code: "CONFLICT", status: 409, retryable: false, message: "Conversation branch changed",
+          } } });
+          return true;
+        }
+        result = current;
+      } else return false;
+      await route.fulfill({ json: { result } });
+      return true;
+    });
+    try {
+      await page.locator('.run-item[data-run-id="b"]').click();
+      const input = page.locator(".pane-bottom-chat textarea").first();
+      const draft = "/ambienthook Notify me when CI finishes";
+      await input.fill(draft);
+      const creating = page.waitForRequest("**/api/ambient_hook_draft");
+      await page.locator(".pane-bottom-chat .prompt-box-send-btn").click();
+      await creating;
+      current = next;
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await expect(page.locator(".serial-turns-container")).toContainText(text);
+      const sent = page.waitForRequest("**/api/control");
+      release.resolve();
+      const body = (await sent).postDataJSON();
+      assert.deepEqual([body.action, body.runId, body.node, body.branchSequence], ["intervene", "b", "task", 2]);
+      assert.equal(body.executionId, undefined);
+      if (replaced) await expect(page.locator(".prompt-command-notice.is-error")).toBeVisible();
+      await expect(input).toHaveValue(replaced ? draft : "");
+      assert.equal(calls.filter(call => call.command === "control").length, 1);
+      assert.equal(calls.some(call => ["start_direct", "plan_goal_stream"].includes(call.command)), false);
+      assert.deepEqual(errors, []);
+    } finally {
+      release.resolve();
+      await context.close();
+    }
+  });
+}

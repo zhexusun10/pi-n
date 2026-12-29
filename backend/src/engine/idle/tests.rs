@@ -52,6 +52,10 @@ fn park_session(run: &str, session: &str, repo: &Path, direct: bool, stall: &str
     (key, body)
 }
 
+pub(crate) fn park_for_input(run: &str, session: &str, repo: &Path) {
+    park_session(run, session, repo, true, "reserveInput");
+}
+
 pub(crate) fn park_for_edit(run: &str, session: &str, repo: &Path) {
     park_session(run, session, repo, true, "retireWriter");
 }

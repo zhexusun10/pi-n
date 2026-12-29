@@ -55,6 +55,45 @@ fn names(nodes: &[Node]) -> Vec<&str> {
 }
 
 #[test]
+fn same_task_requires_its_own_entry_admission() {
+    use crate::model::{apply, Config, DirectOrigin, Event, EventKind};
+    use batch::Path::*;
+    fn append(state: &mut Snapshot, kind: EventKind) {
+        apply(state, &Event { sequence: state.event_cursor() + 1, timestamp: 1, kind });
+    }
+
+    let mut direct = Snapshot::default();
+    let mut graph = Snapshot::default();
+    let route = |state: &Snapshot| batch::route(state, Normal, false);
+    let config: Config = serde_json::from_value(serde_json::json!({
+        "repository": "repo", "model":"mock/one"
+    })).unwrap();
+    assert_eq!(route(&direct), Wait);
+    append(&mut direct, EventKind::DirectOpened {
+        goal: "same".into(), config: (&config).into(), images: None,
+        literal_slash: false, origin: DirectOrigin::Standalone,
+    });
+    append(&mut graph, EventKind::Created {
+        goal: "same".into(), graph: direct.graph.clone(), config, planning_id: None, planning: None,
+    });
+    assert_eq!(route(&graph), Wait);
+    assert_eq!(route(&direct), Serial);
+    assert_eq!(names(&decision(&direct, 1).ready), ["task"]);
+    assert!(!direct.approved());
+    append(&mut graph, EventKind::Approved { base: String::new() });
+    assert_eq!(route(&graph), Dag);
+    assert!(graph.approved());
+    for state in [&mut graph, &mut direct] {
+        append(state, EventKind::StopRequested);
+        assert_eq!(route(state), Wait);
+        append(state, EventKind::Paused { paused: true });
+        assert_eq!(route(state), Wait);
+        append(state, EventKind::Paused { paused: false });
+        assert_eq!(route(state), if state.is_direct() { Serial } else { Dag });
+    }
+}
+
+#[test]
 fn route_distinguishes_live_planner_delivery_from_new_work() {
     let mut state = graph(&["root"], &[]);
     for (mode, dag, result, paused, expected) in [
@@ -66,7 +105,11 @@ fn route_distinguishes_live_planner_delivery_from_new_work() {
         (Normal, true, false, true, batch::Path::Wait),
     ] {
         state.paused = paused;
-        state.plan_type = Some(if dag { "graph" } else { "serial" }.into());
+        state.entry = if dag {
+            crate::model::RunEntry::Compile { approved: true }
+        } else {
+            crate::model::RunEntry::Direct { origin: crate::model::DirectOrigin::Standalone }
+        };
         assert_eq!(batch::route(&state, mode, result), expected);
     }
     state.paused = false;

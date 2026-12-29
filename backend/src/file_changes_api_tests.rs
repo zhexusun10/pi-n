@@ -607,28 +607,33 @@ fn edited_attempt_windows_match_lists_and_previews_across_cold_reads() {
         let mut runtime = Runtime::open(temp.path()).unwrap();
         let run = Uuid::new_v4().to_string();
         runtime.state.run_id = run.clone();
-        runtime.emit(EventKind::Created {
-            goal: "work".into(),
-            graph: Graph {
-                nodes: vec![Node {
-                    id: "task".into(),
-                    task: "work".into(),
-                    isolated_workspace: (!direct).then_some(true),
-                }],
-                edges: vec![],
-            },
-            config: open_file_state(&repo).config.unwrap(),
-            planning_id: None,
-            planning: None,
-        }).unwrap();
-        runtime.set_route(route).unwrap();
+        let config = open_file_state(&repo).config.unwrap();
+        if direct {
+            runtime.open_direct_fixture("work".into(), config, None).unwrap();
+        } else {
+            runtime.emit(EventKind::Created {
+                goal: "work".into(),
+                graph: Graph {
+                    nodes: vec![Node {
+                        id: "task".into(),
+                        task: "work".into(),
+                        isolated_workspace: Some(true),
+                    }],
+                    edges: vec![],
+                },
+                config,
+                planning_id: None,
+                planning: None,
+            }).unwrap();
+            runtime.set_route("graph").unwrap();
+        }
         let mut execution = open_file_execution("old", &repo, 100);
         execution.status = "running".into();
         execution.completed_at = None;
         if !direct {
             execution.before = crate::workspace::snapshot_repository(&repo).unwrap();
+            runtime.emit(EventKind::Approved { base: execution.before.clone() }).unwrap();
         }
-        runtime.emit(EventKind::Approved { base: execution.before.clone() }).unwrap();
         runtime.emit(EventKind::Started {
             execution,
             message_sequences: None,
@@ -1611,25 +1616,14 @@ fn get_file_diff_falls_back_to_transcript_when_serial_changes_are_committed_or_n
     let mut runtime = Runtime::open(temp.path()).unwrap();
     let run = Uuid::new_v4().to_string();
     runtime.state.run_id = run.clone();
-    runtime
-        .emit(EventKind::Created {
-            goal: "serial committed diff".into(),
-            graph: Graph {
-                nodes: vec![Node {
-                    isolated_workspace: None,
-                    id: "task".into(),
-                    task: "update main".into(),
-                }],
-                edges: vec![],
-            },
-            config: serde_json::from_value(serde_json::json!({
-                "repository": repo, "model": "test", "maxParallel": 1
-            }))
-            .unwrap(),
-            planning_id: None,
-            planning: None,
-        })
-        .unwrap();
+    runtime.open_direct_fixture(
+        "serial committed diff".into(),
+        serde_json::from_value(serde_json::json!({
+            "repository": repo, "model": "test", "maxParallel": 1
+        }))
+        .unwrap(),
+        None,
+    ).unwrap();
     runtime
         .emit(EventKind::Started {
             execution: Execution {
@@ -1744,25 +1738,13 @@ fn get_file_diff_falls_back_to_transcript_when_serial_changes_are_committed_or_n
     let mut plain_runtime = Runtime::open(plain_temp.path()).unwrap();
     let plain_run = Uuid::new_v4().to_string();
     plain_runtime.state.run_id = plain_run.clone();
-    plain_runtime
-        .emit(EventKind::Created {
-            goal: "plain folder edit".into(),
-            graph: Graph {
-                nodes: vec![Node {
-                    isolated_workspace: None,
-                    id: "task".into(),
-                    task: "edit notes".into(),
-                }],
-                edges: vec![],
-            },
-            config: serde_json::from_value(serde_json::json!({
-                "repository": plain, "model": "test", "maxParallel": 1
-            }))
-            .unwrap(),
-            planning_id: None,
-            planning: None,
-        })
-        .unwrap();
+    plain_runtime.open_direct_fixture(
+        "plain folder edit".into(),
+        serde_json::from_value(serde_json::json!({
+            "repository": plain, "model": "test", "maxParallel": 1
+        })).unwrap(),
+        None,
+    ).unwrap();
     plain_runtime
         .emit(EventKind::Started {
             execution: Execution {
@@ -1961,26 +1943,14 @@ fn direct_snapshot_workspace_changes_open_to_content_and_survive_a_commit() {
     let mut runtime = Runtime::open(temp.path()).unwrap();
     let run = Uuid::new_v4().to_string();
     runtime.state.run_id = run.clone();
-    runtime
-        .emit(EventKind::Created {
-            goal: "bash only".into(),
-            graph: Graph {
-                nodes: vec![Node {
-                    isolated_workspace: None,
-                    id: "task".into(),
-                    task: "edit through the shell".into(),
-                }],
-                edges: vec![],
-            },
-            config: serde_json::from_value(serde_json::json!({
-                "repository": repo, "model": "test", "maxParallel": 1
-            }))
-            .unwrap(),
-            planning_id: None,
-            planning: None,
-        })
-        .unwrap();
-    runtime.set_route("serial").unwrap();
+    runtime.open_direct_fixture(
+        "bash only".into(),
+        serde_json::from_value(serde_json::json!({
+            "repository": repo, "model": "test", "maxParallel": 1
+        }))
+        .unwrap(),
+        None,
+    ).unwrap();
     runtime
         .emit(EventKind::Started {
             execution: Execution {
@@ -2124,26 +2094,14 @@ fn direct_preview_large_new_file_beside_an_untracked_sibling_remains_visible() {
     let run = Uuid::new_v4().to_string();
     let mut runtime = Runtime::open(temp.path()).unwrap();
     runtime.state.run_id = run.clone();
-    runtime
-        .emit(EventKind::Created {
-            goal: String::new(),
-            graph: Graph {
-                nodes: vec![Node {
-                    isolated_workspace: None,
-                    id: "task".into(),
-                    task: "write the file".into(),
-                }],
-                ..Graph::default()
-            },
-            config: serde_json::from_value(
-                serde_json::json!({ "repository": work, "model":"test" }),
-            )
-            .unwrap(),
-            planning_id: None,
-            planning: None,
-        })
-        .unwrap();
-    runtime.set_route("serial").unwrap();
+    runtime.open_direct_fixture(
+        "write the file".into(),
+        serde_json::from_value(
+            serde_json::json!({ "repository": work, "model":"test" }),
+        )
+        .unwrap(),
+        None,
+    ).unwrap();
     let execution = serde_json::from_value(serde_json::json!({
         "id":"exec", "node":"task", "revision":1, "attempt":1, "sessionId":"s",
         "startedAt":1, "worktree":work, "before":"", "status":"running"

@@ -64,11 +64,11 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         .unwrap();
     assert_eq!(snapshot.run_id, run_id);
     assert_eq!(snapshot.base, base);
-    assert!(snapshot.approved);
+    assert!(snapshot.approved());
     assert_eq!(snapshot.nodes["keep"].status, "waiting");
     assert_eq!(snapshot.nodes["added"].status, "waiting");
     let replay = service.runtime.lock().unwrap().store.load(&run_id).unwrap();
-    assert!(replay.approved);
+    assert!(replay.approved());
     assert!(replay.graph.nodes.iter().any(|node| node.id == "added"));
     assert_eq!(
         replay
@@ -191,7 +191,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         .run(&service)
         .unwrap();
     assert_eq!(revised.run_id, run_id);
-    assert!(revised.approved);
+    assert!(revised.approved());
     assert_eq!(revised.phase, "running");
     assert_ne!(
         revised.planning_id.as_deref(),
@@ -394,8 +394,7 @@ fn manually_created_graph_uses_one_planner_session_even_before_first_revision_su
 fn planner_node_status_distinguishes_user_paused_and_failed_nodes() {
     let mut snapshot = Snapshot {
         run_id: "test-run".into(),
-        lifecycle: crate::model::RunState::fixture("", true),
-        plan_type: Some("graph".into()),
+        lifecycle: crate::model::RunState::fixture("running", true),
         original_goal: "test goal".into(),
         graph: Graph {
             nodes: vec![
@@ -502,7 +501,6 @@ fn planner_followup_context_is_omitted_when_there_is_no_active_work() {
     let mut snapshot = Snapshot {
         run_id: "test-run".into(),
         lifecycle: crate::model::RunState::fixture("completed", true),
-        plan_type: Some("graph".into()),
         original_goal: "test goal".into(),
         graph: Graph {
             nodes: vec![
@@ -531,10 +529,10 @@ fn planner_followup_context_is_omitted_when_there_is_no_active_work() {
     let note = |snapshot: &Snapshot| pending_rework_note(snapshot, Some("test-run"));
     assert_eq!(note(&snapshot), Some(SHARED_REWORK_NOTE));
     assert_eq!(pending_rework_note(&snapshot, Some("different-run")), None);
-    snapshot.approved = false;
+    snapshot.entry = crate::model::RunEntry::Compile { approved: false };
     assert_eq!(note(&snapshot), None);
     snapshot.phase = "awaiting_approval".into();
-    snapshot.approved = true;
+    snapshot.entry = crate::model::RunEntry::Compile { approved: true };
     assert_eq!(note(&snapshot), None);
     snapshot.phase = "running".into();
     assert_eq!(note(&snapshot), Some(SHARED_REWORK_NOTE));
@@ -560,7 +558,7 @@ fn planner_source_availability_tracks_the_current_result_not_previous_publicatio
     )
     .unwrap();
     runtime.state.graph = candidate.clone();
-    runtime.state.approved = true;
+    runtime.state.entry = crate::model::RunEntry::Compile { approved: true };
     runtime.state.published_heads.push("old".into());
     let node = runtime.state.nodes.entry("source".into()).or_default();
     node.status = "completed".into();
@@ -795,7 +793,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         .run(&service)
         .unwrap();
     assert_eq!(snapshot.run_id, run_id);
-    assert!(snapshot.approved);
+    assert!(snapshot.approved());
     assert!(!snapshot.paused);
     // Planner stays in source by default without waiting for running nodes;
     // the active writer remains running undisturbed.

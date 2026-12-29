@@ -2,18 +2,14 @@ import { useLayoutEffect, useRef, useState } from "react";
 import type { Execution, RuntimeActivity, Snapshot } from "../../../types";
 import type { GraphAction } from "../../../services/runControls";
 import { graphControls } from "../../../features/workbench/selectors/graphControls";
-import { isGraphScheduling } from "../../../lib/runPhase";
 import { runCapabilities } from "../../../lib/runCapabilities";
 import { activityStatusText, publicationActivityStatusText } from "./workbenchLabels";
 
 export interface WorkbenchControls {
   onControl: (action: GraphAction, extra?: { node?: string }) => boolean | void | Promise<boolean | void>;
   onOpenApproval: () => void;
-  active: boolean;
   locked: boolean;
   isPlanning: boolean;
-  publishing: boolean;
-  publicationFailed: boolean;
 }
 
 interface ControlOptions extends WorkbenchControls {
@@ -29,9 +25,9 @@ interface ControlOptions extends WorkbenchControls {
 }
 
 export function useWorkbenchControls({ state, activity, selectedNode, selectedState, latestAttempt, selectedMerger,
-  publicationMergerSelected, isNodeMergerSelected, nodeMergerTarget, active, isPlanning, locked,
-  publishing, publicationFailed, onControl, onOpenApproval }: ControlOptions) {
-  const controls = graphControls(state, isPlanning, active, publishing, publicationFailed);
+  publicationMergerSelected, isNodeMergerSelected, nodeMergerTarget, isPlanning, locked,
+  onControl, onOpenApproval }: ControlOptions) {
+  const controls = graphControls(state, isPlanning);
   const projected = runCapabilities(state);
   const { graphPhase } = controls;
   // Claim synchronously, including two keyboard submits in one render.
@@ -55,35 +51,33 @@ export function useWorkbenchControls({ state, activity, selectedNode, selectedSt
       }
     }
   };
-  const nodes = Object.values(state.nodes);
   const completed = state.graph.nodes.filter(node => state.nodes[node.id]?.status === "completed").length;
-  const resumingPausedWork = nodes.some(n => n.status === "paused" ||
-    (state.paused && (n.status === "waiting" || n.status === "dirty")));
-  const hasOtherFailures = nodes.some(n => n.status === "failed" || n.status === "blocked");
+  const resumingPausedWork = state.workbench?.resumingPausedWork === true;
+  const hasOtherFailures = state.workbench?.hasOtherFailures === true;
   const canContinueNode = (node?: { canResume?: boolean }) =>
-    !!projected && node?.canResume === true && !isPlanning && controlPending === null;
+    !!projected && !isPlanning && controlPending === null && (state.planType === "serial"
+      ? state.workbench?.directRecovery?.action === "resume" : node?.canResume === true);
   const continueNode = (node: string) => canContinueNode(state.nodes[node]) && send("resume_node", node);
-  const publicationStatus = state.publication?.status;
-  const publicationMerging = graphPhase === "merging" || publicationStatus === "merging";
-  const publicationWriting = graphPhase === "publishing" || publicationStatus === "publishing";
+  const publicationStatus = state.workbench?.publication;
+  const publicationMerging = publicationStatus === "merging";
+  const publicationWriting = publicationStatus === "publishing";
   const publicationWorking = publicationMerging || publicationWriting;
   const publicationStep = publicationWriting && !publicationMerging ? publicationActivityStatusText(activity) : undefined;
   const activityStatus = publicationStep ?? activityStatusText(activity);
   const publicationWorkingLabel = publicationMerging ? "Merging…"
     : publicationWriting ? publicationStep ?? "Publishing…"
       : selectedMerger?.node === "merger" && selectedMerger.status === "running" ? "Publishing…" : undefined;
-  const publicationFailedNow = graphPhase === "publication_failed" || publicationStatus === "failed";
+  const publicationFailedNow = publicationStatus === "failed";
 
   const canRetryPublication = controls.canRetryPublication && controlPending === null;
   const retryPublication = () => canRetryPublication && send("retry_publication");
   const continueSelectedAgent = !latestAttempt ? undefined : selectedMerger
     ? publicationMergerSelected && canRetryPublication ? retryPublication
-      : isNodeMergerSelected && selectedMerger.status === "failed" && canContinueNode(state.nodes[nodeMergerTarget])
+      : isNodeMergerSelected && selectedMerger.composer === "continue" && canContinueNode(state.nodes[nodeMergerTarget])
         ? () => continueNode(nodeMergerTarget) : undefined
     : selectedNode && canContinueNode(selectedState) ? () => continueNode(selectedNode.id) : undefined;
   const publicationErrorText = publicationFailedNow ? state.publication?.error ?? "" : "";
   const publicationTarget = publicationWorking || publicationFailedNow ? state.publication?.repository : undefined;
-  const scheduling = isGraphScheduling(state.phase, state);
   // Animate only copy/control group changes, never token ticks or disabled state.
   const footerStatusKey = activityStatus ? `activity:${activityStatus}`
     : publicationFailedNow ? "publication:failed"
@@ -101,7 +95,6 @@ export function useWorkbenchControls({ state, activity, selectedNode, selectedSt
     main: { canContinueNode, continueNode, canRetryPublication, retryPublication },
     continueSelectedAgent, publicationWorkingLabel,
     // Standalone Merger and source follow-ups can run outside the running phase.
-    working: projected?.live ?? (scheduling || graphPhase === "running" || publicationWorking ||
-      state.executions.some(item => item.status === "running") || !!state.mergers?.some(item => item.status === "running")),
+    working: projected?.live === true,
   };
 }

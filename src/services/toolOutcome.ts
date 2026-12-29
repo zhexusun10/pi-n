@@ -1,9 +1,10 @@
 // One tool-result reducer for Planner events, display logs and Pi branch
 // messages. Paging adds source ranges, never a different terminal decision.
+import { toolTruncation } from "../../engine/contracts/tool-truncation";
 import type { TranscriptItem } from "../types";
 import { settledFileActivity } from "./fileChangeActivity";
 import { codeModeSummary, toolNameUpdate } from "./toolCallUpdates";
-import { toolOutputPreview, toolReadImage, toolResultTruncated } from "./toolOutput";
+import { toolOutputPreview, toolReadImage } from "./toolOutput";
 
 export interface ToolEnd {
   toolCallId?: string;
@@ -35,7 +36,8 @@ export function toolBody(event: ToolEnd, knownName?: string) {
   const phase = toolName === "bash" || toolName === "codemode" ? details?.backgroundStatus : undefined;
   const receipt = phase === "launched";
   const { text } = toolOutputPreview(result?.content);
-  const truncated = !receipt && toolResultTruncated(details, text);
+  // Only a tool-reported limit counts, never the card's own display cap.
+  const truncated = !receipt && toolTruncation(details) === true;
   const kind: NonNullable<TranscriptItem["toolBodyKind"]> = receipt ? "receipt" : result?.piNResultBody ? "message" : "result";
   let codeModeOutput: TranscriptItem["codeModeOutput"];
   if (toolName === "codemode" && result?.content !== undefined && !receipt) {
@@ -69,7 +71,7 @@ export function toolOutcome(event: ToolEnd, knownName?: string) {
     const toolDelivery = phase ? "background" : item.toolDelivery ?? "inline";
     if (kind === "message" && item.toolBodyKind === "result") {
       // A message_end replacement updates the body, not the verdict or file evidence.
-      return { ...item, toolBodyKind: kind, result: text, codeModeOutput, truncated, subcommandWarning: undefined,
+      return { ...item, toolBodyKind: kind, result: text, codeModeOutput, subcommandWarning: undefined,
         readImage: item.status === "success" ? toolReadImage(toolName, result?.content) : undefined };
     }
     // A delayed receipt can supply launch metadata but never replace a

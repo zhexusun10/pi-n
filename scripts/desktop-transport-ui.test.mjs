@@ -1,8 +1,8 @@
 import { emptyMcpCatalog } from "./fixtures/ui-api.mjs";
-import { failedReviewSnapshot } from "./fixtures/wire-snapshot.ts";
+import { directSnapshot, failedReviewSnapshot } from "./fixtures/wire-snapshot.ts";
 import { fixtureFileChanges, fixtureSummaries } from "./fixtures/current-api.mjs";
 import { executionFixture } from "./fixtures/execution.ts";
-import { completed, homeFixture, runFixture, workerActivity } from "./fixtures/run-snapshot.ts";
+import { completed, fixtureDirectConfig, homeFixture, runFixture, workerActivity } from "./fixtures/run-snapshot.ts";
 import assert from "node:assert/strict";
 import test, { before, after } from "node:test";
 import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
@@ -24,13 +24,17 @@ const config = {
 const info = { path: repository, name: "DesktopTransport", branch: "main", clean: true, head: "" };
 const empty = homeFixture();
 
+const opening = directSnapshot("run-desktop-1");
+const goal = "Desktop transport conversation";
 const fast = {
-  ...empty,
-  ...runFixture("run-desktop-1", 1, { turnOutcome: completed(1) }),
-  events: [{ type: "settled", sequence: 1, timestamp: 1 }],
-  config,
+  ...opening,
+  ...runFixture(opening.runId, 2, { direct: "none", turnOutcome: completed(2) }),
+  events: [...opening.events, { type: "settled", sequence: 2, timestamp: 2 }],
+  config: fixtureDirectConfig(config),
   phase: "completed",
-  originalGoal: "Desktop transport conversation", graph: empty.graph,
+  originalGoal: goal,
+  graph: { nodes: [{ id: "task", task: goal }], edges: [] },
+  nodes: { task: { status: "completed", revision: 1, head: null, instruction: "", error: null, canResume: false } },
 };
 const bootstrap = {
   config,
@@ -332,7 +336,7 @@ async function setupContext({
     }
   }, { tauriMode, platformOverride, initialBackendResult, repository, autostartConfig, initialWindowShowFailures, gitRetryFixture });
 
-  const startup = run === fast ? bootstrap : { ...bootstrap, snapshot: run, config: run.config,
+  const startup = run === fast ? bootstrap : { ...bootstrap, snapshot: run,
     runs: [run.runId], conversations: fixtureSummaries([run]) };
   const requests = [];
   const pageErrors = [];
@@ -461,7 +465,7 @@ for (const tauriMode of [false, true]) {
           assert.equal(await read(), null);
           assert.equal(await retry.count(), 0);
         }
-        assert.equal(requests.some(r => ["control", "plan_goal_stream"].includes(r.command)), false);
+        assert.equal(requests.some(r => ["control", "plan_goal_stream", "start_direct"].includes(r.command)), false);
         assert.deepEqual(pageErrors, []);
       } finally { await context.close(); }
     });
@@ -616,11 +620,11 @@ for (const platformOverride of [
 
 for (const nextPort of [45123, 45124]) {
   test(`desktop bootstrap restores the active Direct after reconnect to ${nextPort}`, async () => {
-    const run = { ...fast, ...runFixture("active-direct", 2, workerActivity), phase: "running", approved: true,
+    const run = { ...fast, ...runFixture("active-direct", 2, { ...workerActivity, direct: "none" }), phase: "running",
       planType: "serial", graph: { nodes: [{ id: "task", task: "active" }], edges: [] },
       nodes: { task: { status: "running", revision: 1, head: null, instruction: "", error: null, canResume: false } },
       executions: [executionFixture({ status: "running", completedAt: null })],
-      events: [{ type: "created", timestamp: 1, sequence: 1 },
+      events: [...opening.events,
         { type: "started", timestamp: 2, sequence: 2, execution_id: "exec-1" }] };
     const { page, context, pageErrors } = await setupContext({ tauriMode: true, run,
       platformOverride: { platform: "Win32", uaPlatform: "Windows", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
@@ -897,7 +901,7 @@ test("Windows layout focus does not leave a full-workbench frame after Enter", a
 
 test("desktop Retry replaces the automatic bootstrap backoff before the first successful load", async () => {
   const { context, page, requests, pageErrors } = await setupContext({
-    tauriMode: true, initialBackendResult: { kind: "error", error: "backend initializing" },
+    tauriMode: true, initialBackendResult: { kind: "error", error: { kind: "not_ready", message: "backend initializing" } },
   });
   try {
     await page.clock.install();
@@ -931,7 +935,7 @@ test("Tauri mode surfaces closed backend feedback with Retry recovery and reconn
     platformOverride: { platform: "Win32", uaPlatform: "Windows", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
     initialBackendResult: {
       kind: "error",
-      error: "Pi^n backend exited before becoming ready (exit status: 1).",
+      error: { kind: "closed", message: "Pi^n backend exited before becoming ready (exit status: 1)." },
     },
   });
   try {
@@ -968,7 +972,7 @@ test("Tauri mode surfaces closed backend feedback with Retry recovery and reconn
       window.__TEST_TAURI__.setNextResult({
         kind: "queue",
         items: [
-          { ok: false, error: "backend restarting" },
+          { ok: false, error: { kind: "not_ready", message: "backend restarting" } },
           { ok: true, value: nextUrl },
         ],
       });
@@ -1007,7 +1011,7 @@ test("desktop Retry alone does not advertise SSE on a polling-only backend", asy
     await page.goto(origin, { waitUntil: "networkidle" });
     assert.equal(await page.evaluate(() => window.__TEST_EVENT_SOURCES__.length), 0);
     await page.route("**/api/snapshot", route => route.abort(), { times: 1 });
-    await page.evaluate(() => window.__TEST_TAURI__.setNextResult({ kind: "error", error: "backend already shut down" }));
+    await page.evaluate(() => window.__TEST_TAURI__.setNextResult({ kind: "error", error: { kind: "closed", message: "backend already shut down" } }));
     const card = page.locator(`[data-run-id="${fast.runId}"]`);
     await card.click();
     const banner = page.getByTestId("desktop-backend-status");
@@ -1045,7 +1049,7 @@ test("desktop Retry refreshes the model catalog even when the old response arriv
     await composer.fill("unsent draft");
     await page.waitForFunction(() => window.__TEST_EVENT_SOURCES__.at(-1)?.readyState === 1);
     await page.evaluate(() => {
-      window.__TEST_TAURI__.setNextResult({ kind: "error", error: "backend already shut down" });
+      window.__TEST_TAURI__.setNextResult({ kind: "error", error: { kind: "closed", message: "backend already shut down" } });
       window.__TEST_EVENT_SOURCES__.at(-1).onerror({});
     });
     const retry = page.getByTestId("desktop-backend-status").getByRole("button", { name: "Retry" });
@@ -1073,22 +1077,22 @@ test("desktop Retry after bootstrap retires pending notification output and keep
   });
   const blocked = Promise.withResolvers();
   const { runId } = fast;
-  let sequence = 1, bootstraps = 0;
+  let sequence = 2, bootstraps = 0;
   const headers = { "X-Pi-N-Events": "1", "X-Pi-N-Instance": epochFor(origin) };
   try {
     await page.route("**/api/bootstrap", route => {
       bootstraps++;
       return route.fulfill({ headers, json: { result: { ...bootstrap, snapshot: empty,
-        conversations: [{ ...bootstrap.conversations[0], phase: "running", hasActiveExecutions: true }] } } });
+        conversations: [{ ...bootstrap.conversations[0], phase: "running", live: true, hasActiveExecutions: true }] } } });
     });
     await page.route("**/api/conversation_revisions", route => route.fulfill({ headers, json: { result: [sequence] } }));
     await page.route("**/api/snapshot_if_changed", route => {
-      const id = "task-" + sequence;
-      const snapshot = { ...fast, planType: "serial",
-        ...runFixture(runId, sequence, { turnOutcome: completed(sequence, {
+      const id = "task-" + (sequence - 1);
+      const snapshot = { ...fast,
+        ...runFixture(runId, sequence, { direct: "none", turnOutcome: completed(sequence, {
           sequence, source: { kind: "execution", executionId: id },
         }) }),
-        events: [{ type: "finished", execution_id: id, sequence, timestamp: sequence }],
+        events: [...opening.events, { type: "finished", execution_id: id, sequence, timestamp: sequence }],
         executions: [executionFixture({ id, node: "task", status: "completed", startedAt: 0, completedAt: sequence, output: "" })] };
       return route.fulfill({ headers, json: { result: { version: String(sequence), snapshot, activity: [] } } });
     });
@@ -1104,7 +1108,7 @@ test("desktop Retry after bootstrap retires pending notification output and keep
     await page.goto(origin, { waitUntil: "domcontentloaded" });
     const held = await first;
     await page.evaluate(() => {
-      window.__TEST_TAURI__.setNextResult({ kind: "error", error: "backend already shut down" });
+      window.__TEST_TAURI__.setNextResult({ kind: "error", error: { kind: "closed", message: "backend already shut down" } });
       window.__TEST_EVENT_SOURCES__.at(-1).onerror({});
     });
     const retry = page.getByTestId("desktop-backend-status").getByRole("button", { name: "Retry" });
@@ -1120,7 +1124,7 @@ test("desktop Retry after bootstrap retires pending notification output and keep
     await page.evaluate(runId => {
       const source = window.__TEST_EVENT_SOURCES__[1];
       for (const listener of source._listeners.get("snapshot_changed")) {
-        listener({ data: JSON.stringify({ runId, version: "2" }) });
+        listener({ data: JSON.stringify({ runId, version: "3" }) });
       }
     }, runId);
     await page.waitForFunction(() => window.__TEST_TAURI__.notifications.some(item => item.title === "task-2"));

@@ -64,12 +64,12 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     let draft = plan(config.clone(), None);
     assert_eq!(draft.phase, "awaiting_approval");
     assert_eq!(draft.graph.nodes[0].isolated_workspace, Some(false));
-    assert!(!draft.approved);
+    assert!(!draft.approved());
     assert!(!service.driving.load(Ordering::SeqCst));
     let mut enabled = config;
     enabled.auto_approve = true;
     let approved = plan(enabled, Some(draft.run_id.clone()));
-    assert!(approved.approved);
+    assert!(approved.approved());
     assert_eq!(approved.run_id, draft.run_id);
     assert!(temp.path().join("runtime/planning").join(approved.planning_id.as_ref().unwrap()).join("summary.pending").is_dir());
     assert_eq!(approved.planning.as_ref().unwrap().status.as_deref(), Some("success"));
@@ -160,11 +160,11 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
             .run(&service)
             .unwrap();
         assert_eq!(snapshot.phase, "awaiting_approval");
-        assert!(!snapshot.approved);
+        assert!(!snapshot.approved());
         assert!(snapshot.executions.is_empty());
         let replay = service.runtime.lock().unwrap().store.load(&run_id).unwrap();
         assert_eq!(replay.phase, "awaiting_approval");
-        assert!(!replay.approved);
+        assert!(!replay.approved());
         assert!(replay.events.iter().all(|e| !matches!(
             e.kind,
             EventKind::Approved { .. } | EventKind::Started { .. }
@@ -189,7 +189,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         assert_eq!(edited_replay.planning_id, planning_id);
     }
     service.runtime.lock().unwrap().approve().unwrap();
-    assert!(service.runtime.lock().unwrap().state.approved);
+    assert!(service.runtime.lock().unwrap().state.approved());
 }
 
 #[cfg(feature = "fixture")]
@@ -229,7 +229,7 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         edges: vec![],
     };
     let initial = save_graph(Some("Opening".into()), graph.clone(), config.clone(), None, &service).unwrap();
-    assert_eq!(initial.plan_type.as_deref(), Some("graph"));
+    assert_eq!(initial.plan_type(), Some("graph"));
     assert_eq!(initial.graph.nodes[0].isolated_workspace, Some(false));
     let graph = initial.graph.clone();
     let run_id = initial.run_id.clone();
@@ -262,16 +262,16 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         .unwrap();
         assert_eq!(snapshot.run_id, run_id);
         assert_eq!(snapshot.graph, edited);
-        assert_eq!(snapshot.plan_type.as_deref(), Some("graph"));
+        assert_eq!(snapshot.plan_type(), Some("graph"));
         assert_eq!(snapshot.phase, "awaiting_approval");
-        assert!(!snapshot.approved);
+        assert!(!snapshot.approved());
         assert!(snapshot.executions.is_empty());
         let runtime = service.runtime.lock().unwrap();
         let replay = runtime.store.load(&run_id).unwrap();
         assert_eq!(replay.original_goal, "Opening");
         assert_eq!(replay.graph, edited);
         assert_eq!(replay.phase, "awaiting_approval");
-        assert_eq!(replay.plan_type.as_deref(), Some("graph"));
+        assert_eq!(replay.plan_type(), Some("graph"));
         assert_eq!(runtime.store.runs().unwrap().len(), 1);
         drop(runtime);
         sequence = reject(&snapshot);
@@ -427,7 +427,7 @@ fn planner_failure_persists_history_without_compiling_or_approving_a_run() {
     assert!(runtime.state.plan.is_none());
     assert!(runtime.state.graph.nodes.is_empty());
     assert!(runtime.state.executions.is_empty());
-    assert!(!runtime.state.approved);
+    assert!(!runtime.state.approved());
     assert!(!service.planning.load(Ordering::SeqCst));
     let directory = fs::read_dir(root.join("planning"))
         .unwrap()

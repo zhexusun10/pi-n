@@ -51,7 +51,7 @@ pub(super) fn admit(lifecycle: &Lifecycle, mut request: TurnRequest) -> ApiResul
         crate::workspace::validate_binding(&repository)?;
     }
     lifecycle.check_cancelled()?;
-    validate_planning_preflight(config, Some(request.target.mode()))?;
+    validate_planning_preflight(config)?;
     let continuation = if let Some(id) = request.target.continuation().map(str::to_owned) {
         let runtime = lifecycle.service.runtime.lock()?;
         if runtime.state.run_id != lifecycle.owner {
@@ -176,7 +176,7 @@ fn planner_continuation_detects_graph_changes_from_opening_message_edits() {
     };
     let mut state = Snapshot {
         run_id: "run".into(),
-        plan_type: Some("graph".into()),
+        lifecycle: crate::model::RunState::fixture("completed", true),
         config: Some(request.config.clone()),
         planning_id: Some(planning.planning_id.clone()),
         planning: Some(planning.clone()),

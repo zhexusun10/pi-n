@@ -280,6 +280,7 @@ fn merger_continuation_stale_or_duplicate_completion_does_not_revive_nodes() {
     };
     runtime
         .emit(EventKind::Invalidated {
+            identity: None,
             replaces_sequence: None,
             prepared_session: None,
             nodes: vec!["task".into()],
@@ -1329,7 +1330,7 @@ if (mode === "planner") {
 
     let run_id = planned.run_id.clone();
     assert_eq!(planned.phase, "awaiting_approval");
-    assert_eq!(planned.plan_type.as_deref(), Some("graph"));
+    assert_eq!(planned.plan_type(), Some("graph"));
     assert_eq!(planned.graph.nodes.len(), 6);
     assert!(
         !planned

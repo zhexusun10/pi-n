@@ -7,7 +7,7 @@ of these facts is a substitute for either of the others.
 A checked start or operation receipt can settle the browser claim even when
 navigation, deletion or a failed read suppresses the Run projection. Follow
 only the original operation ID; never repeat a POST to resolve uncertainty.
-The [admission owner](../../src/features/planner/application/openingAdmission.ts)
+The [admission owner](../../src/features/conversation/application/openingAdmission.ts)
 does not choose a Run, infer a delivered message or control Stop. A carried
 plugin draft is the user's **unsent** input. It belongs to the composer that
 actually received it, not to the extension's turn.

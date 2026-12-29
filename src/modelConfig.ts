@@ -105,7 +105,7 @@ export function providerIdForModel(model: string, providers: ReadonlyArray<{ id:
     ?? "";
 }
 
-export function roleModelConfig(config: Config, role: ModelRole | "merger", envOverrides: Record<string, string> = {}): Required<RoleModelConfig> {
+export function roleModelConfig(config: ConversationModelConfig, role: ModelRole | "merger", envOverrides: Record<string, string> = {}): Required<RoleModelConfig> {
   // Merger inherits the effective Node profile field by field, before Pi
   // applies the selected model's capabilities. It is never a saved role.
   const base = role === "merger" ? "nodeAgent" : role;
@@ -132,11 +132,12 @@ export function updateRoleModelConfig(config: Config, role: ModelRole, patch: Pa
 
 // Project a settings draft using Pi's own clamping results. Unknown capabilities
 // leave saved values untouched, including unavailable or retired models.
-export function normalizeModelThinkingLevels(config: Config, catalog?: ProviderCatalog): Config {
+export function normalizeModelThinkingLevels(config: Config, catalog?: ProviderCatalog, directConversation = false): Config {
   let normalized = config;
   // Read intent from the original config, not the shared level after Node
   // was clamped. An inheriting Planner may support a different set of levels.
   for (const role of ["nodeAgent", "planner"] as const) {
+    if (directConversation && role === "planner") continue;
     const settings = roleModelConfig(config, role);
     const model = catalog?.models.find(item => `${item.provider}/${item.id}` === settings.model);
     const thinkingLevel = resolveModelThinkingLevel(role, settings.thinkingLevel, model);
@@ -157,7 +158,7 @@ export function resolveRetryModelAndThinking(
   execution: Execution | undefined,
   latestExecutionId: string | undefined,
   node: NodeState | undefined,
-  config: Config,
+  config: ConversationModelConfig,
   envOverrides: Record<string, string> = {}
 ): { model: string; thinkingLevel: ThinkingLevel } | null {
   if (!execution || execution.id !== latestExecutionId || !node?.modelConfig ||
@@ -174,7 +175,7 @@ export function resolveRetryModelAndThinking(
 export function resolveExecutionModelAndThinking(
   execution: Execution,
   isMerger: boolean,
-  config: Config,
+  config: ConversationModelConfig,
   envOverrides: Record<string, string> = {},
   nodeModelConfig?: RoleModelConfig
 ): { model: string; thinkingLevel: string } {

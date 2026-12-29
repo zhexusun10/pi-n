@@ -1,14 +1,16 @@
 import { isRunPhase } from '../lib/runPhases.generated';
-import { isSteerReceipt, requestKey, requireExecutionDelivery } from '../lib/steerRecords';
+import { isSteerReceipt, requestKey, requireExecutionDelivery, requireQueuedInput } from '../lib/steerRecords';
 import type { DisplayFields, GraphEvent, HistoryTrace, HomeSnapshot, Snapshot, WireSnapshot } from '../types';
 import type { PlanningSummary, SnapshotDelta, SnapshotPollResponse } from './apiContract.generated';
 import { shareJson } from './structuralSharing';
-import { validModelProfile, validRoleProfile } from './configFields';
+import { validDirectConfig, validDirectProfile, validModelProfile, validRoleProfile } from './configFields';
 import {
   decisionError, validDecisionId, validSequence as sequence, visibleEventIndex, wireRecord as record,
 } from '../../engine/contracts/run-decision';
 import { FAILURE_KINDS } from '../../engine/contracts/run-vocabulary.generated';
 
+const optionalTag = (value: unknown, tags: readonly string[]) =>
+  value === undefined || (typeof value === 'string' && tags.includes(value));
 const statuses = new Set(['waiting', 'running', 'completed', 'failed', 'blocked', 'dirty', 'paused']);
 const failureKinds: ReadonlySet<string> = new Set(FAILURE_KINDS);
 const validFailure = (value: unknown) => value === undefined || (typeof value === 'string' && failureKinds.has(value));
@@ -18,7 +20,7 @@ export const wireId = validDecisionId;
 
 // Store projections are immutable. A structurally shared but previously unseen
 // event array is validated once before it can become a trusted prefix.
-interface Prefix { runId: string; sequence: number; length: number; id: symbol; parent?: symbol }
+interface Prefix { runId: string; planType: WireSnapshot["planType"]; sequence: number; length: number; id: symbol; parent?: symbol }
 const verified = new WeakMap<readonly GraphEvent[], Prefix>();
 
 // Only immutable store histories have a lifetime token. A caller's arbitrary
@@ -68,7 +70,7 @@ export function shareProjection(previous: Snapshot, next: Snapshot): Snapshot {
   // A full response can splice equal immutable rows into a new array.
   if (prefix && shared.events !== next.events && shared.events !== previous.events &&
       (!previous.events.length || verified.has(previous.events))) {
-    verified.set(shared.events, { runId: prefix.runId, sequence: prefix.sequence, length: prefix.length, id: Symbol() });
+    verified.set(shared.events, { runId: prefix.runId, planType: prefix.planType, sequence: prefix.sequence, length: prefix.length, id: Symbol() });
   }
   // Structural sharing can allocate a new root even for a sparse update.
   // Transfer evidence only from a checked, equal incoming observation.
@@ -77,12 +79,18 @@ export function shareProjection(previous: Snapshot, next: Snapshot): Snapshot {
   return shared;
 }
 
-function checkEvents(events: unknown[], previous: number, runId: string) {
+function checkEvents(events: unknown[], previous: number, runId: string, mode: WireSnapshot["planType"]) {
+  if (mode === 'serial' && !previous && !events.length) throw new Error('Missing Direct opening');
   for (const event of events) {
     const type = record(event) ? event.type : undefined;
     if (!record(event) || !identifier(type) || !offset(event.timestamp) ||
         (event.runId !== undefined && event.runId !== runId) ||
         !sequence(event.sequence) || event.sequence <= previous) throw new Error('Invalid snapshot event sequence');
+    if ('identity' in event || (type === 'direct_opened') !== (mode === 'serial' && previous === 0) ||
+        (mode === 'serial' && (type.startsWith('planner_') || type.startsWith('planning_') ||
+          ['created', 'routed', 'approved', 'rejected', 'draft_edited', 'graph_revised', 'manual_graph_revised'].includes(type)))) {
+      throw new Error('Invalid event for Run mode');
+    }
     if (type === 'planner_conversation_edited') {
       const cut = event.planner_cut;
       if (!record(cut) || !record(cut.replacement) || !identifier(cut.replacement.planning_id) ||
@@ -95,6 +103,7 @@ function checkEvents(events: unknown[], previous: number, runId: string) {
     if (type === 'conversation_edited' && !list(event.retained_steer_sequences, sequence)) {
       throw new Error('Unsupported conversation edit: missing retained receipts');
     }
+    if (type === 'node_messaged') requireQueuedInput(event);
     if (type === 'steered' || type === 'node_steer_status') requireExecutionDelivery(event);
     if ((type === 'planner_steer_submitted' || type === 'planner_steer_status') &&
         (!identifier(event.request_id) || !identifier(event.planning_id) ||
@@ -283,7 +292,7 @@ function validSource(snapshot: WireSnapshot, index: number, source: NonNullable<
       const proposal = snapshot.events[index];
       if (proposal.type === 'planner_review_finished'
         ? proposal.approval_required !== true
-        : snapshot.config?.autoApprove !== false) return false;
+        : !snapshot.config || !("autoApprove" in snapshot.config) || snapshot.config.autoApprove !== false) return false;
     }
     const first = approval ? index : 0;
     for (let i = index; i >= first; i--) {
@@ -347,7 +356,9 @@ function runningRows(rows: unknown, trace: boolean) {
   let running = false;
   for (const row of rows) {
     if (!record(row) || !identifier(row.id) || typeof row.node !== 'string' || typeof row.status !== 'string' ||
-        !validFailure(row.failureKind) || (!trace && (!offset(row.outputBytes) || typeof row.output !== 'string' ||
+        !validFailure(row.failureKind) ||
+        !optionalTag(row.composer, ['steer', 'continue', 'blocked', 'read_only']) ||
+        (!trace && (!offset(row.outputBytes) || typeof row.output !== 'string' ||
           !offset(row.revision) || row.revision === 0 || !offset(row.attempt) || !offset(row.startedAt) ||
           (row.completedAt !== null && !offset(row.completedAt)) ||
           typeof row.sessionId !== 'string' || typeof row.worktree !== 'string' || typeof row.before !== 'string' ||
@@ -369,7 +380,7 @@ function validPlan(plan: unknown, base?: Evidence) {
     list(plan.warnings, warning => typeof warning === 'string');
 }
 
-// Both Run projections and settings write receipts carry a serialized Config.
+// Compile and settings write receipts carry the complete settings profile.
 // Only preference loading can default an incompatible document.
 export function validWireConfig(value: unknown) {
   return record(value) && typeof value.repository === 'string' && validModelProfile(value) &&
@@ -381,11 +392,14 @@ export function validWireConfig(value: unknown) {
 
 function checkDisplay(value: unknown, trace: boolean, base?: Evidence): asserts value is DisplayFields & Record<string, unknown> {
   if (!record(value) || 'snapshot' in value || typeof value.runId !== 'string' || typeof value.originalGoal !== 'string' ||
-      typeof value.approved !== 'boolean' || typeof value.paused !== 'boolean' || typeof value.base !== 'string' ||
+      'entry' in value || (value.planType === 'graph' ? typeof value.approved !== 'boolean' : 'approved' in value) ||
+      typeof value.paused !== 'boolean' || typeof value.base !== 'string' ||
       (value.title !== undefined && typeof value.title !== 'string') ||
-      (value.isolatedWorkspaces != null && typeof value.isolatedWorkspaces !== 'boolean') ||
-      (value.modelConfig != null && !validModelProfile(value.modelConfig)) ||
-      (value.config !== null && !validWireConfig(value.config)) ||
+      (value.planType === 'serial' ? 'isolatedWorkspaces' in value :
+        value.isolatedWorkspaces != null && typeof value.isolatedWorkspaces !== 'boolean') ||
+      (value.planType === 'serial'
+        ? !validDirectConfig(value.config) || (value.modelConfig != null && !validDirectProfile(value.modelConfig))
+        : (value.config !== null && !validWireConfig(value.config)) || (value.modelConfig != null && !validModelProfile(value.modelConfig))) ||
       !validPlan(value.plan, base) || !record(value.feedbackCounts) ||
       (value.feedbackCounts !== base?.feedbackCounts && !Object.values(value.feedbackCounts).every(offset)) ||
       !record(value.graph) || !Array.isArray(value.graph.nodes) ||
@@ -410,7 +424,10 @@ function checkDisplay(value: unknown, trace: boolean, base?: Evidence): asserts 
     let running = false;
     for (const node of Object.values(value.nodes)) {
       if (!record(node) || typeof node.status !== 'string' || !statuses.has(node.status)) throw new Error('Unsupported node status');
-      if (!validFailure(node.failureKind) || (node.modelConfig !== undefined && !validRoleProfile(node.modelConfig)) ||
+      if (!validFailure(node.failureKind) ||
+          !optionalTag(node.intervention, ['start', 'passive']) ||
+          !optionalTag(node.pendingWork, ['dispatch', 'initial']) ||
+          (node.modelConfig !== undefined && !validRoleProfile(node.modelConfig)) ||
           (node.modelOverride !== undefined && typeof node.modelOverride !== 'boolean') ||
           (!trace && (typeof node.canResume !== 'boolean' || !offset(node.revision) || node.revision === 0 ||
             Object.hasOwn(node, 'modelRetry') || typeof node.instruction !== 'string' ||
@@ -425,11 +442,11 @@ function checkDisplay(value: unknown, trace: boolean, base?: Evidence): asserts 
 
 export function validateHistoryTrace(value: unknown, runId: string): HistoryTrace {
   checkDisplay(value, true);
-  if (!wireId(runId) || value.runId !== runId || ['eventCursor', 'capabilities', 'activityFacts', 'turnOutcome',
+  if (!wireId(runId) || value.runId !== runId || ['eventCursor', 'capabilities', 'activityFacts', 'workbench', 'turnOutcome',
     'approvalSequence', 'canResume', 'canContinuePlanner'].some(key => Object.hasOwn(value, key))) {
     throw new Error('Invalid history trace');
   }
-  checkEvents(value.events, 0, runId);
+  checkEvents(value.events, 0, runId, value.planType);
   runningRows(value.executions, true);
   if (value.mergers !== undefined) runningRows(value.mergers, true);
   return value;
@@ -452,6 +469,20 @@ function checkFields(value: unknown, base?: Evidence): asserts value is WireSnap
   }
   const error = decisionError(value);
   if (error) throw new Error(error);
+  const ui = value.workbench;
+  if (!record(ui) || typeof ui.blocksEdits !== 'boolean' || typeof ui.sourceFollowup !== 'boolean' ||
+      typeof ui.resumingPausedWork !== 'boolean' || typeof ui.hasOtherFailures !== 'boolean' ||
+      !optionalTag(ui.graphOverride, ['paused', 'pausing', 'running', 'merging']) ||
+      !optionalTag(ui.publication, ['failed', 'publishing', 'merging'])) {
+    throw new Error('Invalid workbench projection');
+  }
+  const recovery = ui.directRecovery;
+  if (value.planType === 'serial' ? !record(recovery) ||
+      !identifier(recovery.action) || !['resume', 'wait', 'new', 'reinvoke', 'none'].includes(recovery.action) ||
+      !identifier(recovery.reason) || recovery.recoverySequence !== value.eventCursor ||
+      (recovery.executionId !== undefined && !identifier(recovery.executionId)) ||
+      (recovery.action === 'resume' && !value.nodes.task?.canResume)
+    : recovery !== undefined) throw new Error('Invalid Direct recovery');
   checkHistory(value, base);
   const plan = value.planning;
   if (plan != null && plan !== base?.planning) checkSummary(plan);
@@ -475,11 +506,11 @@ function checkFields(value: unknown, base?: Evidence): asserts value is WireSnap
   }
 }
 
-function verifyEvents({ events, runId }: WireSnapshot) {
+function verifyEvents({ events, runId, planType }: WireSnapshot) {
   const prefix = verified.get(events);
-  if (prefix && events.length && prefix.runId !== runId) throw new Error('Foreign snapshot event prefix');
+  if (prefix && events.length && (prefix.runId !== runId || prefix.planType !== planType)) throw new Error('Foreign snapshot event prefix');
   if (prefix?.length === events.length && prefix.sequence === (events.at(-1)?.sequence ?? 0)) return prefix;
-  return { runId, sequence: checkEvents(events, 0, runId), length: events.length, id: Symbol() };
+  return { runId, planType, sequence: checkEvents(events, 0, runId, planType), length: events.length, id: Symbol() };
 }
 
 /** Same decoder for the original response, a cached base and receipt read-back. */
@@ -509,9 +540,15 @@ export function isHomeSnapshot(snapshot: WireSnapshot): snapshot is HomeSnapshot
 // allowed change is withdrawal of existing recovery rights. Membership,
 // attempt identity and monotone byte counts are checked before this call.
 function consistentRecovery(base: WireSnapshot, next: WireSnapshot) {
-  if (base.canResume === next.canResume && shareJson(base.capabilities, next.capabilities) === base.capabilities &&
+  // Direct host liveness can change while the journal is unchanged. Only
+  // this transient action is allowed to differ without a new business fact.
+  const before = base.workbench;
+  const sameView = base.planType === 'serial'
+    ? shareJson(before, { ...next.workbench, directRecovery: before.directRecovery }) === before
+    : shareJson(before, next.workbench) === before;
+  if (sameView && base.canResume === next.canResume && shareJson(base.capabilities, next.capabilities) === base.capabilities &&
       shareJson(base.nodes, next.nodes) === base.nodes) return true;
-  if (!base.approved || (next.canResume && !base.canResume)) return false;
+  if ((base.planType === 'graph' && !base.approved) || (next.canResume && !base.canResume)) return false;
 
   const superseded = new Set(base.supersededExecutionIds);
   const seen = new Set<string>();
@@ -530,6 +567,13 @@ function consistentRecovery(base: WireSnapshot, next: WireSnapshot) {
   if (!lateOutput || shareJson(nodes, next.nodes) !== nodes) return false;
   const revoked = base.canResume && !next.canResume;
   if (revoked && Object.values(nodes).some(node => node.canResume)) return false;
+  // Withdrawing the last recovery grant can retire the paused label too.
+  if (!sameView) {
+    if (!revoked || base.paused || !base.capabilities.resume.allowed || base.workbench.graphOverride !== 'paused') return false;
+    const { graphOverride: _old, ...before } = base.workbench;
+    const { graphOverride: _next, ...after } = next.workbench;
+    if (shareJson(before, after) !== before) return false;
+  }
   const capabilities = revoked && !base.paused && base.capabilities.resume.allowed
     ? { ...base.capabilities, resume: { allowed: false, reason: 'no_recovery' as const } }
     : base.capabilities;
@@ -538,7 +582,7 @@ function consistentRecovery(base: WireSnapshot, next: WireSnapshot) {
 
 // Poll versions are opaque. Log bytes alone must never grant a decision.
 export function checkSnapshotOrder(base: WireSnapshot, next: WireSnapshot) {
-  if (base.runId !== next.runId || next.eventCursor < base.eventCursor) throw new Error('Stale snapshot');
+  if (base.runId !== next.runId || base.planType !== next.planType || next.eventCursor < base.eventCursor) throw new Error('Stale snapshot');
   if (base.eventCursor !== next.eventCursor) return;
   for (const key of ['turnOutcome', 'activityFacts', 'canContinuePlanner',
     'approvalSequence', 'approved', 'paused', 'phase', 'stopRequested', 'planType', 'planningId',
@@ -614,7 +658,7 @@ export function applySnapshotDelta(input: Snapshot, baseVersion: string, version
       delta.removed.includes('events') || delta.removed.includes('runId') || delta.removed.includes('observation')) {
     throw new Error('Invalid snapshot delta base or payload');
   }
-  const last = checkEvents(delta.events, base.eventCursor, base.runId);
+  const last = checkEvents(delta.events, base.eventCursor, base.runId, base.planType);
   // Reusing an old projection after a receipt append could leave an expired
   // queue action enabled. Ordinary output patches still reuse the full index.
   const reuseDelivery = !Object.hasOwn(delta.set, 'deliveryFacts') || delta.set.deliveryFacts === base.deliveryFacts;
@@ -632,7 +676,7 @@ export function applySnapshotDelta(input: Snapshot, baseVersion: string, version
   checkOutcome(next, checked.get(base));
   checkSnapshotOrder(base, next);
   if (delta.events.length) {
-    verified.set(events, { runId: base.runId, sequence: last, length: events.length, id: Symbol(), parent: prefix.id });
+    verified.set(events, { runId: base.runId, planType: base.planType, sequence: last, length: events.length, id: Symbol(), parent: prefix.id });
   }
   return remember(next);
 }

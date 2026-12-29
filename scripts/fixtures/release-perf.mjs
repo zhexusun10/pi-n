@@ -177,15 +177,16 @@ export async function completed(api, runId, count) {
 }
 
 export async function history({ api }, { source, calls }) {
-  const config = { repository: source, model: seed.model, thinkingLevel: 'off', maxParallel: 1,
-    maxFeedback: 0, autoApprove: false, postTaskReview: false };
-  await api('save_config', { config }, true);
+  const config = { repository: source, model: seed.model, thinkingLevel: 'off' };
+  await api('save_config', { config: { ...config, maxParallel: 1,
+    maxFeedback: 0, autoApprove: false, postTaskReview: false } }, true);
   async function run(key, count) {
-    const { runId } = await api('plan_goal', { goal: 'PERF-' + key, config, mode: 'serial' }, true);
+    const { runId } = await api('start_direct', { goal: 'PERF-' + key, config }, true);
     let execution = await completed(api, runId, 1);
     const first = execution.id;
     for (let i = 2; i <= count; i++) {
-      await api('control', { action: 'intervene', runId, node: 'task', instruction: 'PERF-LONG-' + i, requestId: randomUUID() }, true);
+      const { eventCursor: branchSequence } = await api('snapshot', { runId });
+      await api('control', { action: 'intervene', runId, node: 'task', branchSequence, instruction: 'PERF-LONG-' + i, requestId: randomUUID() }, true);
       execution = await completed(api, runId, i);
     }
     return { runId, first, tail: execution.id, marker: 'ANSWER-' + calls.at(-1) + '-END' };

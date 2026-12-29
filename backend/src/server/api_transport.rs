@@ -68,6 +68,9 @@ enum ReceiptState {
     // A Run can have multiple Planner attempts. Bind both IDs at admission or neither.
     Pending(Option<(String, String)>),
     Interrupted((String, String)),
+    // Lost SQLite acknowledgement. Never issue a second write to finish
+    // an uncertain opening. A later read can only recover sealed evidence.
+    Unconfirmed,
     Finished {
         completed_at: u64,
         response: Option<(u16, Value)>,
@@ -123,7 +126,8 @@ impl Receipt {
         let since = match self.state {
             ReceiptState::Pending(_) => return None,
             ReceiptState::Finished { completed_at, .. } => completed_at,
-            ReceiptState::NotDispatched | ReceiptState::Interrupted(_) | ReceiptState::Unknown => self.created,
+            ReceiptState::NotDispatched | ReceiptState::Interrupted(_)
+                | ReceiptState::Unconfirmed | ReceiptState::Unknown => self.created,
         };
         Some(since.saturating_add(RETENTION_MS))
     }

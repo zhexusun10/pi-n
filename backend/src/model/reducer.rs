@@ -3,8 +3,41 @@
 use super::{
     append_live_output, feedback_key, FailureKind,
     BatchHandoff, Event, EventKind, NodeState, PendingNodeMessage, Publication, ResultExecution,
-    RunPhase, Snapshot, Transition, TurnIntent,
+    RunEntry, RunPhase, Snapshot, Transition, TurnIntent,
 };
+
+impl EventKind {
+    /// These events belong to the Compile lifecycle. Both the journal and
+    /// the reducer use this boundary, independent of graph size or node IDs.
+    pub(crate) fn compile_only(&self) -> bool {
+        use EventKind::*;
+        matches!(self,
+            PlanningStarted { .. } | PlanningFailed { .. }
+            | PlannerSteerSubmitted { .. } | PlannerSteerStatus { .. }
+            | PlannerWorkspaceSelected { .. } | PlannerReviewStarted { .. }
+            | PlannerReviewProgress { .. } | PlannerPreviewProgress { .. }
+            | PlannerTurnProgress { .. } | PlannerReviewFinished { .. }
+            | PlannerReworkNoteInjected | PlannerTurnAborted { .. }
+            | PlannerConversationEdited { .. } | SharedWorkspaceReviewRequested { .. }
+            | Created { .. } | Routed { .. } | Approved { .. } | Rejected
+            | GraphRevised { .. } | ManualGraphRevised { .. }
+            | DraftEdited { .. } | NodeTaskUpdated { .. }
+            | WorkspaceIsolationSelected { .. } | EnvironmentPolicyRequested
+            | EnvironmentPolicyResolved { .. } | EnvironmentInitialized { .. }
+            | ExecutionBatchStarted { .. } | ExecutionInputRecorded { .. }
+            | ExecutionResultRecorded { .. } | WorkspaceResolved { .. }
+            | FeedbackQueued { .. } | FeedbackResolved { .. } | Feedback { .. }
+            | FeedbackContinuationQueued { .. } | FeedbackExhausted { .. }
+            | BatchHandoffRequested { .. } | PublicationStarted { .. }
+            | PublicationCompleted { .. } | PublicationFailed { .. }
+            | MergerStarted { .. } | MergerFinished { .. } | MergerFailed { .. }
+            | MergerInputBound { .. } | MergerContinued { .. }
+            | ResultPublished { .. } | ResultExecutionStarted { .. }
+            | ResultExecutionPrepared { .. } | ResultExecutionFinished { .. }
+            | ResultExecutionFailed { .. }
+        )
+    }
+}
 
 pub fn apply(state: &mut Snapshot, event: &Event) {
     if apply_without_metrics(state, event) {
@@ -47,7 +80,7 @@ pub(crate) fn project_event(state: &mut Snapshot, event: &Event) -> bool {
 fn apply_task(state: &mut Snapshot, id: &str, task: &str) {
     if let Some(node) = state.graph.nodes.iter_mut().find(|node| node.id == id) {
         task.clone_into(&mut node.task);
-        state.plan = crate::compiler::compile_for_route(&state.graph, state.plan_type.as_deref()).ok();
+        state.plan = crate::compiler::compile_for_route(&state.graph, state.plan_type()).ok();
     }
 }
 
@@ -64,6 +97,9 @@ impl NodeState {
 }
 
 fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
+    if state.is_direct() && event.kind.compile_only() {
+        return false;
+    }
     // A worker can drain after an ancestor invalidated its inputs. Record
     // the attempt's terminal history, but never update the newer node or
     // select the old result for delivery. Replay must make the same decision.
@@ -85,17 +121,33 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
         }
     }
     match &event.kind {
+        EventKind::DirectOpened { goal, config, origin, images, .. } => {
+            if state.entry != RunEntry::Empty || !state.events.is_empty()
+                || event.kind.validate_current_format().is_err()
+            {
+                return false;
+            }
+            state.lifecycle.advance(Transition::OpenDirect(*origin));
+            state.original_goal.clone_from(goal);
+            state.config = Some(config.into());
+            state.isolated_workspaces = Some(false);
+            state.graph = super::direct_graph(goal);
+            state.plan = crate::compiler::compile_for_route(&state.graph, state.plan_type()).ok();
+            state.nodes = [("task".into(), NodeState {
+                instruction_images: images.clone(),
+                ..Default::default()
+            })].into();
+        }
         EventKind::PlanningStarted {
             goal,
             config,
             planning,
-            plan_type,
+            ..
         } => {
             state.original_goal = goal.clone();
             state.config = Some(config.clone());
             state.planning_id = Some(planning.planning_id.clone());
             state.planning = Some(planning.clone());
-            state.plan_type = plan_type.clone();
             state.lifecycle.advance(Transition::Plan);
             state.preview_graph = None;
         }
@@ -155,11 +207,8 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             planning_id,
             planning,
         } => {
-            // A Planner retry commits with Created and supersedes an earlier
-            // Stop. Direct has no such retry: the Stop belongs to this opening.
-            if state.plan_type.as_deref() != Some("serial") {
-                state.lifecycle.advance(Transition::ClearStop);
-            }
+            // A Planner retry supersedes the previous attempt's Stop.
+            state.lifecycle.advance(Transition::ClearStop);
             state.original_goal.clone_from(goal);
             state.graph = graph.clone();
             state.config = Some(config.clone());
@@ -167,9 +216,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             state.planning = planning.clone();
             // The committed topology replaces the provisional draft.
             state.preview_graph = None;
-            state.plan = crate::compiler::compile_for_route(
-                graph, planning.as_ref().and_then(|p| p.plan_type.as_deref()),
-            ).ok();
+            state.plan = crate::compiler::compile_for_route(graph, Some("graph")).ok();
             state.nodes = graph
                 .nodes
                 .iter()
@@ -177,20 +224,8 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 .collect();
             state.lifecycle.advance(Transition::Draft { empty: graph.nodes.is_empty() });
         }
-        EventKind::Routed { plan_type, images } => {
-            state.plan_type = Some(plan_type.clone());
-            if plan_type == "serial" {
-                if let Some(imgs) = images.as_ref().filter(|imgs| !imgs.is_empty()) {
-                    // Imported Direct branches have no Planner summary at Created.
-                    if state.plan.is_none() {
-                        state.plan = crate::compiler::compile_for_route(&state.graph, Some(plan_type)).ok();
-                    }
-                    if let Some(node) = state.nodes.get_mut("task") {
-                        node.instruction_images = Some(imgs.clone());
-                    }
-                }
-            }
-        }
+        // The Planner's route is display evidence only. Entry owns the mode.
+        EventKind::Routed { .. } => {}
         EventKind::WorkspaceIsolationSelected { isolated } => {
             state.isolated_workspaces = Some(*isolated);
         }
@@ -227,9 +262,10 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             });
         }
         EventKind::Approved { base } => {
-            state.lifecycle.advance(Transition::Approve {
-                direct: state.plan_type.as_deref() == Some("serial"),
-            });
+            if !state.awaiting_approval() {
+                return false;
+            }
+            state.lifecycle.advance(Transition::Approve);
             state.base = base.clone();
             if !base.is_empty() {
                 state.latest_source_base = base.clone();
@@ -261,7 +297,6 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             // Store admission requires an explicit list, even when empty.
             let Some(invalidated) = invalidated else { return false };
             state.config = Some(config.clone());
-            state.plan_type = Some("graph".into());
             state.apply_graph_revision(Some(graph), invalidated, None);
         }
         EventKind::ConversationBranched { lineage, base_title, .. } => {
@@ -489,7 +524,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             state.lifecycle.advance(Transition::Recover { standalone: false });
         }
         EventKind::EnvironmentPolicyRequested => {
-            if !state.approved
+            if !state.approved()
                 && state.environment_policy.is_none()
                 && state
                     .config
@@ -500,7 +535,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             }
         }
         EventKind::EnvironmentPolicyResolved { environment, .. } => {
-            if (state.environment_policy.as_deref() == Some("automatic-pending") && !state.approved)
+            if (state.environment_policy.as_deref() == Some("automatic-pending") && !state.approved())
                 || (state.isolated_workspaces.is_some()
                     && !state
                         .executions
@@ -1011,7 +1046,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
             state.lifecycle.advance(Transition::ClearStop);
             // A task-only edit cuts at Started, leaving the earlier queued
             // constraints intact. A whole-turn edit cuts at the first claim.
-            let mut retained = if *first_turn && state.plan_type.as_deref() == Some("graph") {
+            let mut retained = if *first_turn && state.plan_type() == Some("graph") {
                 state.claimed_task_messages(*from_event_sequence, from_execution_id)
             } else {
                 Vec::new()
@@ -1021,7 +1056,7 @@ fn reduce_event(state: &mut Snapshot, event: &Event) -> bool {
                 state.publication = None;
             }
             if *first_turn {
-                if state.plan_type.as_deref() == Some("serial") {
+                if state.is_direct() {
                     state.original_goal = instruction.clone();
                 }
                 apply_task(state, target, instruction);

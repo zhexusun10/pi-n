@@ -484,6 +484,7 @@ fn search_scopes_to_workspace_and_searches_user_and_assistant_plain_text_only() 
         .append(
             &mut s1,
             EventKind::Steered {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                 execution_id: "exec-a-1".into(),
                 node: "db-opt".into(),
                 instruction: "请顺便加上复合索引".into(),
@@ -497,6 +498,7 @@ fn search_scopes_to_workspace_and_searches_user_and_assistant_plain_text_only() 
         .append(
             &mut s1,
             EventKind::Invalidated {
+                identity: None,
                 replaces_sequence: None,
                 prepared_session: None,
                 nodes: vec!["db-opt".into()],
@@ -643,27 +645,11 @@ fn search_excludes_withdrawn_steers_and_deleted_runs() {
     store
         .append(
             &mut s1,
-            EventKind::Created {
+            EventKind::DirectOpened {
                 goal: "修复登录按钮样式".into(),
-                graph: Graph {
-                    nodes: vec![Node {
-                        isolated_workspace: None,
-                        id: "task".into(),
-                        task: "修复登录按钮样式".into(),
-                    }],
-                    edges: vec![],
-                },
-                config: test_config(&repo_str),
-                planning_id: None,
-                planning: None,
-            },
-        )
-        .unwrap();
-    store
-        .append(
-            &mut s1,
-            EventKind::Routed {
-                plan_type: "serial".into(),
+                config: test_config(&repo_str).into(),
+                origin: crate::model::DirectOrigin::Standalone,
+                literal_slash: false,
                 images: None,
             },
         )
@@ -682,6 +668,7 @@ fn search_excludes_withdrawn_steers_and_deleted_runs() {
         .append(
             &mut s1,
             EventKind::Steered {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                 execution_id: "exec-c-1".into(),
                 node: "task".into(),
                 instruction: "withdrawn_secret_steer".into(),
@@ -769,27 +756,11 @@ fn search_respects_conversation_edited_output_prefix_and_excludes_abandoned_suff
     store
         .append(
             &mut s1,
-            EventKind::Created {
+            EventKind::DirectOpened {
                 goal: "第一轮提问".into(),
-                graph: Graph {
-                    nodes: vec![Node {
-                        isolated_workspace: None,
-                        id: "task".into(),
-                        task: "第一轮提问".into(),
-                    }],
-                    edges: vec![],
-                },
-                config: test_config(&repo_str),
-                planning_id: None,
-                planning: None,
-            },
-        )
-        .unwrap();
-    store
-        .append(
-            &mut s1,
-            EventKind::Routed {
-                plan_type: "serial".into(),
+                config: test_config(&repo_str).into(),
+                origin: crate::model::DirectOrigin::Standalone,
+                literal_slash: false,
                 images: None,
             },
         )
@@ -809,6 +780,7 @@ fn search_respects_conversation_edited_output_prefix_and_excludes_abandoned_suff
     // The event owns the receipt set even if the logged text was transformed.
     let user = "{\"type\":\"message_start\",\"message\":{\"role\":\"user\",\"content\":\"changed\"},\"piNRequestId\":\"kept\"}\n";
     store.append(&mut s1, EventKind::Steered {
+        identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
         execution_id: "exec-d-1".into(), node: "task".into(), request_id: "kept".into(),
         instruction: "retained-original".into(), images: None,
     }).unwrap();
@@ -827,6 +799,7 @@ fn search_respects_conversation_edited_output_prefix_and_excludes_abandoned_suff
         .append(
             &mut s1,
             EventKind::Steered {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                 execution_id: "exec-d-1".into(),
                 node: "task".into(),
                 instruction: "被替换的旧追问".into(),
@@ -910,6 +883,7 @@ fn search_and_publication_keep_only_retained_execution_steers_after_replay() {
     };
     let send = |s: &mut Snapshot, owner: &str, request: &str, text: &str| {
         store.append(s, EventKind::Steered {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
             execution_id: owner.into(), node: "task".into(), request_id: request.into(),
             instruction: text.into(), images: None,
         }).unwrap();
@@ -1021,8 +995,10 @@ fn search_and_publication_keep_only_retained_execution_steers_after_replay() {
     let input = send(&mut state, "new", "priority", "new-input");
     check(&state, &["new-input"], &["prior-delivery", "live", "edit-a"]);
     let fixture = root.path().join("execution-history.json");
+    let mut trace = json!(&replay);
+    crate::snapshot_view::project_entry(&replay, &mut trace);
     fs::write(&fixture, json!({
-        "snapshot": snapshot_metadata(&replay).unwrap(), "trace": replay,
+        "snapshot": snapshot_metadata(&replay).unwrap(), "trace": trace,
         "retired": snapshot_metadata(&store.load("cuts").unwrap()).unwrap(),
         "logs": {"a":page("a"), "b":page("b"), "fork":page("fork"), "new":page("new")}
     }).to_string()).unwrap();
@@ -1041,9 +1017,10 @@ fn search_and_publication_keep_only_retained_execution_steers_after_replay() {
 
 #[test]
 fn projected_history_keeps_only_claims_on_the_surviving_dispatch() {
-    let message = |queued| EventKind::NodeMessaged {
+    let message = || EventKind::NodeMessaged {
+        identity: None,
         node: "task".into(), instruction: "same".into(), images: None,
-        queued, literal_slash: false, request_id: None,
+        queued: true, literal_slash: false, request_id: None,
     };
     let first = test_execution("first", "task", 1, Some(2));
     let second = test_execution("second", "task", 3, None);
@@ -1051,7 +1028,8 @@ fn projected_history_keeps_only_claims_on_the_surviving_dispatch() {
         execution, fresh_restart: false, message_sequences: Some(ids),
     };
     let events = [
-        message(false), message(true), message(true), start(first.clone(), vec![2]), start(second.clone(), vec![3]),
+        // The discarded first queue entry shares text with both real claims.
+        message(), message(), message(), start(first.clone(), vec![2]), start(second.clone(), vec![3]),
     ].into_iter().enumerate().map(|(i, kind)| Event { sequence: i as i64 + 1, timestamp: 1, kind }).collect();
     let mut state = Snapshot { events, executions: vec![first, second], ..Default::default() };
     let removed = |s: &Snapshot| snapshot_metadata(s).unwrap()["executionHistory"]["removedInputSequences"].clone();
@@ -1067,6 +1045,7 @@ fn projected_history_keeps_only_claims_on_the_surviving_dispatch() {
 fn projected_history_never_reopens_an_unavailable_log() {
     let execution = test_execution("exec", "task", 1, Some(2));
     let steer = |request_id| EventKind::Steered {
+        identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
         execution_id: execution.id.clone(), node: "task".into(), request_id,
         instruction: "same".into(), images: None,
     };
@@ -1110,6 +1089,7 @@ fn replayed_worker_cuts_cannot_grow_either_cursor_or_grant_new_receipts() {
         state.events.push(Event {
             sequence, timestamp: 80,
             kind: EventKind::Steered {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                 execution_id: "exec".into(), node: "task".into(), request_id: request_id.into(),
                 instruction: request_id.into(), images: None,
             },
@@ -1162,6 +1142,7 @@ fn delivery_search_and_publication_follow_the_first_valid_receipts_after_reload(
     let mut store = Store::open(&db).unwrap();
     let mut state = Snapshot { run_id: "receipts".into(), ..Default::default() };
     let steer = |owner: &str, id: &str, text: &str| EventKind::Steered {
+        identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
         execution_id: owner.into(), node: "task".into(), request_id: id.into(),
         instruction: text.into(), images: None,
     };
@@ -1189,6 +1170,7 @@ fn delivery_search_and_publication_follow_the_first_valid_receipts_after_reload(
         status("b", "same", Handled),
         planner(Withdrawn), // same owner label and request, different role, no admission yet
         EventKind::PlannerSteerSubmitted {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
             planning_id: "a".into(), request_id: "same".into(), instruction: "planner-turn".into(),
             images: None, receipt_in_metadata: true,
         },
@@ -1239,6 +1221,7 @@ fn delivery_search_and_publication_follow_the_first_valid_receipts_after_reload(
         },
         duplicate,
         EventKind::PlannerSteerSubmitted {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
             planning_id: "foreign".into(), request_id: "same".into(), instruction: "planner-turn".into(),
             images: None, receipt_in_metadata: true,
         },
@@ -1263,6 +1246,7 @@ fn search_orders_retries_by_start_event_and_keeps_the_fresh_workers_queued_claim
         ..Default::default()
     };
     let message = |instruction: &str| EventKind::NodeMessaged {
+        identity: None,
         node: "task".into(), instruction: instruction.into(), queued: true, literal_slash: false,
         images: None, request_id: None,
     };
@@ -1328,6 +1312,7 @@ fn search_worker_graph_reset_and_pre_cursor_edit_do_not_reopen_cached_history() 
         execution: test_execution(id, "task", 1, None), message_sequences: None, fresh_restart: false,
     };
     let steer = |id: &str, text: &str| EventKind::Steered {
+        identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
         execution_id: id.into(), node: "task".into(), request_id: "same-id".into(),
         instruction: text.into(), images: None,
     };
@@ -1382,6 +1367,7 @@ fn search_mixed_planner_edits_keep_the_same_branch_warm_cold_and_after_publicati
     let plan = "66666666-6666-6666-6666-666666666666";
     let next = "77777777-7777-7777-7777-777777777777";
     let send = |owner: &str, text: &str| EventKind::PlannerSteerSubmitted {
+        identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
         planning_id: owner.into(), request_id: text.into(), instruction: text.into(),
         images: None, receipt_in_metadata: true,
     };
@@ -1492,6 +1478,7 @@ fn planner_steer_search_indexes_submitted_text_without_the_metadata_receipt() {
             planning_id: None, planning: None,
         },
         EventKind::PlannerSteerSubmitted {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
             receipt_in_metadata: true, planning_id: planning_id.into(),
             request_id: id.into(), instruction: instruction.clone(), images: None,
         },
@@ -1535,6 +1522,7 @@ fn search_and_publication_respect_planner_cut_without_reopening_an_unresolved_pr
     assert!(visible("discarded-answer"));
     for request in ["removed-request", "retained-request", "handled-request"] {
         store.append(&mut state, EventKind::PlannerSteerSubmitted {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
             planning_id: id.into(), request_id: request.into(), instruction: request.into(),
             images: None, receipt_in_metadata: true,
         }).unwrap();
@@ -1608,6 +1596,7 @@ fn search_excludes_withdrawn_planner_steers_abandoned_planner_edits_and_survives
         .append(
             &mut s1,
             EventKind::PlannerSteerSubmitted {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
                 receipt_in_metadata: true,
                 planning_id: pid_old.clone(),
                 request_id: "p-req-withdrawn".into(),
@@ -1892,15 +1881,11 @@ fn search_retries_unreadable_forks_without_hiding_other_conversations() {
     let db = temp.path().join("events.sqlite");
     let store = Store::open(&db).unwrap();
     let mut state = Snapshot { run_id: "fork".into(), ..Default::default() };
-    let created = || EventKind::Created {
-        goal: "opening".into(),
-        graph: Graph {
-            nodes: vec![Node { isolated_workspace: None, id: "task".into(), task: "opening".into() }],
-            ..Default::default()
-        },
-        config: test_config("/repo"), planning_id: None, planning: None,
+    let opening = |origin| EventKind::DirectOpened {
+        goal: "opening".into(), config: test_config("/repo").into(),
+        origin, images: None, literal_slash: false,
     };
-    store.append(&mut state, created()).unwrap();
+    store.append(&mut state, opening(crate::model::DirectOrigin::Imported)).unwrap();
     let line = r#"{"type":"message","message":{"role":"user","content":"follow-up"}}"#;
     store.append(&mut state, EventKind::Started {
         execution: test_execution("import", "task", 1, None),
@@ -1910,6 +1895,7 @@ fn search_retries_unreadable_forks_without_hiding_other_conversations() {
         execution_id: "import".into(), head: String::new(), output: String::new(),
         output_bytes: line.len(), metrics: None,
     }).unwrap();
+    store.append(&mut state, EventKind::Settled).unwrap();
     store.append(&mut state, EventKind::ConversationBranched {
         execution_id: "import".into(),
         planner_history_bytes: None,
@@ -1919,7 +1905,7 @@ fn search_retries_unreadable_forks_without_hiding_other_conversations() {
         opening_timestamp: None, base_title: "fork".into(),
     }).unwrap();
     let mut other = Snapshot { run_id: "other".into(), ..Default::default() };
-    store.append(&mut other, created()).unwrap();
+    store.append(&mut other, opening(crate::model::DirectOrigin::Standalone)).unwrap();
     let writer = Connection::open(&db).unwrap();
     let search = |text| search_workspace_root(temp.path(), "/repo", text, RoleFilter::User, 10).unwrap();
     assert!(search("follow-up").matches.is_empty());
@@ -1932,7 +1918,9 @@ fn search_retries_unreadable_forks_without_hiding_other_conversations() {
     assert!(search("opening").matches.iter().any(|hit| hit.run_id == "other"));
     assert!(!search_index_for(&db).unwrap().lock().unwrap().runs.contains_key("fork"));
     writer.execute("UPDATE execution_logs SET text=CAST(text AS TEXT)", []).unwrap();
-    assert_eq!(search("follow-up").matches[0].run_id, "fork");
+    let results = search("follow-up");
+    assert_eq!(results.matches[0].run_id, "fork");
+    assert_eq!(results.matches[0].source_kind, "serial");
     writer.execute("UPDATE execution_logs SET text=replace(text,'follow-up','corrected')", []).unwrap();
     assert!(search("follow-up").matches.is_empty());
     assert_eq!(search("corrected").matches[0].run_id, "fork");
@@ -2201,6 +2189,7 @@ fn check_planner_edit_search(old_prompt: &str) {
     // of its goal. The attempt also owns sends made before the graph commit.
     let send = |s: &mut Snapshot, id: &str, instruction: &str| {
         store.append(s, EventKind::PlannerSteerSubmitted {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
             receipt_in_metadata: true, planning_id: pid2_old.clone(), request_id: id.into(),
             instruction: instruction.into(), images: None,
         }).unwrap();

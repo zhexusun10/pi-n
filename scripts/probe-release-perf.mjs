@@ -107,7 +107,7 @@ async function measure(f, host, page, mode, row) {
   const button = name => page.getByRole('button', { name, exact: true });
   const writes = [];
   const inspect = req => {
-    if (req.url() === origin + '/api/plan_goal_stream') writes.push(req);
+    if (req.url() === origin + '/api/start_direct') writes.push(req);
   };
   page.on('request', inspect);
   const callStart = f.calls.length;
@@ -135,7 +135,7 @@ async function measure(f, host, page, mode, row) {
   const execution = await completed(api, runId, 1);
   const receipt = await api('operation_status', { operationId });
   assert.equal(receipt.state, 'completed');
-  const evidence = receipt.response?.body.result.snapshot ?? receipt.outcome;
+  const evidence = receipt.response?.body.result ?? receipt.outcome;
   assert.equal(evidence?.runId, runId);
   assert.equal((receipt.response ?? receipt.outcome).status, 200);
   assert.equal(await readFile(join(f.source, seed.file), 'utf8'), seed.text);

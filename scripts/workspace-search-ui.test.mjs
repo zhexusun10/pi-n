@@ -81,11 +81,11 @@ const runOne = {
 };
 const runTwo = {
   ...empty,
-  ...settledFixture("run-search-2", 1),
+  ...settledFixture("run-search-2", 2),
   config,
   planType: "serial",
   phase: "completed",
-  approved: true,
+  nodes: { task: { status: "completed", revision: 1 } },
   originalGoal: "Fix sidebar layout",
   graph: {
     nodes: [{ id: "task", task: "Fix sidebar layout" }],
@@ -94,11 +94,11 @@ const runTwo = {
 };
 const runArchived = {
   ...empty,
-  ...settledFixture("run-search-archived", 1),
+  ...settledFixture("run-search-archived", 2),
   config,
   planType: "serial",
   phase: "completed",
-  approved: true,
+  nodes: { task: { status: "completed", revision: 1 } },
   originalGoal: "Archived legacy migration",
   graph: {
     nodes: [{ id: "task", task: "Archived legacy migration" }],

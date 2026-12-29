@@ -134,11 +134,9 @@ fn two_windows_resume_exactly_once_across_a_foreign_selection_and_cursor_gap() {
 
 #[test]
 fn committed_stop_before_signal_lost_http_restart_and_new_attempt() {
-    let (root, service, run) = draft();
+    let (root, service, run) = direct();
     let first = {
         let mut rt = service.runtime.lock().unwrap();
-        rt.set_route("serial").unwrap();
-        rt.approve().unwrap();
         rt.jobs().unwrap().remove(0).execution
     };
     let owner = process::execution_owner(&run, "task", &first.id);
@@ -227,11 +225,9 @@ fn committed_stop_before_signal_lost_http_restart_and_new_attempt() {
 #[test]
 fn normal_exit_after_stop_is_not_an_observed_kill() {
     use crate::engine::{run_pi_scoped, PiRequest, PiRole};
-    let (root, service, run) = draft();
+    let (root, service, run) = direct();
     let (e, mut config) = {
         let mut rt = service.runtime.lock().unwrap();
-        rt.set_route("serial").unwrap();
-        rt.approve().unwrap();
         (rt.jobs().unwrap().remove(0).execution, rt.state.config.clone().unwrap())
     };
     let script = root.path().join("normal.cjs");

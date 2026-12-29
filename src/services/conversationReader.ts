@@ -243,9 +243,12 @@ export class ConversationReader {
   };
 
   prepareSubmissionFollow = (smooth: boolean) => {
-    // The accepted edit can remove the old reply and clamp scrollTop before
-    // follow runs. A newer reader gesture revokes this captured position.
-    const startTop = smooth ? this.scrollRef.current?.scrollTop : undefined;
+    // Focusing the editor can suspend following even at the bottom. Only
+    // preserve a history offset: replaying the old bottom after a shorter
+    // reply replaces it would slide the footer down through empty space.
+    const scroll = this.scrollRef.current;
+    const startTop = smooth && scroll && distanceFromBottom(scroll) > CONVERSATION_BOTTOM_THRESHOLD
+      ? scroll.scrollTop : undefined;
     return this.lifecycle.prepareSubmissionFollow(() => {
       const el = this.scrollRef.current;
       if (!el) return;

@@ -33,15 +33,6 @@ pub(super) enum Mode {
     Compile,
 }
 
-impl Mode {
-    fn route(self) -> &'static str {
-        match self {
-            Self::Direct => "serial",
-            Self::Compile => "graph",
-        }
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Definition {
@@ -321,7 +312,7 @@ fn target_mode(repository: &str, state: &Snapshot) -> Result<Mode, String> {
     {
         return Err("Target conversation belongs to a different project".into());
     }
-    match state.plan_type.as_deref() {
+    match state.plan_type() {
         Some("serial") => Ok(Mode::Direct),
         Some("graph") => Ok(Mode::Compile),
         _ => Err("Target conversation has no execution mode".into()),
@@ -542,14 +533,8 @@ mod tests {
         service.driving.store(true, Ordering::SeqCst); // no worker launch
         let (live, paused) = {
             let mut rt = service.runtime.lock().unwrap();
-            let graph = json!({"nodes":[{"id":"task","task":"work"}],"edges":[]});
             let config = json!({"repository":root.path(),"model":"test/model"});
-            rt.create(
-                serde_json::from_value(graph).unwrap(),
-                serde_json::from_value(config).unwrap(),
-            ).unwrap();
-            rt.set_route("serial").unwrap();
-            rt.emit(EventKind::Approved { base: "base".into() }).unwrap();
+            rt.open_direct_fixture("work".into(), serde_json::from_value(config).unwrap(), None).unwrap();
             rt.emit(EventKind::Started {
                 execution: serde_json::from_value(json!({
                     "id":"writer","node":"task","sessionId":"session","revision":1,
@@ -1004,7 +989,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                 .unwrap();
             assert!(card["lastWakeAt"].as_u64().unwrap() >= before);
             let state = history(id.clone(), &service).unwrap();
-            assert_eq!(state.plan_type.as_deref(), Some(route));
+            assert_eq!(state.plan_type(), Some(route));
             assert_eq!(state.run_id, id);
             let initial = state.effective_config().unwrap();
             assert_eq!(initial.model, "mock/model");
@@ -1019,7 +1004,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                     initial.role_models["planner"].thinking_level.as_deref(),
                     Some("high")
                 );
-                assert!(!state.approved);
+                assert!(!state.approved());
                 definition.target_run_id = Some(id.clone());
                 definition.mode = None;
                 definition.model = None;
@@ -1047,6 +1032,9 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                 );
                 assert_eq!(updated.node_agent_settings(), initial.node_agent_settings());
             } else {
+                assert!(state.execution_admitted() && !state.approved());
+                assert!(matches!(state.events[0].kind, EventKind::DirectOpened { .. }));
+                assert!(!state.events.iter().any(|e| e.kind.compile_only()));
                 let direct = service_for_run(&service, &id, false).unwrap();
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
                 while direct.driving.load(Ordering::Acquire) {
@@ -1140,6 +1128,7 @@ fn submit_direct_wake(
     let receipt = dispatch_control(
         ControlRequest {
             node: Some("task".into()),
+            branch_sequence: execution.is_none().then_some(seen),
             execution_id: execution,
             ..wake_input(ControlAction::Intervene, &run, &request_id, prompt)
         },
@@ -1251,23 +1240,39 @@ fn deliver(
         }
         (Mode::Compile, config)
     };
+    // Only a committed admission may name a new conversation or count as
+    // a wake. Direct has no Planner callback or planning attempt to await.
+    let admitted = |run_id: &str| {
+        if new_run {
+            if let Err(error) = composer::rename(
+                &json!({"runId": run_id, "title": definition.name, "detail": "metadata"}),
+                &target,
+            ) {
+                eprintln!("Cannot title Hook conversation: {error}");
+            }
+        }
+        note_wake();
+    };
+    if matches!(mode, Mode::Direct) {
+        let snapshot = direct::start_reserved(&target, run, crate::api_contract::DirectRequest {
+            goal: prompt,
+            config: config.into(),
+            images: None,
+            literal_slash: Some(true),
+            workbench_session_id: None,
+            session_binding: None,
+            opening_ticket: None,
+        })?;
+        admitted(&snapshot.run_id);
+        return Ok(());
+    }
     let turn = TurnRequest::literal_message(
-        prompt, config, None, mode.route(), definition.target_run_id.clone(),
+        prompt, config, None, "graph", definition.target_run_id.clone(),
     )?;
     turn.submit(
         &target,
         PlannerCallbacks {
-            started: &mut |run_id, _| {
-                if new_run {
-                    if let Err(error) = composer::rename(
-                        &json!({"runId": run_id, "title": definition.name, "detail": "metadata"}),
-                        &target,
-                    ) {
-                        eprintln!("Cannot title Hook conversation: {error}");
-                    }
-                }
-                note_wake();
-            },
+            started: &mut |run_id, _| admitted(run_id),
             route: &mut |_| {},
             preview: None,
             line: &mut |_| {},

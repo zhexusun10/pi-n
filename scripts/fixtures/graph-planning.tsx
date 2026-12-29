@@ -19,7 +19,7 @@ const config = { ...defaultConfig, repository: "/mock/project" };
 
 function Fixture() {
   const [snapshot, setSnapshot] = useState<LocalSnapshot>({ ...emptySnapshot, runId: "pending-fixture", config,
-    planType: "graph", phase: "planning", originalGoal: "Viewport regression", graph: emptySnapshot.graph });
+    planType: "graph", approved: false, phase: "planning", originalGoal: "Viewport regression", graph: emptySnapshot.graph });
   const [planning, setPlanning] = useState(true);
   const [selected, setSelected] = useState("");
   const [selectedMergerId, setSelectedMergerId] = useState("");
@@ -37,7 +37,7 @@ function Fixture() {
       plannerStream={{ ...workbenchDefaults.plannerStream, runId: snapshot.runId, stage: planning ? "planning" : "completed", plannerText: "",
         items: [{ id: "graph-tool", type: "tool_call", toolName: "edit_graph", args: {}, status: "success" }] }}
       config={config}
-      active={false} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
+      locked={false} pendingRequest={false}
       nodes={nodes} edges={edges} nodeTypes={nodeTypes} edgeTypes={edgeTypes} tokens={tokens} />
   </div>;
 }

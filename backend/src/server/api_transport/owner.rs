@@ -169,6 +169,13 @@ impl ReceiptOwner {
                 // The cache includes terminal keystrokes and may turn over much
                 // faster than the journal. A live reservation, a tombstone or
                 // a known refusal always wins. Never lock the cache during I/O.
+                if cache.entries.get(token).is_some_and(|entry| {
+                    matches!(entry.state, ReceiptState::Unconfirmed) && entry.is_live_at(now)
+                }) {
+                    let unresolved = operation_status_at(&cache, token, now);
+                    drop(cache);
+                    return journal::evicted_outcome(&self.root, token, now).unwrap_or(unresolved);
+                }
                 if cache.entries.contains_key(token)
                     || cache.retired_through.is_none_or(|limit| created > limit)
                 {
@@ -289,6 +296,32 @@ impl ReceiptGuard {
         commit: impl FnOnce(&crate::store::CommandReceipt) -> Result<(), ApiError>,
     ) -> Result<(), ApiError> {
         self.commit_projection(root, Some(source), Some(destination), OperationProjection::Snapshot, commit)
+    }
+
+    /// A creation has no prior Run. Bind the cache to its destination only
+    /// after COMMIT, or retain a read-only uncertainty fence on lost evidence.
+    pub(in crate::server) fn commit_opening(
+        &mut self,
+        root: &std::path::Path,
+        run: &str,
+        commit: impl FnOnce(&crate::store::CommandReceipt) -> Result<(), ApiError>,
+    ) -> Result<(), ApiError> {
+        let result = self.commit_projection(root, None, Some(run), OperationProjection::Snapshot, commit);
+        if result.as_ref().is_err_and(|error| error.code == ErrorCode::OperationOutcomeUnknown)
+            && matches!(self.progress, Progress::Reserved)
+        {
+            if let Some(owner) = self.owner.upgrade() {
+                let _publication = owner.publication.read().unwrap_or_else(|e| e.into_inner());
+                if let Some(entry) = owner.cache().entries.get_mut(&self.token) {
+                    if matches!(entry.state, ReceiptState::Pending(None)) {
+                        entry.run = Some(run.to_owned());
+                        entry.state = ReceiptState::Unconfirmed;
+                    }
+                }
+            }
+            self.progress = Progress::Released;
+        }
+        result
     }
 
     pub(in crate::server) fn commit_settings(

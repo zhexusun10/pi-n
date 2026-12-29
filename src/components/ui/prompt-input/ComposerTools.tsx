@@ -4,7 +4,7 @@ import { AnimatePresence, useIsPresent } from "motion/react";
 import { Paperclip, Plus, Radio, TerminalSquare } from "lucide-react";
 import { useWorkspaceTerminalControl } from "../../../hooks/useWorkspaceTerminals";
 import { t } from "../../../i18n";
-import { ComposerModels } from "../../../services/composerCommands";
+import { ComposerModels } from "../../../features/conversation/composerModels";
 import { useComposerButtons } from "../../../services/displayPreferences";
 import { LazyAmbientHookDialog } from "../../ambient-hook/LazyAmbientHookDialog";
 import { ComposerActionButton } from "./shared";

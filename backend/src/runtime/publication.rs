@@ -7,6 +7,9 @@ pub(crate) use attempt::{LiveDelivery, PublicationAttempt, PublicationCommit};
 
 impl Runtime {
     pub(super) fn recover_publication(&mut self) -> Result<(), String> {
+        if self.state.is_direct() {
+            return Ok(());
+        }
         if let Some(reason) = self.publication_verification() {
             return Err(reason.to_owned());
         }
@@ -100,7 +103,7 @@ impl Runtime {
 
     fn can_settle_delivery(&self, heads: &[String]) -> bool {
         let activity = self.state.activity_facts();
-        self.state.approved && !self.state.paused && !self.state.stop_requested
+        self.state.approved() && !self.state.paused && !self.state.stop_requested
             && self.state.preview_graph.is_none() && !activity.planner_running
             && !activity.has_active_executions() && self.state.results_covered_by(heads)
     }

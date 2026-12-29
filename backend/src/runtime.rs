@@ -23,6 +23,7 @@ pub(crate) use changes::RunChanges;
 mod completion;
 mod context;
 mod creation;
+mod direct_admission;
 pub(crate) use creation::CreationError;
 mod recovery;
 mod deletion;
@@ -432,8 +433,7 @@ impl Runtime {
     /// A database read failure blocks admission.
     pub(crate) fn apply_graph_settings(&self, config: &mut Config) -> Result<(), String> {
         if let Some(saved) = self.store.settings()? {
-            config.feedback_enabled = saved.config.feedback_enabled;
-            config.isolated_workspaces_enabled = saved.config.isolated_workspaces_enabled;
+            config.apply_workspace_preferences(&saved.config);
         }
         Ok(())
     }
@@ -545,11 +545,11 @@ impl Runtime {
                 && !self.state.phase.owns_publication()
             {
                 if let Some(shortage) = self.disk_permits.get(id).and_then(disk::Permit::shortage) {
-                    return self.append_committed(vec![kind, shortage.event()], None, Default::default(), None);
+                    return self.append_committed(vec![kind, shortage.event()], None, Default::default(), None).map_err(Into::into);
                 }
             }
         }
-        self.append_committed(vec![kind], None, Default::default(), diagnostic)
+        self.append_committed(vec![kind], None, Default::default(), diagnostic).map_err(Into::into)
     }
 
     /// Include the staged suffix in both metrics and byte counts without
@@ -636,7 +636,7 @@ impl Runtime {
         }
         if events.iter().all(|kind| matches!(kind, EventKind::Output { .. })) {
             // The streaming channel has no repository or cleanup ownership.
-            return self.append_committed(events, baselines, options, None);
+            return self.append_committed(events, baselines, options, None).map_err(Into::into);
         }
         // A durable binding is already covered by the deletion path's identity
         // reservation and live-owner check. Requiring a second permit here can
@@ -662,12 +662,24 @@ impl Runtime {
         baselines: Option<&mut crate::file_changes::DeferredBaselines>,
         options: crate::store::CommitOptions<'_>,
     ) -> Result<(), String> {
+        self.commit_admission(events, baselines, options).map_err(Into::into)
+    }
+
+    /// The Home reservation can only be returned on a definite rollback.
+    fn commit_admission(
+        &mut self,
+        events: Vec<EventKind>,
+        baselines: Option<&mut crate::file_changes::DeferredBaselines>,
+        options: crate::store::CommitOptions<'_>,
+    ) -> Result<(), crate::store::CommitError> {
         // Batched creation/admission must preserve the same physical ownership
         // and adopted-source receipts as single-event emit before persistence.
-        let mut batch_plan_type = self.state.plan_type.as_deref();
+        let mut batch_plan_type = self.state.plan_type();
         for kind in &events {
-            if let EventKind::Routed { plan_type, .. } = kind {
-                batch_plan_type = Some(plan_type.as_str());
+            match kind {
+                EventKind::DirectOpened { .. } => batch_plan_type = Some("serial"),
+                EventKind::Created { .. } | EventKind::PlanningStarted { .. } => batch_plan_type = Some("graph"),
+                _ => {}
             }
             crate::cleanup::remember_event_with_plan_type(
                 &self.root,
@@ -698,7 +710,7 @@ impl Runtime {
         baselines: Option<&mut crate::file_changes::DeferredBaselines>,
         options: crate::store::CommitOptions<'_>,
         diagnostic: Option<(String, String)>,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::store::CommitError> {
         let events = self.with_input_decisions(events)?;
         let mut events = engine::mailbox::with_delivery_evidence(&self.state, events);
         // Host diagnostics are transcript bytes, never Pi delivery receipts.
@@ -817,8 +829,26 @@ impl Runtime {
         state.phase == RunPhase::LaunchingResult || state.activity_facts().owns_workspace()
     }
 
+    /// Install a real Direct opening in an isolated test journal. No draft
+    /// or approval, even when the fixture previously selected another Run.
+    #[cfg(test)]
+    pub(crate) fn open_direct_fixture(
+        &mut self, goal: String, config: Config, images: Option<Vec<ImageAttachment>>,
+    ) -> Result<(), String> {
+        if self.state.run_id.is_empty() || !self.state.events.is_empty() {
+            self.replace_state(Snapshot { run_id: Uuid::new_v4().to_string(), ..Default::default() })?;
+        }
+        self.commit_batch_with_options(
+            vec![EventKind::DirectOpened {
+                goal, config: config.into(), images, literal_slash: false, origin: DirectOrigin::Standalone,
+            }],
+            None,
+            crate::store::CommitOptions { select_run: true, ..Default::default() },
+        )
+    }
+
     pub(crate) fn is_serial(&self) -> bool {
-        !self.state.planner_workspaces()
+        self.state.is_direct()
     }
 
     /// Approval stays immutable; later Planner writes/publications advance the

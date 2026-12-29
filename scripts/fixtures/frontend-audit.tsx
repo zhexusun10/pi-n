@@ -337,7 +337,12 @@ function LatestScrollFixture() {
   audit.appendLatest = () => { setAppended(true); setOutput(previous => previous + assistant("APPEND_WHILE_SMOOTH_SCROLLING")); };
   audit.appendToolEvents = (events: unknown[]) => { setAppended(true); setOutput(previous => previous + events.map(event => JSON.stringify(event) + "\n").join("")); };
   audit.unmountConversation = () => setMounted(false);
-  const state: Snapshot = { ...emptySnapshot, ...runFixture("latest-run", streaming ? 2 : 1, streaming ? workerActivity : {}), config, phase: streaming ? "running" : "paused", paused: !streaming, approved: true, planType: nodeView ? "graph" : "serial",
+  const state: Snapshot = { ...emptySnapshot, ...runFixture("latest-run", streaming ? 2 : 1, {
+    ...(streaming && workerActivity), ...(!nodeView && { direct: "none" }),
+  }), config, phase: streaming ? "running" : "paused", paused: !streaming,
+    ...(nodeView ? { planType: "graph", approved: true } : {
+      planType: "serial", events: [{ type: "direct_opened", sequence: 1, timestamp: 1 }],
+    }),
     originalGoal: "Latest-scroll regression", graph: { nodes: [{ id: "task", task: "Inspect the long conversation" }], edges: [] },
     nodes: { task: { canResume: false, status: streaming ? "running" : "completed", revision: 1, head: null, instruction: "", error: null } },
     executions: [executionFixture({ id: "latest-execution", node: "task", status: streaming ? "running" : "completed", revision: 1, attempt: 1, output,
@@ -348,7 +353,7 @@ function LatestScrollFixture() {
     <GraphWorkbench {...workbenchDefaults} state={state} routeType={nodeView ? "graph" : "serial"} selected={nodeView ? "task" : ""}
       effectiveMessages={[]} isPlanning={false}
       config={config}
-      active={streaming} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
+      locked={false} pendingRequest={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div> : <p>Conversation closed</p>;
 }
@@ -379,7 +384,7 @@ function PlannerRouteFixture() {
   const [recoveringPlanningId, setRecoveringPlanningId] = React.useState<string>();
   audit.recoverPlanner = setRecoveringPlanningId;
   const state: Snapshot = { ...emptySnapshot, ...runFixture("planner-route", 1, planningActivity),
-    planningId: "route-plan", config, phase: "planning", paused: false, approved: true,
+    planningId: "route-plan", config, planType: "graph", phase: "planning", paused: false, approved: false,
     planning: { planningId: "route-plan", status: "running", createdAt: 1, repository: "/mock", runId: "planner-route",
       ...plannerMetrics("route-session", 0) },
     originalGoal: "ROUTE_FLIP_GOAL", graph: { nodes: [], edges: [] },
@@ -389,8 +394,8 @@ function PlannerRouteFixture() {
     <GraphWorkbench {...workbenchDefaults} state={state} routeType={route}
       effectiveMessages={messages} isPlanning streamingPlanner plannerBase={state}
       plannerStream={{ ...workbenchDefaults.plannerStream, runId: state.runId, planningId: state.planningId, stage: "planning", items, recoveringPlanningId }}
-      config={config} active locked={false} pendingRequest={false}
-      publishing={false} publicationFailed={false} nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
+      config={config} locked={false} pendingRequest={false}
+      nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div>;
 }
 
@@ -421,8 +426,8 @@ function PlannerReviewFixture() {
         items: reviewMode === "foreground" && phase !== "initial" ? [{ id: "review-live", type: "text", role: "assistant",
           content: "LIVE_REVIEW_OUTPUT", status: "success" }] : [] }}
       onAddManualNode={async () => true}
-      config={{ ...config, repository: "/mock/review" }} active={false} locked={false} pendingRequest={false}
-      publishing={false} publicationFailed={false} nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
+      config={{ ...config, repository: "/mock/review" }} locked={false} pendingRequest={false}
+      nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div>;
 }
 
@@ -449,7 +454,7 @@ function PlannerHistoryOrderFixture() {
         { id: "unsaved", role: "user", text: "UNSAVED_FOLLOW_UP", runId: state.runId },
       ]} isPlanning={false}
       onAddManualNode={async () => true}
-      config={config} active={false} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
+      config={config} locked={false} pendingRequest={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div></React.StrictMode>;
 }
@@ -465,16 +470,17 @@ function NodeEntryFixture() {
     output: "", outputBytes: bytes, revision: 1, attempt: 1, startedAt: 1, completedAt: null,
     sessionId: "worker-session", worktree: "/mock", before: "", after: null });
   const state: Snapshot = { ...emptySnapshot, runId: "node-entry", config, planType: serial ? "serial" : "graph", phase: "running",
-    approved: true, paused: false, planningId: "node-entry-plan",
+    ...(!serial && { approved: true, planningId: "node-entry-plan" }), paused: false,
     originalGoal: "Node entry goal", graph: { nodes: [{ id: "worker", task: "Worker task" }], edges: [] },
     nodes: { worker: { status: "running", revision: 1, head: null, instruction: "", error: null } },
     executions: [execution],
-    events: [{ type: "created", sequence: 1, timestamp: 1, planning_id: "node-entry-plan" }] };
+    events: serial ? [{ type: "direct_opened", sequence: 1, timestamp: 1 }]
+      : [{ type: "created", sequence: 1, timestamp: 1, planning_id: "node-entry-plan" }] };
   return <div style={{ height: "calc(100vh - 64px)", display: "flex" }}>
     {(!serial || selected) && <GraphWorkbench {...workbenchDefaults} state={state} routeType={serial ? "serial" : "graph"} selected={serial ? "" : selected} setSelected={setSelected}
       effectiveMessages={[]} isPlanning={false}
       onAddManualNode={async () => true}
-      config={config} active locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
+      config={config} locked={false} pendingRequest={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />}
   </div>;
 }
@@ -492,7 +498,7 @@ function PlannerScrollRestoreFixture() {
     <GraphWorkbench {...workbenchDefaults} state={state} routeType="graph" selected={selected} setSelected={setSelected}
       effectiveMessages={[]} isPlanning={false}
       onAddManualNode={async () => true}
-      config={config} active={false} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
+      config={config} locked={false} pendingRequest={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div>;
 }
@@ -514,7 +520,7 @@ function UnrunNodeFixture() {
     <GraphWorkbench {...workbenchDefaults} state={state} routeType="graph" selected={selected} setSelected={setSelected}
       effectiveMessages={[]} isPlanning={false}
       config={config}
-      active={false} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
+      locked={false} pendingRequest={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div>;
 }
@@ -522,7 +528,7 @@ function UnrunNodeFixture() {
 function PollingFixture() {
   const initial = (runId: string): Snapshot => ({
     ...emptySnapshot, ...runFixture(runId, 1, { active: true, live: true, scheduling: true }),
-    config: fixtureConfig({ repository: "/a" }), phase: "running", title: "Initial",
+    config: fixtureConfig({ repository: "/a" }), planType: "graph", approved: true, phase: "running", title: "Initial",
     events: [{ type: "created", sequence: 1, timestamp: 1 }],
   });
   const [snapshot, setSnapshot, store] = useSnapshotState(initial("view"));

@@ -408,8 +408,7 @@ fn detect_subcommand_warning(text: &str) -> bool {
 fn compact_result_details(
     tool: Option<&Value>,
     source: Option<&Value>,
-    text: &str,
-) -> (Map<String, Value>, bool) {
+) -> Map<String, Value> {
     let mut details = Map::new();
     if let Some(code) = source.and_then(|d| d["exitCode"].as_i64()) {
         details.insert("exitCode".into(), Value::Number(code.into()));
@@ -441,19 +440,12 @@ fn compact_result_details(
             details.insert("backgroundStatus".into(), status.into());
         }
     }
-    let reported = source.and_then(|d| d["truncation"]["truncated"].as_bool());
-    if let Some(truncated) = reported {
-        details.insert("truncation".into(), json!({ "truncated": truncated }));
+    // Omission of a body and clipping a display preview are not tool
+    // truncation. Keep the same single field in all transcript views.
+    if let Some(truncated) = source.and_then(|d| d["truncation"]["truncated"].as_bool()) {
+        details.insert("truncation".into(), json!({ "truncated": !receipt && truncated }));
     }
-    let truncated = !receipt && reported.unwrap_or_else(|| {
-        text.contains("[Showing lines")
-            || text.contains("[Showing last ")
-            || text.contains("[Output truncated")
-            || (text.contains("Warning: truncated output (original token count: ")
-                && text.contains("\nTotal output lines: "))
-            || (text.contains("[Line 1 is ") && text.contains("Full output:"))
-    });
-    (details, truncated)
+    details
 }
 
 fn json_fits_budget(value: &Value, budget: usize) -> bool {
@@ -949,7 +941,7 @@ fn compact_tool_result_message(
     }
     let text = extract_result_text(msg.get("content"));
     let inline = projection == TranscriptProjection::CardShell && text.len() <= CARD_SHELL_INLINE_BYTES;
-    let (mut details, truncated) = compact_result_details(msg.get("toolName"), msg.get("details"), &text);
+    let mut details = compact_result_details(msg.get("toolName"), msg.get("details"));
     project_file_activity(msg, msg.get("details"), &mut out, &mut details);
     if !details.is_empty() {
         out.insert("details".into(), Value::Object(details));
@@ -965,9 +957,6 @@ fn compact_tool_result_message(
             "piNRawRange".into(),
             json!([raw_range[0] as u64, raw_range[1] as u64]),
         );
-        if truncated {
-            out.insert("piNTruncated".into(), Value::Bool(true));
-        }
         if detect_subcommand_warning(&text) {
             out.insert("piNSubcommandWarning".into(), Value::Bool(true));
         }
@@ -1284,7 +1273,7 @@ fn compact_json_line(
 
             let mut result_out = Map::new();
             let source_details = result_obj.and_then(|r| r.get("details"));
-            let (mut details, truncated) = compact_result_details(obj.get("toolName"), source_details, &text);
+            let mut details = compact_result_details(obj.get("toolName"), source_details);
             project_file_activity(obj, source_details, &mut out, &mut details);
             if !details.is_empty() {
                 result_out.insert("details".into(), Value::Object(details));
@@ -1302,9 +1291,6 @@ fn compact_json_line(
                     "piNRawRange".into(),
                     json!([raw_line_start as u64, raw_line_end as u64]),
                 );
-                if truncated {
-                    out.insert("piNTruncated".into(), Value::Bool(true));
-                }
                 if detect_subcommand_warning(&text) {
                     out.insert("piNSubcommandWarning".into(), Value::Bool(true));
                 }
@@ -2099,11 +2085,11 @@ mod tests {
                 rows[2]["message"]["details"]["backgroundStatus"].is_null(),
                 "receipt-shaped text is not a background fact"
             );
-            assert!(rows[0]["piNTruncated"].is_null());
-            assert!(rows[1]["piNTruncated"].is_null());
-            assert!(rows[2]["message"]["piNTruncated"].is_null());
+            assert!(rows[0]["result"]["details"]["truncation"].is_null());
+            assert_eq!(rows[1]["result"]["details"]["truncation"]["truncated"], false);
+            assert!(rows[2]["message"]["details"]["truncation"].is_null());
+            assert!(rows[3]["result"]["details"]["truncation"].is_null());
             if projection == TranscriptProjection::Summary {
-                assert_eq!(rows[3]["piNTruncated"], true);
                 assert!(!compacted.contains("/log"));
             }
         }
@@ -2224,20 +2210,26 @@ mod tests {
     }
 
     #[test]
-    fn codemode_and_mcp_keep_native_truncation_warnings() {
-        let warning = "Warning: truncated output (original token count: 9000)\nTotal output lines: 5\n\n...";
-        for (tool, prefix) in [
-            ("codemode", "Script completed\nWall time 0.2 seconds\nOutput:\n"),
-            ("mcp__docs__read", ""),
-        ] {
-            let text = format!("{prefix}{warning}\n\n[Full output: report.txt (read with offset/limit)]");
-            let raw = json!({"type":"tool_execution_end","toolName":tool,"toolCallId":"output",
-                "result":{"content":[{"type":"text","text":text}]}}).to_string();
-            let compact = compact_transcript_chunk(&raw, 0, false);
-            let event: Value = serde_json::from_str(&compact).unwrap();
-            assert_eq!(event["piNTruncated"], true);
-            let explicit = json!({"truncation":{"truncated":false}});
-            assert!(!compact_result_details(None, Some(&explicit), &text).1);
+    fn truncation_uses_only_native_metadata_in_events_and_branch_messages() {
+        let warning = "Warning: truncated output (original token count: 9000)\nTotal output lines: 5\n[Showing last 1]\n[Output truncated]";
+        for tool in ["bash", "read", "codemode", "mcp__docs__read"] {
+            for reported in [None, Some(false), Some(true)] {
+                let text = if reported == Some(true) { "ordinary text" } else { warning };
+                let details = json!({"truncation":{"truncated":reported}, "displayTruncated":true, "fullOutputPath":"/file"});
+                let body = json!([{"type":"text","text":text}]);
+                let raw = format!("{}\n{}\n",
+                    json!({"type":"tool_execution_end","toolName":tool,"toolCallId":"call",
+                        "result":{"content":body,"details":details}}),
+                    json!({"type":"message","message":{"role":"toolResult","toolName":tool,
+                        "toolCallId":"call","content":body,"details":details}}));
+                for projection in [TranscriptProjection::Summary, TranscriptProjection::CardShell] {
+                    let compact = compact_transcript_chunk_with_options(&raw, 0, false, projection, true);
+                    let rows: Vec<Value> = compact.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+                    for result in [&rows[0]["result"], &rows[1]["message"]] {
+                        assert_eq!(result["details"]["truncation"]["truncated"].as_bool(), reported);
+                    }
+                }
+            }
         }
     }
 
@@ -2490,7 +2482,7 @@ mod tests {
             let events: Vec<Value> = text.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
             assert_eq!(events[0]["args"]["background"], true);
             assert_eq!(events[1]["result"]["details"], details);
-            assert!(events[1].get("piNTruncated").is_none());
+            assert_eq!(events[1]["result"]["details"]["truncation"]["truncated"], false);
         }
     }
 

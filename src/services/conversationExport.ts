@@ -157,20 +157,18 @@ function readPlanner(plan: Planner) {
 }
 
 function plannerExport(snapshot: Snapshot, deliveries?: ExecutionEventIndex["planner"]) {
+  const plans = new Map<string, Planner>();
+  if (snapshot.planType !== "graph") return { history: undefined, plans };
   const branch = plannerBranch(snapshot);
   const history = deliveries && branch;
   const ids = new Set(plannerTurnIds(snapshot.events, branch));
   const latest = snapshot.planningId || snapshot.planning?.planningId;
   if (latest) ids.add(latest);
   if (!history) for (const attempt of branch.attempts.values()) if (attempt.hasLog) ids.add(attempt.id);
-  const plans = new Map<string, Planner>();
-  const serial = deduceRouteType(snapshot) === "serial";
   for (const id of ids) {
     if (history?.removedPlanningIds.has(id)) continue;
     const attempt = branch.attempts.get(id);
     const summary = snapshot.planning?.planningId === id ? snapshot.planning : undefined;
-    // The serial router also issues planning IDs, without creating a Planner transcript.
-    if (serial && !attempt?.hasLog && !summary?.roles?.planner) continue;
     const start = { timestamp: attempt?.createdAt ?? summary?.createdAt ?? attempt?.timestamp ?? 0, sequence: attempt?.sequence ?? 0 };
     plans.set(id, { kind: "planner", id, start, goal: attempt?.goal ?? summary?.goal, inputs: [], endOffset: plannerLogEnd(history, id) });
   }
@@ -192,16 +190,16 @@ async function renderConversation(id: string, trace: boolean) {
     fallback: exec.output,
   });
   const sources: (Planner | Worker)[] = [...plans.values(), ...workers.values()];
-  const transferred = branch?.planner_history_bytes !== undefined;
+  const transferred = snapshot.planType === "graph" && branch?.planner_history_bytes !== undefined;
   if (transferred && branch.execution_id && (!history || plannerInputActive(history, branch))) sources.unshift({
     kind: "execution", id: branch.execution_id, inherited: true, start: branch, inputs: [],
     endOffset: trace ? undefined : branch.planner_history_bytes,
   });
 
   const messages: Message[] = [];
-  if (history && conversation) {
+  if (conversation) {
     user(messages, { timestamp: 0, sequence: 0 }, snapshot.originalGoal);
-    plannerInputs(snapshot, history, plans, conversation.index.planner, transferred, messages);
+    if (history) plannerInputs(snapshot, history, plans, conversation.index.planner, transferred, messages);
     executionInputs(snapshot, conversation, workers, messages);
   }
   const logs: { kind: string; id: string; content: string }[] = [];

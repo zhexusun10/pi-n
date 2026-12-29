@@ -33,8 +33,8 @@ fn serial_run(kind: SourceKind) -> (TempDir, PathBuf, Runtime) {
     }))
     .unwrap();
     let mut runtime = Runtime::open(&temp.path().join("runtime")).unwrap();
-    runtime.create(single(), config).unwrap();
-    runtime.set_route("serial").unwrap();
+    runtime.open_direct_fixture(single().nodes.remove(0).task, config, None).unwrap();
+    assert!(runtime.state.execution_admitted() && !runtime.state.approved());
     (temp, source, runtime)
 }
 
@@ -85,6 +85,7 @@ fn assert_source_only(runtime: &Runtime, source: &Path, git: &Option<GitState>) 
     assert!(runtime.state.events.iter().all(|event| !matches!(
         event.kind,
         EventKind::SourceSnapshotted { .. } | EventKind::PublicationStarted { .. }
+            | EventKind::PlanningStarted { .. } | EventKind::Created { .. } | EventKind::Approved { .. }
     )));
     for execution in &runtime.state.executions {
         assert!(crate::path_identity::same_path(
@@ -125,7 +126,6 @@ fn serial_execution_and_followup_never_snapshot_or_commit_the_source() {
     for kind in SOURCES {
         let (temp, source, mut runtime) = serial_run(kind);
         let git = git_state(&source);
-        runtime.approve().unwrap();
         let first = run_agent(&mut runtime, &temp, false);
         assert!(runtime.jobs().unwrap().is_empty());
         assert_eq!(runtime.state.phase, "completed");
@@ -161,7 +161,6 @@ fn serial_does_not_update_or_reclaim_an_existing_graph_shadow_snapshot() {
     let head = workspace::materialize_shadow_repo(&source, &[]).unwrap();
     let shadow = workspace::shadow_repo_dir(&source).unwrap();
     let index = fs::read(shadow.join("index")).unwrap();
-    runtime.approve().unwrap();
     runtime
         .emit(EventKind::SourceSnapshotted { head: head.clone() })
         .unwrap();
@@ -184,7 +183,7 @@ fn serial_does_not_update_or_reclaim_an_existing_graph_shadow_snapshot() {
 
 #[test]
 fn serial_runs_do_not_keep_published_graph_snapshots_alive() {
-    for phase in ["draft", "running", "paused", "failed", "interrupted"] {
+    for phase in ["waiting", "running", "paused", "failed", "interrupted"] {
         let (temp, source, mut graph) = setup(false, single());
         graph.approve().unwrap();
         let mut job = graph.jobs().unwrap().remove(0);
@@ -210,11 +209,9 @@ fn serial_runs_do_not_keep_published_graph_snapshots_alive() {
         assert!(graph.jobs().unwrap().is_empty());
         let mut serial = graph.open_run("").unwrap();
         serial
-            .create(single(), graph.state.config.clone().unwrap())
+            .open_direct_fixture(single().nodes.remove(0).task, graph.state.config.clone().unwrap(), None)
             .unwrap();
-        serial.set_route("serial").unwrap();
-        if phase != "draft" {
-            serial.approve().unwrap();
+        if phase != "waiting" {
             let job = serial.jobs().unwrap().remove(0);
             match phase {
                 "paused" => serial.pause(true).unwrap(),
@@ -249,10 +246,9 @@ fn serial_runs_do_not_keep_published_graph_snapshots_alive() {
             fs::read_to_string(source.join("result.txt")).unwrap(),
             "published"
         );
-        // Starting the draft Serial after Graph cleanup still needs no snapshot.
-        if phase == "draft" {
+        // First dispatch after Graph cleanup still needs no snapshot.
+        if phase == "waiting" {
             fs::create_dir(source.join("ignored")).unwrap();
-            serial.approve().unwrap();
             run_agent(&mut serial, &temp, false);
             assert!(serial.jobs().unwrap().is_empty());
             assert_source_only(&serial, &source, &None);
@@ -303,7 +299,6 @@ fn serial_legacy_commit_heads_do_not_block_followup_after_restart() {
     for kind in SOURCES {
         let (temp, source, mut runtime) = serial_run(kind);
         let git = git_state(&source);
-        runtime.approve().unwrap();
         let legacy = runtime.jobs().unwrap().remove(0);
         // Retain old append-only evidence, but never resolve these historical
         // heads when executing a new Serial turn (the objects may be gone).
@@ -348,7 +343,6 @@ fn serial_failed_execution_retries_after_restart_without_git_snapshots() {
     for kind in SOURCES {
         let (temp, source, mut runtime) = serial_run(kind);
         let git = git_state(&source);
-        runtime.approve().unwrap();
         let failed = run_agent(&mut runtime, &temp, true);
         assert_eq!(runtime.state.nodes["task"].status, "failed");
         assert_source_only(&runtime, &source, &git);
@@ -372,7 +366,6 @@ fn serial_interrupted_execution_resumes_in_the_source_without_git_snapshots() {
     for kind in SOURCES {
         let (temp, source, mut runtime) = serial_run(kind);
         let git = git_state(&source);
-        runtime.approve().unwrap();
         let interrupted = runtime.jobs().unwrap().remove(0);
         runtime
             .emit(EventKind::Prepared {

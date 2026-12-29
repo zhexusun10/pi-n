@@ -654,7 +654,7 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
       hideCompileMode = body.hideCompileMode ?? hideCompileMode;
       return route.fulfill({ json: { result: { ...bootstrap, snapshot: body?.runId ? conversation : empty, config: savedConfig, hideCompileMode } } });
     }
-    if (command === "plan_goal_stream") return route.fulfill({ status: 500, json: { error: "Mock planning rejected" } });
+    if (command === "start_direct") return route.fulfill({ status: 500, json: { error: "Mock Direct admission rejected" } });
     const defaults = { bootstrap: { ...bootstrap, config: savedConfig, hideCompileMode, supportsAmbientHooks: true },
       ambient_hook_runs: { runs: [], hasHooks: false }, history: conversation, snapshot: conversation, load_run: conversation,
       get_file_changes: fixtureFileChanges(body), extension_command: { instance: "standalone", commands: [] },
@@ -782,11 +782,11 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
     await enableCompile.uncheck();
     await page.locator(".save-config-btn").click();
     await compile.waitFor({ state: "detached" });
-    const request = page.waitForRequest("**/api/plan_goal_stream");
-    const response = page.waitForResponse("**/api/plan_goal_stream");
+    const request = page.waitForRequest("**/api/start_direct");
+    const response = page.waitForResponse("**/api/start_direct");
     await page.locator(".landing-screen textarea").fill("Use the visible Direct mode");
     await page.locator(".landing-screen textarea").press("Enter");
-    assert.equal((await request).postDataJSON().mode, "serial", "hiding Compile resets a selected Compile draft to Direct");
+    assert.equal((await request).postDataJSON().mode, undefined, "hiding Compile resets a selected Compile draft to Direct");
     await response;
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
@@ -1013,7 +1013,7 @@ test("home background saves only after acceptance, persists, and preserves the a
 
 test("UI settings switch live messages from Steer to Queue without losing interrupt-and-send", { timeout: 45_000 }, async () => {
   const context = await browser.newContext({ locale: "en-US", reducedMotion: "reduce" });
-  const run = { ...conversation, ...runFixture("saved", 1, workerActivity), planType: "serial", phase: "running", approved: true,
+  const run = { ...conversation, ...runFixture("saved", 1, workerActivity), planType: "serial", phase: "running", events: [{ type: "direct_opened", sequence: 1, timestamp: 1 }],
     graph: { ...conversation.graph, nodes: [{ id: "task", task: "Work" }] },
     nodes: { task: { status: "running", revision: 1, instruction: "Work" } },
     executions: [{ id: "live", node: "task", revision: 1, attempt: 1, status: "running", startedAt: 1, outputBytes: 0 }] };
@@ -1029,9 +1029,9 @@ test("UI settings switch live messages from Steer to Queue without losing interr
     if (command === "control") {
       controls.push(body);
       const target = { timestamp: Date.now(), execution_id: "live", request_id: body.requestId };
-      run.events = [{ ...target, type: "steered", sequence: 1, node: "task", instruction: body.instruction },
-        { ...target, type: "node_steer_status", sequence: 2, status: "queued" }];
-      Object.assign(run, runFixture(run.runId, 2, workerActivity));
+      run.events = [...run.events, { ...target, type: "steered", sequence: run.eventCursor + 1, node: "task", instruction: body.instruction },
+        { ...target, type: "node_steer_status", sequence: run.eventCursor + 2, status: "queued" }];
+      Object.assign(run, runFixture(run.runId, run.eventCursor + 2, workerActivity));
     }
     const results = { bootstrap: initial, save_config: { ...initial, snapshot: body?.runId ? run : empty, config: body?.config },
       history: run, load_run: run, snapshot: run, control: run, composer_command: { executionId: "live", snapshot: run, messages: [] },
@@ -1170,8 +1170,8 @@ test("Graph status labels and sidebar logo keep their colors when display prefer
 });
 
 function notificationTurn(runId, executionId, status) {
-  return status === "running" ? runFixture(runId, 1, workerActivity) :
-    runFixture(runId, 2, { turnOutcome: completed(2, { sequence: 2, source: { kind: "execution", executionId } }) });
+  return status === "running" ? runFixture(runId, 2, workerActivity) :
+    runFixture(runId, 3, { turnOutcome: completed(3, { sequence: 3, source: { kind: "execution", executionId } }) });
 }
 
 test("completion notifications default to on, notify with agent final output when unfocused, and can be disabled in UI settings", { timeout: 90_000 }, async () => {
@@ -1186,7 +1186,6 @@ test("completion notifications default to on, notify with agent final output whe
     ...notificationTurn("notify-run", "exec-notify-1", execStatus),
     title: "Refactor parser",
     planType: "serial",
-    approved: true,
     config,
     phase: runPhase,
     originalGoal: "Refactor parser", graph: { nodes: [{ id: "task", task: "Refactor parser" }], edges: [] },
@@ -1211,7 +1210,7 @@ test("completion notifications default to on, notify with agent final output whe
       pid: null,
       metrics: null,
     }],
-    events: [{ sequence: execStatus === "completed" ? 2 : 1, timestamp: 2000, type: execStatus === "completed" ? "finished" : "started", execution_id: "exec-notify-1" }],
+    events: [{ sequence: execStatus === "completed" ? 3 : 2, timestamp: 2000, type: execStatus === "completed" ? "finished" : "started", execution_id: "exec-notify-1" }],
   });
   const finalAssistantJsonl = JSON.stringify({
     type: "message_end",
@@ -1397,7 +1396,6 @@ test("completion notification fires for the currently viewed conversation when h
     ...notificationTurn("viewed-notify-run", "exec-viewed-1", execStatus),
     title: "Hidden active run",
     planType: "serial",
-    approved: true,
     config,
     phase: runPhase,
     originalGoal: "Hidden active run", graph: { nodes: [{ id: "task", task: "Hidden active run" }], edges: [] },
@@ -1422,7 +1420,7 @@ test("completion notification fires for the currently viewed conversation when h
       pid: null,
       metrics: null,
     }],
-    events: [{ sequence: execStatus === "completed" ? 2 : 1, timestamp: 2000, type: execStatus === "completed" ? "finished" : "started", execution_id: "exec-viewed-1" }],
+    events: [{ sequence: execStatus === "completed" ? 3 : 2, timestamp: 2000, type: execStatus === "completed" ? "finished" : "started", execution_id: "exec-viewed-1" }],
   });
   const finalAssistantJsonl = JSON.stringify({
     type: "message_end",
@@ -1543,7 +1541,6 @@ test("accent color stages with Settings, keeps sidebar cards gray and updates bu
     ...runFixture("accent-run", 1, workerActivity),
     title: "Accent test prompt",
     planType: "serial",
-    approved: true,
     config,
     phase: "running",
     originalGoal: "Accent test prompt",
@@ -1580,7 +1577,7 @@ test("accent color stages with Settings, keeps sidebar cards gray and updates bu
       pid: null,
       metrics: null,
     }],
-    events: [{ sequence: 1, timestamp: 1000, type: "status" }],
+    events: [{ sequence: 1, timestamp: 1000, type: "direct_opened" }],
   };
   const accentBootstrap = {
     ...bootstrap,

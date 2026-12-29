@@ -1,16 +1,21 @@
 // Current wire data for synthetic browser fixtures. The fixture owns these
 // snapshots; no persisted Run or backend fallback is imported here.
-export function fixtureSummaries(snapshots) {
-  return snapshots.filter(snapshot => snapshot?.runId).map(snapshot => ({
+export function fixtureSummary(snapshot) {
+  return {
     runId: snapshot.runId,
     repository: snapshot.config.repository,
     title: snapshot.title || snapshot.originalGoal,
     planType: snapshot.planType,
     phase: snapshot.phase,
-    hasActiveExecutions: snapshot.planning?.status === 'running' ||
-      [...(snapshot.executions ?? []), ...(snapshot.mergers ?? [])]
-        .some(execution => execution.status === 'running'),
-  }));
+    live: snapshot.capabilities?.live === true,
+    plannerRunning: snapshot.activityFacts?.plannerRunning === true,
+    hasActiveExecutions: ['executionRunning', 'nodeRunning', 'mergerRunning', 'resultRunning']
+      .some(key => snapshot.activityFacts?.[key] === true),
+  };
+}
+
+export function fixtureSummaries(snapshots) {
+  return snapshots.filter(snapshot => snapshot?.runId).map(fixtureSummary);
 }
 
 export function fixtureExecutionPage(body, snapshots) {

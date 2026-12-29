@@ -277,7 +277,6 @@ export function parseTranscriptChunkLines(
       codeModeChildren?: TranscriptItem[];
       rawResultRange?: [number, number];
       resultOmitted?: boolean;
-      truncated?: boolean;
       subcommandWarning?: boolean;
       fileEvidence?: unknown;
     },
@@ -311,7 +310,6 @@ export function parseTranscriptChunkLines(
     const bodyOmitted = Boolean(matched.argsOmitted || resultOmitted);
     const updated = {
       ...restored,
-      truncated: restored.status !== "background" && !!(restored.truncated || resultMeta?.truncated),
       ...(state.source ? { source: state.source } : {}),
       rawResultRange,
       ...(resultOmitted ? { resultOmitted: true } : { resultOmitted: undefined }),
@@ -371,7 +369,6 @@ export function parseTranscriptChunkLines(
         codeModeChildren: recordedNestedTools(message),
         rawResultRange,
         resultOmitted: Boolean(message.piNBodyOmitted),
-        truncated: Boolean(message.piNTruncated),
         subcommandWarning: Boolean(message.piNSubcommandWarning),
         fileEvidence: message,
       });
@@ -594,7 +591,6 @@ export function parseTranscriptChunkLines(
           fileEvidence: event,
           rawResultRange: parseRawRange(event.piNRawRange),
           resultOmitted: Boolean(event.piNBodyOmitted),
-          truncated: Boolean(event.piNTruncated),
           subcommandWarning: Boolean(event.piNSubcommandWarning),
         });
         continue;

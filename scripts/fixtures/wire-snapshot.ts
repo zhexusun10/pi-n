@@ -1,6 +1,6 @@
 import type { Snapshot } from "../../src/services/apiContract.generated.ts";
 import { executionFixture } from "./execution.ts";
-import { fixtureConfig, homeFixture, runFixture } from "./run-snapshot.ts";
+import { fixtureConfig, fixtureDirectConfig, homeFixture, runFixture } from "./run-snapshot.ts";
 
 /** Explicit sidecar reply, not a local preview with a Run ID spliced in. */
 export function wireSnapshot(runId: string, cursor = runId ? 1 : 0): Snapshot {
@@ -8,7 +8,17 @@ export function wireSnapshot(runId: string, cursor = runId ? 1 : 0): Snapshot {
   const observation = runFixture(runId, cursor);
   // The wire omits undefined fields rather than returning own properties.
   if (observation.approvalSequence === undefined) delete observation.approvalSequence;
-  return { ...homeFixture(), phase: "draft", ...observation };
+  return { ...homeFixture(), phase: "draft", planType: "graph", approved: false, ...observation };
+}
+
+export function directSnapshot(runId: string, cursor = 1): Snapshot {
+  return {
+    ...homeFixture(), ...runFixture(runId, cursor, { active: true, live: true, direct: "none" }),
+    config: fixtureDirectConfig({ repository: "/direct" }), planType: "serial", phase: "running", originalGoal: "work",
+    graph: { nodes: [{ id: "task", task: "work" }], edges: [] },
+    nodes: { task: { status: "waiting", pendingWork: "dispatch", revision: 1, head: null, instruction: "", error: null, canResume: false } },
+    events: [{ type: "direct_opened", sequence: 1, timestamp: 1 }],
+  };
 }
 
 // Same delivered work and failed attempt, before/after a hidden decision

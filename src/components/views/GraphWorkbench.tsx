@@ -69,7 +69,7 @@ interface GraphWorkbenchProps extends Omit<MessageActions, "onEditMessage">, Ste
   generation?: number;
   plannerBase?: Snapshot;
   onContinuePlanner?: () => boolean | void | Promise<boolean | void>;
-  retryDirectApproval?: () => Promise<boolean>;
+  onNewDirect?: (runId: string, copy: boolean) => void;
   revertedPlannerSteerIds?: ReadonlySet<string>;
   onRequestConfirmation: (config: ConfirmModalState) => void;
   followUpQueue?: Array<{ id: string; text: string; node?: string; timestamp: number }>;
@@ -96,7 +96,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     activity = EMPTY_ACTIVITY, envOverrides = EMPTY_ENV,
     revertedPlannerSteerIds = EMPTY_ID_SET, routeType, selected, setSelected, selectedMergerId, setSelectedMergerId,
     config, pendingRequest, isPlanning, plannerStream, failedPlanning, recoveredPlanning, localReview,
-    publishing, publicationFailed, onRequestConfirmation, onOpenEditor, nodes, edges, nodeTypes, edgeTypes, tokens,
+    onRequestConfirmation, onOpenEditor, nodes, edges, nodeTypes, edgeTypes, tokens,
   } = props;
   const revoked = !!sourceState.runId && permissionSource(sourceState) === "revoked";
   const locked = props.locked || revoked;
@@ -134,8 +134,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   });
   const { selectedNode, selectedMerger, attempts, isUnrunNode } = node;
   const selectGraphNode = useStableCallback((id: string) => editor.select(id, cardIds));
-  const serial = useSerialConversation({ ...projection, routeType, cardsCollapsed, allExecutions, isPlanning,
-    retryDirectApproval: props.retryDirectApproval });
+  const serial = useSerialConversation({ ...projection, routeType, cardsCollapsed, allExecutions, isPlanning });
   const deferOlderNodeAttempts = useMemo(() => shouldDeferOlderExecutions(attempts, cardsCollapsed), [attempts, cardsCollapsed]);
   const showExecutionRecords = attempts.length > 1 || (node.waitingForNodeExecution && attempts.length > 0);
 
@@ -263,9 +262,9 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     cardsCollapsed, layout: { showRightPane, isResizing, reduceMotion },
   });
   const destination = nodeView
-    ? executionDestination(state, index.stopped, node.isMerger ? "merger" : "task", node.conversationNode, node.execution)
+    ? executionDestination(state, node.isMerger ? "merger" : "task", node.conversationNode, node.execution)
     : routeType === "serial"
-      ? executionDestination(state, index.stopped, "task", serial.serialNode?.id, serial.serialExecution)
+      ? executionDestination(state, "task", serial.serialNode?.id, serial.serialExecution)
       : plannerDestination(state.runId, plannerQueue);
   const admittedInput = destination?.kind === "planner" && inputView && !!props.streamingPlanner;
   // Keep typing while the stream waits for its committed owner. A null
@@ -273,7 +272,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   const waitingForPlanner = props.streamingPlanner && isPlanning && routeType !== "serial" && destination === null;
   const captureSubmissionView: CaptureSubmissionView = useStableCallback((kind) => ({
     cursor: conversationCursor(admittedInput ? inputView : sourceState, destination, props.generation),
-    follow: viewport.prepareSubmissionFollow(kind === "edit" && !reduceMotion),
+    follow: kind === "observe" ? () => {} : viewport.prepareSubmissionFollow(kind === "edit" && !reduceMotion),
   }));
   const openEditor = useStableCallback((message: ChatMessage, kind: "body" | "task" = "body") =>
     openEditSession(sourceState, routeType, message, destination, effectiveMessages[0]?.id, kind, undefined, props.generation));
@@ -296,7 +295,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     state: sourceState, activity, selectedNode, selectedState: node.selectedState, selectedMerger,
     latestAttempt: node.execution?.id === node.attempts.at(-1)?.id,
     publicationMergerSelected: node.publicationMergerSelected, isNodeMergerSelected: node.isNodeMergerSelected,
-    nodeMergerTarget, active: props.active, locked, isPlanning, publishing, publicationFailed,
+    nodeMergerTarget, locked, isPlanning,
     onControl: props.onControl, onOpenApproval: props.onOpenApproval,
   });
   const fileReview = useFileReviewPane({ state, node: nodeView ? selectedNode.id : undefined, attempts,
@@ -405,7 +404,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
           style={showRightPane ? undefined : { width: "100%", maxWidth: "100%" }}>
           {creatingNode ? (
             <CreateNodeForm key={state.runId} state={state} saving={!!editor.savingNodeId} busy={busy} manual={manual}
-              feedbackEnabled={(state.config ?? config).feedbackEnabled ?? false} onCancel={editor.cancel}
+              feedbackEnabled={state.config ? undefined : config.feedbackEnabled} onCancel={editor.cancel}
               onRequestConfirmation={onRequestConfirmation} onSave={editor.save} />
           ) : nodeView ? (
             <NodeConversationView {...conversation} {...viewport.node} {...node} {...editor.task} selectedNode={selectedNode}
@@ -416,7 +415,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
               nodeComposerDisabled={locked || !!props.editingMessage || !state.approved || node.completedMergerReadOnly ||
                 (!!selectedMerger && !node.selectedMergerRunning && !selectedMergerContinuable)} />
           ) : (
-            <MainConversationView {...conversation} {...viewport.main} {...serial} {...planner} {...controls.main}
+            <MainConversationView onNewDirect={props.onNewDirect} {...conversation} {...viewport.main} {...serial} {...planner} {...controls.main}
               envOverrides={envOverrides}
               isPlanning={isPlanning} plannerStream={plannerStream} failedPlanning={failedPlanning} isUnrunNode={isUnrunNode}
               isMainViewCompacting={serial.isMainViewWorking && ((showLivePlanner && plannerStream.compacting) || plannerHistoryCompacting)}

@@ -1,3 +1,4 @@
+import { directConfig } from "../src/services/configFields.ts";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import {
@@ -8,7 +9,7 @@ import {
   resolveApiUrl,
   resolveBackendBaseUrl,
 } from "../src/services/apiBase.ts";
-import { ApiRequestError, DesktopBackendError, hasUnknownOutcome, isTransientReadError } from "../src/services/apiErrors.ts";
+import { ApiRequestError, classifyBackendUrlError, CompletedWithoutResultError, DesktopBackendError, hasUnknownOutcome, isTransientReadError } from "../src/services/apiErrors.ts";
 import { BROWSER_API_MEDIA_TYPE } from "../src/services/apiContract.generated.ts";
 import { planningFailureDisposition } from "../src/services/planningErrors.ts";
 import {
@@ -46,7 +47,7 @@ import {
 import { piExtensions } from "../src/services/piExtensions.ts";
 import { providerAuth } from "../src/services/providerAuth.ts";
 import { defaultConfig } from "../src/types.ts";
-import { wireSnapshot } from "./fixtures/wire-snapshot.ts";
+import { directSnapshot, wireSnapshot } from "./fixtures/wire-snapshot.ts";
 
 const { getDesktopBackendState, subscribeDesktopBackendState } = connectionApi;
 
@@ -213,11 +214,12 @@ test("browser protocol prevents legacy JSON-only admission, including edits and 
   legacy = true;
   await assert.rejects(settingsApi.bootstrap(), mismatch);
   await assert.rejects(conversationApi.editNode(branch), mismatch);
+  await assert.rejects(conversationApi.startDirect({ goal: "Start", config: directConfig(defaultConfig) }), mismatch);
   await assert.rejects(plannerApi.planGoalStream({ goal: "Plan", config: defaultConfig }, () => {}),
     error => mismatch(error) && planningFailureDisposition(error) === "rejected");
   await assert.rejects(imageApi.getWorkspaceImage("run", "image.png"), mismatch);
   assert.deepEqual(admitted, []);
-  assert.deepEqual(requests, ["/api/bootstrap", "/api/bootstrap", "/api/edit_node", "/api/plan_goal_stream",
+  assert.deepEqual(requests, ["/api/bootstrap", "/api/bootstrap", "/api/edit_node", "/api/start_direct", "/api/plan_goal_stream",
     "/api/get_workspace_image"], "a refused command cannot be retried or read back as an uncertain write");
 });
 
@@ -241,9 +243,88 @@ test("a same-port desktop downgrade rejects identified JSON and Planner writes w
   });
   await settingsApi.bootstrap();
   await assert.rejects(conversationApi.editNode(branch), mismatch);
+  await assert.rejects(conversationApi.startDirect({ goal: "Start", config: directConfig(defaultConfig) }), mismatch);
   await assert.rejects(plannerApi.planGoalStream({ goal: "Plan", config: defaultConfig }, () => {}), mismatch);
-  assert.deepEqual(calls, ["/api/bootstrap", "/api/edit_node", "/api/plan_goal_stream"]);
+  assert.deepEqual(calls, ["/api/bootstrap", "/api/edit_node", "/api/start_direct", "/api/plan_goal_stream"]);
   assert.equal(lookups, 1);
+});
+
+for (const desktop of [false, true]) {
+  test(`${desktop ? "desktop" : "browser"} Direct recovers a lost opening response through the original receipt`, async t => {
+    const origin = desktop ? "http://127.0.0.1:41905" : "";
+    clearTauriGlobals();
+    if (desktop) installTauriInvoke(async () => origin);
+    t.after(clearTauriGlobals);
+    const epoch = crypto.randomUUID(), runId = crypto.randomUUID();
+    const headers = { "X-Pi-N-Instance": epoch };
+    const calls: string[] = [];
+    let token: string | null = null;
+    const opening = { goal: "work", config: directConfig({ ...defaultConfig, repository: "/direct" }) };
+    t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init: RequestInit) => {
+      const url = String(input);
+      calls.push(url);
+      if (url === origin + "/api/operation_epoch") return jsonResponse(null, headers);
+      const body = JSON.parse(String(init.body));
+      if (url === origin + "/api/start_direct") {
+        assert.deepEqual(body, JSON.parse(JSON.stringify({ ...opening, detail: "metadata", compact: true })));
+        token = new Headers(init.headers).get("X-Pi-N-Operation");
+        assert.ok(token?.startsWith(epoch + ":"));
+        return new Response('{"result":', { headers });
+      }
+      if (url === origin + "/api/operation_status") {
+        assert.deepEqual(body, { operationId: token });
+        return jsonResponse({ operationId: token, state: "completed", response: null,
+          outcome: { projection: "snapshot", status: 200, runId } }, headers);
+      }
+      assert.equal(url, origin + "/api/snapshot");
+      assert.deepEqual(body, { runId, detail: "metadata", compact: true });
+      return jsonResponse(directSnapshot(runId), headers);
+    });
+    const run = await conversationApi.startDirect(opening);
+    assert.equal(run.runId, runId);
+    assert.deepEqual(run.events.map(event => event.type), ["direct_opened"]);
+    assert.equal("approved" in run || "approvalSequence" in run || "planningId" in run, false);
+    assert.deepEqual(calls, ["operation_epoch", "start_direct", "operation_status", "snapshot"].map(
+      name => origin + "/api/" + name));
+  });
+}
+
+test("desktop Direct never resends an uncertain opening or accepts a Planner projection", async t => {
+  const origin = "http://127.0.0.1:41906";
+  installTauriInvoke(async () => origin);
+  t.after(clearTauriGlobals);
+  const epoch = crypto.randomUUID(), runId = crypto.randomUUID();
+  const headers = { "X-Pi-N-Instance": epoch };
+  const commands: string[] = [];
+  let token: string | null = null;
+  let scenario = "unknown";
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init: RequestInit) => {
+    const command = new URL(String(input)).pathname.slice(5);
+    commands.push(command);
+    if (command === "operation_epoch") return jsonResponse(null, headers);
+    if (command === "start_direct") {
+      token = new Headers(init.headers).get("X-Pi-N-Operation");
+      return new Response('{"result":', { headers });
+    }
+    if (command === "operation_status") {
+      assert.deepEqual(JSON.parse(String(init.body)), { operationId: token });
+      if (scenario === "unknown") return jsonResponse({ operationId: token, state: "unknown" }, headers);
+      return jsonResponse({ operationId: token, state: "completed", response: null,
+        outcome: { projection: "snapshot", status: 200, runId,
+          ...(scenario === "planner" && { planningId: "unexpected" }) } }, headers);
+    }
+    assert.equal(command, "snapshot");
+    return jsonResponse(wireSnapshot(runId), headers);
+  });
+  const send = () => conversationApi.startDirect({ goal: scenario, config: directConfig(defaultConfig) });
+  await assert.rejects(send(), hasUnknownOutcome);
+  assert.deepEqual(commands.splice(0), ["operation_epoch", "start_direct", "operation_status"]);
+  scenario = "planner";
+  await assert.rejects(send(), CompletedWithoutResultError);
+  assert.deepEqual(commands.splice(0), ["start_direct", "operation_status"]);
+  scenario = "wrong-mode";
+  await assert.rejects(send(), CompletedWithoutResultError);
+  assert.deepEqual(commands, ["start_direct", "operation_status", "snapshot"]);
 });
 
 test("browser protocol stays attached across Tauri port rotation and opaque CORS failures", async t => {
@@ -439,7 +520,7 @@ for (const reentry of ["ready", "error", "IPC"]) {
     let joined: Promise<string> | undefined;
     installTauriInvoke(async () => {
       const attempt = ++probes;
-      if (attempt === 1 && reentry === "error") throw new Error("backend initializing");
+      if (attempt === 1 && reentry === "error") throw { kind: "not_ready", message: "backend initializing" };
       if (attempt === 1 && reentry === "IPC") joined = resolveBackendBaseUrl();
       return `http://127.0.0.1:${43000 + attempt}`;
     });
@@ -460,12 +541,28 @@ for (const reentry of ["ready", "error", "IPC"]) {
   });
 }
 
+test("only typed IPC failures classify a process; native readiness timeout is not retried", async context => {
+  for (const error of ["closed stdout", new Error("already shut down"), { kind: "closed" },
+    { kind: "foreign", message: "exited unexpectedly" }]) {
+    assert.equal(classifyBackendUrlError(error).kind, "ipc_unavailable");
+  }
+  let probes = 0;
+  installTauriInvoke(async () => {
+    probes++;
+    throw { kind: "readiness_timeout", message: "stderr: closed stdout" };
+  });
+  context.after(clearTauriGlobals);
+  await assert.rejects(settingsApi.bootstrap(), { kind: "readiness_timeout", detail: "stderr: closed stdout" });
+  assert.equal(probes, 1);
+  assert.equal(getDesktopBackendState().closed, false);
+});
+
 test("only explicit desktop Retry asks the supervisor for a new process", async context => {
   const probes: unknown[] = [];
   installTauriInvoke(async (cmd, args) => {
     assert.equal(cmd, "backend_url");
     probes.push(args?.restart);
-    if (probes.length < 4) throw new Error("Pi^n backend exited unexpectedly");
+    if (probes.length < 4) throw { kind: "closed", message: "Pi^n backend exited unexpectedly" };
     return "http://127.0.0.1:43210";
   });
   context.after(clearTauriGlobals);
@@ -500,7 +597,7 @@ test("superseded desktop waiters share even a fast replacement failure without w
   context.mock.timers.enable({ apis: ["setTimeout"] });
   const old = Promise.withResolvers<string>();
   let probes = 0;
-  installTauriInvoke(() => ++probes === 1 ? old.promise : Promise.reject("backend already shut down"));
+  installTauriInvoke(() => ++probes === 1 ? old.promise : Promise.reject({ kind: "closed", message: "backend already shut down" }));
   context.after(clearTauriGlobals);
   const waits = [
     resolveBackendBaseUrl(),
@@ -517,7 +614,7 @@ test("superseded desktop waiters share even a fast replacement failure without w
 
 test("desktop readiness failure keeps concurrent read and write diagnostics independent", async context => {
   let probes = 0;
-  installTauriInvoke(async () => { probes++; throw new Error("backend already shut down"); });
+  installTauriInvoke(async () => { probes++; throw { kind: "closed", message: "backend already shut down" }; });
   context.after(clearTauriGlobals);
   const [write, read] = await Promise.allSettled([
     conversationApi.control("pause", { runId: "one" }), runQueries.snapshot(),
@@ -665,7 +762,7 @@ test("backend URL validation rejects non-loopback or malformed URLs and classifi
     let attempt = 0;
     installTauriInvoke(async () => {
       attempt++;
-      if (attempt === 1) throw "backend initializing";
+      if (attempt === 1) throw { kind: "not_ready", message: "stderr: exited unexpectedly" };
       return "http://127.0.0.1:49001";
     });
     await assert.rejects(
@@ -682,11 +779,11 @@ test("backend URL validation rejects non-loopback or malformed URLs and classifi
     let closedInvokes = 0;
     installTauriInvoke(async () => {
       closedInvokes++;
-      throw "Pi^n backend exited unexpectedly after startup (exit status: 1).";
+      throw { kind: "closed", message: "进程已退出" };
     });
     await assert.rejects(
       settingsApi.bootstrap(),
-      error => error instanceof DesktopBackendError && error.kind === "closed" && /exited unexpectedly/.test(error.message),
+      error => error instanceof DesktopBackendError && error.kind === "closed" && error.detail === "进程已退出",
     );
     assert.equal(closedInvokes, 1);
     assert.equal(getDesktopBackendState().phase, "error");
@@ -725,7 +822,7 @@ test("Tauri fetch failure probes backend_url to report closed sidecar or transpa
     // Case 2: sidecar shuts down mid-session; fetch error surfaces the real closed diagnostic.
     installTauriInvoke(async () => {
       if (seenUrls.length === 2) return "http://127.0.0.1:42002";
-      throw "Pi^n backend has already shut down.";
+      throw { kind: "closed", message: "Pi^n backend has already shut down." };
     });
     await resolveBackendBaseUrl();
     globalThis.fetch = (async (input: RequestInfo | URL) => {
@@ -756,7 +853,7 @@ test("Tauri fetch failure probes backend_url to report closed sidecar or transpa
     installTauriInvoke(async () => {
       streamPhase++;
       if (streamPhase === 1) return "http://127.0.0.1:42004";
-      throw "Pi^n backend exited unexpectedly after startup (exit status: 9).";
+      throw { kind: "closed", message: "Pi^n backend exited unexpectedly after startup (exit status: 9)." };
     });
     globalThis.fetch = (async (input: RequestInfo | URL) => {
       if (String(input).endsWith("/api/operation_epoch")) return jsonResponse(null, { "X-Pi-N-Instance": crypto.randomUUID() });
@@ -871,7 +968,7 @@ test("SSE in Tauri mode waits for backend_url, avoids orphaned streams on unsubs
     installTauriInvoke(async cmd => {
       assert.equal(cmd, "backend_url");
       const next = responses[invokeCount++] ?? "http://127.0.0.1:43002";
-      if (next instanceof Error) throw next.message;
+      if (next instanceof Error) throw { kind: "not_ready", message: next.message };
       return next;
     });
 
@@ -1049,9 +1146,9 @@ for (const stale of ["completed", "missing"]) {
     await resolveBackendBaseUrl();
     const late = Promise.withResolvers<Response>();
     context.mock.method(globalThis, "fetch", async () => ++reads === 1 ? late.promise :
-      jsonResponse({ snapshot: { ...wireSnapshot(runId), phase: "running" }, version: "fresh", activity: [] }));
+      jsonResponse({ snapshot: directSnapshot(runId), version: "fresh", activity: [] }));
     const runId = "active";
-    const store = new RunSnapshotStore({ ...wireSnapshot(runId), phase: "running" });
+    const store = new RunSnapshotStore(directSnapshot(runId));
     const scheduler = startSnapshotPolling(store);
     context.after(() => {
       scheduler.stop();
@@ -1069,8 +1166,8 @@ for (const stale of ["completed", "missing"]) {
 
     await connectionApi.retryDesktopBackend();
     late.resolve(stale === "missing" ? Response.json({ errorInfo: { code: "RUN_NOT_FOUND", message: "Run not found" } }, { status: 404 })
-      : jsonResponse({ version: "old", activity: [], snapshot: { ...wireSnapshot(runId, 2), phase: "completed", turnOutcome: { status: "completed", sequence: 1 },
-        events: [{ type: "finished", sequence: 1, timestamp: 1 }] } }));
+      : jsonResponse({ version: "old", activity: [], snapshot: { ...directSnapshot(runId, 2), phase: "completed", turnOutcome: { status: "completed", sequence: 2 },
+        events: [...directSnapshot(runId).events, { type: "finished", sequence: 2, timestamp: 2 }] } }));
     await flushMicrotasks();
     assert.equal(store.status(runId).suspended, false);
     assert.equal(store.indicators.get()[runId].completion, undefined);

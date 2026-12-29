@@ -1,8 +1,5 @@
 import { t } from "../i18n";
 
-// A write can be accepted even when its Run projection is unavailable.
-export type PlanningDisposition = "accepted" | "rejected" | "unknown";
-
 export interface PlannerAdmission {
   runId?: string;
   planningId?: string;

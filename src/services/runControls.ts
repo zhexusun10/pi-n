@@ -66,6 +66,10 @@ export function createRunControl(send: (command: ControlInput) => Promise<Snapsh
     if (action === "stop" || action === "cancel" || action === "stop_merger" || action === "stop_planner") {
       validateStopTarget(action, fields);
     }
+    if (action === "intervene" && fields.branchSequence !== undefined &&
+        (fields.executionId !== undefined || !validSequence(fields.branchSequence))) {
+      throw new Error("Invalid intervention branch");
+    }
     if ((action === "steer" || action === "interrupt_steer" || action === "continue_merger") &&
         !fields.executionId?.trim()) throw new Error("Missing execution target");
     if ((action === "steer_planner" || action === "interrupt_steer_planner") &&

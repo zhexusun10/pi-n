@@ -99,6 +99,9 @@ impl Target<'_> {
     ) -> ApiResult<Claim> {
         self.check_driver(service)?;
         let state = &runtime.state;
+        if state.is_direct() {
+            return Err(ApiError::conflict("Direct has no Planner conversation"));
+        }
         let owner = match self {
             Self::Revision(run) if state.run_id != run => {
                 return Err(ApiError::conflict("Run changed during graph revision"))

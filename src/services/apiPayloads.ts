@@ -57,6 +57,7 @@ interface Refined {
     | { pendingSequence: number; executionId?: never; userTurnOffset?: never; versionIndex?: never }
   );
   Fork: Run & { checkpoint?: App.ReplyCheckpoint; mode?: App.PlanMode };
+  DirectRequest: Wire.DirectRequest & (Wire.WorkbenchSessionRef | (NoWorkbench & { openingTicket?: never }));
   PlannerRequest: Wire.PlannerRequest & PlannerTarget;
   PlanOpening: Pick<Wire.PlannerRequest, "goal" | "config" | "mode" | "images" | "literalSlash">;
   PlanningLog: Fields["PlanningLog"] & Ranges & { role: "planner" };

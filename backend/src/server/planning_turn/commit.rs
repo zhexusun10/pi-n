@@ -59,7 +59,6 @@ pub(super) fn commit(
         }
         apply(&mut runtime, &turn.input, change, &summary)?;
         let repository = if runtime.state.phase == RunPhase::Completed
-            && !runtime.is_serial()
             && !lifecycle.service.driving.load(Ordering::SeqCst)
         {
             runtime.source_repository().ok().flatten()
@@ -145,19 +144,7 @@ fn apply(
         PendingGraph::Initial(graph) => {
             let mut config = request.config.clone();
             config.auto_approve = auto_approve;
-            runtime.create_with_planning(
-                runtime.state.original_goal.clone(),
-                graph,
-                config,
-                Some(summary.planning_id.clone()),
-                Some(summary.clone()),
-            )?;
-            let images = if request.target.mode() == "serial" {
-                request.images.clone()
-            } else {
-                None
-            };
-            runtime.set_route_with_images(request.target.mode(), images)?;
+            runtime.commit_initial_plan(graph, config, summary)?;
         }
         PendingGraph::Revision(plan) => {
             let policy = if input.kind == TurnKind::Review {
@@ -168,5 +155,5 @@ fn apply(
             plan.commit(runtime, summary.clone(), policy)?;
         }
     }
-    lifecycle::approve_committed(runtime, request.target.mode(), auto_approve)
+    lifecycle::approve_committed(runtime, auto_approve)
 }

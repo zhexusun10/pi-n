@@ -277,7 +277,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .run(&current)
         .unwrap();
     assert_eq!(result.run_id, run_id);
-    assert!(result.approved);
+    assert!(result.approved());
     assert_eq!(
         result
             .graph
@@ -494,7 +494,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         vec!["before", "retry", "after"]
     );
     assert_eq!(result.original_goal, "original goal");
-    assert!(!result.approved);
+    assert!(!result.approved());
     assert_eq!(result.phase, "awaiting_approval");
     let failed_revision = fixture_graph("revision".into(), config.clone())
         .revision(Some(run_id.clone()))
@@ -595,7 +595,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .unwrap();
     let run_id = turn1.run_id.clone();
     assert_eq!(turn1.phase, "completed");
-    assert!(!turn1.approved);
+    assert!(!turn1.approved());
     assert!(turn1.graph.nodes.is_empty());
     assert_eq!(turn1.original_goal, "Why did CI fail?");
     assert_eq!(
@@ -612,7 +612,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .unwrap();
     assert_eq!(turn2.run_id, run_id);
     assert_eq!(turn2.phase, "completed");
-    assert!(!turn2.approved);
+    assert!(!turn2.approved());
     assert!(turn2.graph.nodes.is_empty());
     assert_eq!(turn2.original_goal, "Why did CI fail?");
     assert_eq!(
@@ -627,7 +627,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .unwrap();
     assert_eq!(turn3.run_id, run_id);
     assert_eq!(turn3.phase, "awaiting_approval");
-    assert!(!turn3.approved);
+    assert!(!turn3.approved());
     assert_eq!(turn3.original_goal, "Why did CI fail?");
     assert_eq!(
         turn3

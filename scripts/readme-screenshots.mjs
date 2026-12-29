@@ -42,8 +42,8 @@ const config = {
 };
 const empty = homeFixture();
 const finishedDemo = runId => ({
-  ...runFixture(runId, 2, { turnOutcome: completed(2) }),
-  events: [{ sequence: 1, timestamp: 1, type: 'created' }, { sequence: 2, timestamp: 2, type: 'settled' }],
+  ...runFixture(runId, 2, { direct: 'none', turnOutcome: completed(2) }),
+  events: [{ sequence: 1, timestamp: 1, type: 'direct_opened' }, { sequence: 2, timestamp: 2, type: 'settled' }],
 });
 // Fix local noon so quota resets, conversation dates and graph timers stay reproducible.
 const captureTime = new Date('2026-12-14T12:00:00').getTime();
@@ -459,7 +459,6 @@ try {
       title: minimalTitle,
       config,
       planType: 'serial',
-      approved: true,
       paused: false,
       phase: 'completed',
       originalGoal: minimalGoal,
@@ -699,7 +698,6 @@ try {
       title: directTitle,
       config,
       planType: 'serial',
-      approved: true,
       paused: false,
       phase: 'completed',
       originalGoal: landingGoal,
@@ -822,7 +820,6 @@ try {
       title: terminalTitle,
       config,
       planType: 'serial',
-      approved: true,
       paused: false,
       phase: 'completed',
       originalGoal: terminalGoal,
@@ -1296,6 +1293,7 @@ try {
               title: runLabels[runId],
               planType: runId === 'demo-graph' ? 'graph' : 'serial',
               phase: runId === 'demo-graph' ? 'running' : 'completed',
+              live: snapshots.get(runId)?.capabilities.live === true,
               hasActiveExecutions: runId === 'demo-graph',
             })),
             repositoryInfo: repoInfo,

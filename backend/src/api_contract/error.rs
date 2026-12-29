@@ -109,3 +109,13 @@ impl From<ExecutionFailure> for ApiError {
         Self::new(code, failure.as_str())
     }
 }
+
+impl From<crate::store::CommitError> for ApiError {
+    fn from(error: crate::store::CommitError) -> Self {
+        match error {
+            crate::store::CommitError::RolledBack(message) => Self::internal(message),
+            crate::store::CommitError::Unknown(message) =>
+                Self::new(ErrorCode::OperationOutcomeUnknown, message),
+        }
+    }
+}

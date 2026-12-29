@@ -513,6 +513,7 @@ fn runtime_pipeline_log_bounds_live_preview_and_commits_only_real_delivery_evide
     .unwrap();
     for id in ["a", "b", "c"] {
         rt.emit(EventKind::Steered {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
             execution_id: "x".into(),
             node: "task".into(),
             instruction: "same".into(),

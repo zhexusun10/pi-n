@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { once } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import { requireRunStore } from './fixtures/run-store.mjs';
+import { fixtureDirectConfig } from './fixtures/run-snapshot.ts';
 import { createInterface } from 'node:readline';
 import { isRunPhase } from '../src/lib/runPhases.generated.ts';
 import { API_MAJOR, API_CONTRACT_ID, BROWSER_API_MEDIA_TYPE, COMMAND_CONTRACTS } from '../src/services/apiContract.generated.ts';
@@ -276,16 +277,16 @@ try {
   assert.equal(ambiguous.headers.get('X-Pi-N-Instance'), null);
   assert.deepEqual(evidence(), initial);
   // No caller can skip the protocol and write identity checks.
-  for (const command of ['save_graph', 'plan_goal_stream']) {
+  for (const command of ['save_graph', 'plan_goal_stream', 'start_direct']) {
     for (const [headers, withOrigin] of [[{}, true], [{}, false], [{ 'X-Pi-N-Request-Id': randomUUID() }, true]]) {
-      const body = command === 'save_graph' ? { graph, config } : { goal: 'unbound', mode: 'graph', config };
+      const body = command === 'save_graph' ? { graph, config } : { goal: 'unbound', ...(command !== 'start_direct' && { mode: 'graph' }), config };
       const unbound = await post(command, body, BROWSER_API_MEDIA_TYPE, headers, withOrigin);
       assert.equal(unbound.status, 400);
       assert.match((await unbound.json()).error, /Missing operation identity/);
     }
   }
-  for (const command of ['save_graph', 'plan_goal_stream']) {
-    const body = command === 'save_graph' ? { graph, config } : { goal: 'must not run', config, mode: 'graph' };
+  for (const command of ['save_graph', 'plan_goal_stream', 'start_direct']) {
+    const body = command === 'save_graph' ? { graph, config } : { goal: 'must not run', config, ...(command !== 'start_direct' && { mode: 'graph' }) };
     for (const [headers, origin] of [[{}, true], [{}, false], [{ 'Sec-Fetch-Site': 'same-origin' }, false], [writeHeaders(), false]]) {
       const res = await post(command, body, 'application/json', headers, origin);
       assert.equal(res.status, 415);
@@ -653,6 +654,13 @@ try {
   for (const selection of [{ revisionRunId: runId }, workbench]) {
     await assert.rejects(api('plan_goal', { ...planner, ...selection }), { code: 'INVALID_REQUEST' });
   }
+  for (const selection of [
+    { ...workbench, mode: 'serial' }, { openingTicket: randomUUID() }, { runId }, { revisionRunId: runId },
+    { commandInstance: 'fake' }, { workbenchSessionId: workbench.workbenchSessionId },
+    { sessionBinding: workbench.sessionBinding }, { continuePlanningId: 'p' },
+  ]) {
+    await assert.rejects(api('start_direct', { goal: 'must not create a Run', config, ...selection }), { code: 'INVALID_REQUEST' });
+  }
   assert.equal((await api('snapshot')).runId, runId);
   for (const invalidDraft of [{ runId: null }, { runId: [runId] }, { draftSequence }]) {
     await assert.rejects(api('save_graph', { ...invalidDraft, config, graph }), { code: 'INVALID_REQUEST' });
@@ -734,24 +742,30 @@ try {
   assert.equal(committed.events.filter(e => e.type === 'approved').length, 1);
   assert.equal((await view(runId)).eventCursor, loaded.eventCursor);
   console.log('Two approval writes: 200 + 409, one approved event, original Run unchanged.');
-  // Direct admission has a successful Planner transport terminal even in
-  // this empty installation. It does not imply a successful worker turn.
-  const serial = { goal: 'direct', config: workerConfig, mode: 'serial' };
-  const streamId = `${nextEpoch}:${Date.now()}:${randomUUID()}`;
-  const sendStream = () => post('plan_goal_stream', serial, BROWSER_API_MEDIA_TYPE, writeHeaders(streamId));
-  const stream = await sendStream();
-  assert.equal(stream.status, 200);
-  const [started, complete] = plannerFrames(await stream.text(), 'serial', 'complete');
-  const terminal = assertWire(complete.snapshot, started.runId);
-  assert.equal(terminal.planningId, started.planningId);
-  const replayed = await sendStream();
+  // A durable Direct receipt proves admission, even when the worker
+  // cannot run in this deliberately empty installation.
+  const direct = { goal: 'direct', config: fixtureDirectConfig(workerConfig) };
+  const token = `${nextEpoch}:${Date.now()}:${randomUUID()}`;
+  const sendDirect = () => post('start_direct', direct, BROWSER_API_MEDIA_TYPE, writeHeaders(token));
+  const response = await sendDirect();
+  assert.equal(response.status, 200);
+  const { result: terminal } = await response.json();
+  assertWire(terminal, terminal.runId);
+  assert.ok(terminal.runId);
+  assert.equal(terminal.planType, 'serial');
+  assert.deepEqual(terminal.config, direct.config);
+  assert.equal(terminal.phase, 'running');
+  assert.ok(!('approved' in terminal) && !('approvalSequence' in terminal) && !('planningId' in terminal));
+  assert.equal(terminal.events.filter(event => event.type === 'direct_opened').length, 1);
+  assert.equal(terminal.events.some(event => ['planning_started', 'created', 'approved'].includes(event.type)), false);
+  const replayed = await sendDirect();
   assert.equal(replayed.headers.get('X-Pi-N-Replayed'), '1');
-  assert.deepEqual((await replayed.json()).result.snapshot, terminal);
-  const completed = await api('operation_status', { operationId: streamId });
-  assert.deepEqual(completed.response.body.result.snapshot, terminal);
-  const fresh = assertWire(await api('snapshot', { detail: 'metadata', runId: started.runId }), started.runId);
+  assert.deepEqual((await replayed.json()).result, terminal);
+  const completed = await api('operation_status', { operationId: token });
+  assert.deepEqual(completed.response.body.result, terminal);
+  const fresh = assertWire(await api('snapshot', { detail: 'metadata', runId: terminal.runId }), terminal.runId);
   assert.ok(fresh.eventCursor >= terminal.eventCursor);
-  console.log('Direct complete, replay, receipt cursor:', terminal.eventCursor, 'fresh:', fresh.eventCursor);
+  console.log('Direct admission, replay, receipt cursor:', terminal.eventCursor, 'fresh:', fresh.eventCursor);
 
   const commands = [];
   let savedToken, savedRun, before;
@@ -826,6 +840,7 @@ try {
   assert.equal((await api('repository_status', { repository: source })).valid, false);
   await assert.rejects(api('control', { action: 'approve', ...graphDraft(before) }), /项目绑定已失效/);
   await assert.rejects(api('plan_goal', { goal: 'must not run', config }), /项目绑定已失效/);
+  await assert.rejects(api('start_direct', { goal: 'must not run', config: fixtureDirectConfig(config) }), /项目绑定已失效/);
   const after = await api('snapshot');
   assert.equal(after.runId, before.runId);
   assert.equal(after.approved, false);

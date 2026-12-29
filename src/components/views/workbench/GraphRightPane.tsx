@@ -3,7 +3,6 @@ import { Code2, Loader2, Pause, Play, AlertCircle } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { t, localizeError } from "../../../i18n";
 import type { Snapshot } from "../../../types";
-import { usesDependencyScheduling } from "../../../lib/runPhase";
 import type { useWorkbenchControls } from "./useWorkbenchControls";
 import { checkoutSpaceErrorText, diskPauseText } from "./workbenchLabels";
 import { graphFeedbackEnabled } from "../../../hooks/useGraphElements";
@@ -41,7 +40,7 @@ type GraphRightPaneProps = {
     changesOverlaySettled: boolean;
   };
   graph: {
-    state: Pick<Snapshot, "graph" | "config" | "approved" | "phase" | "runMetrics" | "paused" | "events" | "nodes">;
+    state: Pick<Snapshot, "workbench" | "graph" | "config" | "approved" | "phase" | "runMetrics" | "paused" | "events" | "nodes">;
     draftFeedbackEnabled: boolean;
     paneRef: RefObject<HTMLDivElement | null>;
     canvasRef: RefObject<HTMLDivElement | null>;
@@ -193,7 +192,7 @@ export function GraphRightPane({
                               <><Loader2 size={12} className="spin" aria-hidden="true" />{publicationMerging ? t("merger 正在修复冲突") : t("正在写回工作文件夹")}</>
                             ) : graphPhase === "planning" ? t("规划中")
                               : graphPhase === "running" ? t("确定性运行时正在推进")
-                                : graphPhase === "followup" && !usesDependencyScheduling(state.graph) ? t("源目录直改中（无快照）")
+                                : graphPhase === "followup" && state.workbench?.sourceFollowup ? t("源目录直改中（无快照）")
                                   : graphPhase === "needs_attention" ? t("执行已停止，请检查失败或阻塞节点")
                                     : graphPhase === "pausing" ? t("正在停止运行中的节点…")
                                       : graphPhase === "paused" ? (resumingPausedWork

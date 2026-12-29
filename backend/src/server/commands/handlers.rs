@@ -34,6 +34,7 @@ pub(super) fn poll_snapshot(Request { service, body, .. }: Request<'_>) -> ApiRe
         });
     };
     let acquired = std::time::Instant::now();
+    runtime.refresh_direct_recovery();
     let version = runtime.snapshot_version();
     if poll.version.as_deref() == Some(version.as_str()) {
         return value(SnapshotPollResponse {
@@ -59,7 +60,7 @@ pub(super) fn poll_snapshot(Request { service, body, .. }: Request<'_>) -> ApiRe
     let captured = if metadata {
         runtime.browser_metadata().map_err(ApiError::internal)?
     } else {
-        Arc::new(snapshot_wire(&runtime.state, false).map_err(ApiError::internal)?)
+        Arc::new(runtime.browser_wire().map_err(ApiError::internal)?)
     };
     drop(runtime);
     trace_poll(acquired, "projection");
@@ -92,7 +93,15 @@ fn trace_poll(acquired: std::time::Instant, path: &str) {
 
 pub(super) fn read_snapshot(r: Request<'_>) -> ApiResult<Value> {
     if !r.metadata() {
-        return r.snapshot(scoped_snapshot(r.service, r.body["runId"].as_str())?);
+        let capture = {
+            let mut runtime = r.service.runtime.lock()?;
+            if r.body["runId"].as_str().is_some_and(|id| runtime.state.run_id != id) {
+                return Err(ApiError::lookup_busy());
+            }
+            runtime.refresh_direct_recovery();
+            runtime.capture_snapshot()
+        };
+        return project_capture(capture, false, r.compact());
     }
     let Request { service, body, .. } = r;
     let run_id = body.get("runId").and_then(serde_json::Value::as_str);
@@ -100,11 +109,12 @@ pub(super) fn read_snapshot(r: Request<'_>) -> ApiResult<Value> {
     // A contended read still returns plain durable metadata, never a live cursor.
     let versioned = body["withVersion"] == true && run_id.is_some_and(|id| !id.is_empty());
     let (captured, version) = match service.runtime.try_lock() {
-        Ok(runtime) => {
+        Ok(mut runtime) => {
             if let Some(id) = run_id.filter(|id| runtime.state.run_id != *id) {
                 drop(runtime);
                 return durable_snapshot_metadata(id, service);
             }
+            runtime.refresh_direct_recovery();
             (runtime.browser_metadata().map_err(ApiError::internal)?,
                 versioned.then(|| runtime.snapshot_version()))
         }
@@ -112,7 +122,9 @@ pub(super) fn read_snapshot(r: Request<'_>) -> ApiResult<Value> {
             if let Some(id) = run_id {
                 return durable_snapshot_metadata(id, service);
             }
-            (service.runtime.lock()?.browser_metadata().map_err(ApiError::internal)?, None)
+            let mut runtime = service.runtime.lock()?;
+            runtime.refresh_direct_recovery();
+            (runtime.browser_metadata().map_err(ApiError::internal)?, None)
         }
         Err(error) => return Err(ApiError::internal(error)),
     };
@@ -142,7 +154,8 @@ pub(super) fn read_history(r: Request<'_>) -> ApiResult<Value> {
     let state = history(id, r.service)?;
     if !r.metadata() {
         // Raw diagnostic trace, not a workbench view or a delta base.
-        let mut trace = value(state)?;
+        let mut trace = value(&state)?;
+        crate::snapshot_view::project_entry(&state, &mut trace);
         if r.compact() {
             compact(&mut trace);
         }

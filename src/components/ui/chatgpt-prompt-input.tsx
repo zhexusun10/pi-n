@@ -5,7 +5,6 @@ import { motion, AnimatePresence, useIsPresent, useReducedMotion } from "motion/
 import {
   ArrowUp,
   Paperclip,
-  RefreshCw,
   LoaderCircle,
   Square,
   Maximize2,
@@ -14,14 +13,15 @@ import {
 } from "lucide-react";
 import { isMacosPlatform, isWindowsPlatform, isWindowsTauriDesktop } from "../../services/desktopPlatform";
 import { attachmentApi } from "../../services/backend/attachments";
-import { liveQueue } from "../../features/conversation/domain/composerTarget";
+import { liveQueue, type ConversationCursor } from "../../features/conversation/domain/composerTarget";
 import { ComposerDrafts } from "../../services/composerDrafts";
 import { useStreamingBehavior } from "../../services/displayPreferences";
 import { useComposerCommands } from "../../hooks/useComposerCommands";
 import { WorkbenchSessionContext } from "../../hooks/useWorkbenchSession";
 import { useSessionOpenings } from "../../hooks/useSessionOpenings";
 import type { CommandOpening, WorkbenchSessionRef } from "../../services/apiContract.generated";
-import { ComposerModels, parseSlashCommand } from "../../services/composerCommands";
+import { ComposerModels } from "../../features/conversation/composerModels";
+import { parseSlashCommand } from "../../services/composerCommands";
 import { ExtensionCommandUI } from "./ExtensionCommandUI";
 import { ComposerNotice } from "./ComposerNotice";
 import { SessionDisplay, SessionPanel, SessionStatus } from "./SessionDisplay";
@@ -76,6 +76,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       onSubmit,
       placeholder: customPlaceholder,
       disabled = false,
+      draftOnly = false,
       isBusy: busyProp = false,
       compact = false,
       isWorking = false,
@@ -310,21 +311,21 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     // complete task can also be invoked after paste, undo or remounting.
     const [typedSlashKey, setTypedSlashKey] = useState<string | null>(null);
     const typedSlash = typedSlashKey === (draftKey ?? "");
-    const commandText = typedSlash ? currentText : "";
+    const commandText = typedSlash && !draftOnly ? currentText : "";
     useLayoutEffect(() => {
       if (!draftText.startsWith("/")) setTypedSlashKey(null);
     }, [draftText]);
     const commands = useComposerCommands({ text: commandText, repository, runId, node, nodeSessionId, isMerger, planMode, liveOwner,
       conversationModel, draftKey: key, setText: setCommandText });
-    const canReceive = !isSubmitting && !isBusy && !disabled && !isTogglingFast && liveOwner === undefined && !!onSubmit;
-    const receiveOpening = async (opening: CommandOpening, ref?: WorkbenchSessionRef) => {
+    const canReceive = !draftOnly && !isSubmitting && !isBusy && !disabled && !isTogglingFast && liveOwner === undefined && !!onSubmit;
+    const receiveOpening = async (opening: CommandOpening, ref?: WorkbenchSessionRef, observed?: ConversationCursor) => {
       if (!canReceive || !onSubmit || submittingRef.current || !mountedRef.current) return false;
       const generation = attachmentGenerationRef.current;
       const current = () => mountedRef.current && generation === attachmentGenerationRef.current;
       submittingRef.current = true;
       setIsSubmitting(true);
       try {
-        return await beginSubmission("send", {}, current, captureView).dispatch(request =>
+        return await beginSubmission("send", {}, current, captureView, observed).dispatch(request =>
           onSubmit(opening.goal, commandSubmission(request, opening, runId, ref)));
       } catch (error) {
         if (current()) reportSubmissionError(errorMessage(error));
@@ -336,7 +337,8 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     const sessionRepository = home?.scope.repository ?? commands.commandRepository;
     const sessionMode = home?.scope.mode ?? commands.commandMode;
     useSessionOpenings(home, commands.idleOwner, sessionRepository, sessionMode,
-      canReceive, commands.openingReadKey, receiveOpening, message => commands.showNotice(message, undefined, "warning"));
+      canReceive, commands.openingReadKey, receiveOpening, message => commands.showNotice(message, undefined, "warning"),
+      () => captureView?.("observe").cursor);
 
     const {
       triggerMode,
@@ -359,7 +361,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       draftText,
       currentText,
       cursorPos,
-      disabled,
+      disabled: disabled || draftOnly,
       isBusy,
       commandError,
       commands,
@@ -491,7 +493,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
 
     const handleSubmitAction = async (fromPointer = false, interrupt = false) => {
       const trimmed = currentText.trim();
-      if (disabled || tuiFocused || isBusy || isPreparing || isVerifyingModel || submittingRef.current) return;
+      if (draftOnly || disabled || tuiFocused || isBusy || isPreparing || isVerifyingModel || submittingRef.current) return;
       // A refused plugin call is still suspended. Enter must not rerun its
       // slash handler or send an unrelated draft into the same slot.
       if (home?.refused || home?.problem) return;
@@ -874,7 +876,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     const resuming = isContinuing || (sendGrace === "continue" && !hasDraft && !isWorking && !onContinue);
     const showSpinner = withdrawing || resuming || (isVerifyingModel && !actionPending);
     const showContinue = !actionPending && !hasDraft && !isWorking && !!onContinue;
-    const canSubmit = (hasDraft || showContinue) && !inputLocked && !isVerifyingModel && !isTogglingFast
+    const canSubmit = !draftOnly && (hasDraft || showContinue) && !inputLocked && !isVerifyingModel && !isTogglingFast
       && !home?.problem && !home?.refused;
     const workingEmpty = isWorking && !hasDraft;
     // A pointer send keeps its arrow. Continue has no draft to send: show
@@ -901,12 +903,12 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         onBinding={piEditor.onBinding} onCapture={setTuiFocused}
         editor={{ text: currentText, locked: inputLocked || isTogglingFast || composing, revision: piEditor.revision, write: setCommandText }}
         runId={runId} node={node} sessionId={nodeSessionId} busy={isSubmitting || isTogglingFast}>
-      {isPresent && bannerHost && home && home.problem !== "expired" && (home.problem || (home.refused && home.ref)) && createPortal(
+      {isPresent && bannerHost && home && (home.problem || home.refused) && createPortal(
         <div role="alert" className="workbench-module-status landing-delivery-warning">
           <span>{home.problem?.message ?? t("扩展消息尚未接收。")}</span>
           {home.problem
             ? home.problem.retryable && <button type="button" disabled={!canReceive} onClick={home.scope.retry}>{t("重试")}</button>
-            : <button type="button" disabled={!canReceive || home.refused?.sessionBinding !== home.ref?.sessionBinding}
+            : home.ref && <button type="button" disabled={!canReceive || home.refused?.sessionBinding !== home.ref.sessionBinding}
                 onClick={() => void receiveOpening(home.refused!, home.ref)}>{t("重试")}</button>}
           <button type="button" disabled={!canReceive} onClick={home.scope.restart}>{t("新建会话")}</button>
         </div>, bannerHost)}
@@ -1138,20 +1140,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
               </button>
             )}
 
-            {/* A lost Home needs an explicit restart, never an automatic replay. */}
-            {home?.problem === "expired" ? (
-              <button
-                ref={sendButtonRef}
-                type="button"
-                className="prompt-box-send-btn active"
-                disabled={!canReceive}
-                onClick={home.scope.restart}
-                title={t("重新开始会话，保留草稿")}
-                aria-label={t("重新开始会话，保留草稿")}
-              >
-                <RefreshCw size={compact ? 14 : 16} />
-              </button>
-            ) : <button
+            <button
               ref={sendButtonRef}
               type="submit"
               onClick={(e) => {
@@ -1210,7 +1199,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
                   <ArrowUp size={compact ? 15 : 18} />
                 </span>
               )}
-            </button>}
+            </button>
           </div>
         </div>
         {imageMenu && composerPreviewImages[imageMenu.index] && (

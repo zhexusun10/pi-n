@@ -10,6 +10,7 @@ export interface Handoff {
   readonly binding: CallBinding;
   readonly steered: boolean;
   readonly liveBashOutput?: boolean;
+  bashLimited?(): void;
   readonly snapshot?: Snapshot;
   promote(): Finalize;
 }
@@ -17,6 +18,7 @@ export interface Handoff {
 export interface SteerExecution {
   lookup: {
     binding(id: string): CallBinding;
+    bashLimited(id: string): void;
     snapshot(binding: CallBinding): Snapshot;
     dispatch(): object | undefined;
     claimNestedBash(id: string): { binding: CallBinding; context: Prepared; parent: string } | undefined;
@@ -90,6 +92,7 @@ export function bindSteerTools(agent: AgentSession['agent'], { lookup, promote }
       const snapshot = name === 'codemode' ? lookup.snapshot(binding) : undefined;
       return {
         binding, snapshot,
+        bashLimited: () => lookup.bashLimited(id),
         // A raw stream cannot be recalled after a result handler redacts it.
         liveBashOutput: !runner.hasHandlers('tool_result'),
         // A script can outlive a withdrawal during its launch window. Check

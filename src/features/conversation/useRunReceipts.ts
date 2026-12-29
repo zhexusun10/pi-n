@@ -33,7 +33,8 @@ export function useRunReceipts(
   // Failed write-back also sets paused. Its Merger can run independently;
   // only an explicit retry_publication may release that barrier.
   const canAutoResume = (snapshot: Snapshot) =>
-    snapshot.paused && runCapabilities(snapshot)?.resume.allowed === true;
+    snapshot.paused && runCapabilities(snapshot)?.resume.allowed === true &&
+      (snapshot.planType !== "serial" || snapshot.workbench?.directRecovery?.action === "resume");
   const stillPaused = ({ decision, connection }: Pick<Retry, "decision" | "connection">) => {
     const view = snapshots.getView();
     return !connection.aborted && runNavigation.pendingId === null && !snapshots.isDeleted(decision.runId) &&

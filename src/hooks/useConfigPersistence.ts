@@ -2,7 +2,7 @@ import { useCallback, useRef } from "react";
 import { t } from "../i18n";
 import { applyModelConfig, updateRoleModelConfig } from "../modelConfig";
 import type { PublishRunReceipt } from "../features/conversation/application/runPublication";
-import type { ComposerModelPatch, ComposerScope } from "../services/composerCommands";
+import type { ComposerModelPatch, ComposerScope } from "../features/conversation/composerModels";
 import { conversationApi } from "../services/backend/conversation";
 import { runQueries } from "../services/backend/runs";
 import { settingsApi } from "../services/backend/settings";

@@ -64,9 +64,18 @@ function Fixture() {
     appendUser: (text: string, requestId: string) => setOutput(previous => previous + user(text, requestId)),
     settle: () => { setCursor(n => n + 1); setRunning(false); },
   };
-  const state: Snapshot = { ...emptySnapshot, ...runFixture("steer-run", cursor, running ? workerActivity : {}), config, phase: running ? "running" : "completed", approved: true,
-    deliveryFacts: fixtureDeliveries(events, running ? ["exec"] : []),
-    planType: graph ? "graph" : "serial", events, originalGoal: "Original task", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
+  // The mailbox audit addresses submissions by queue position. Direct
+  // also has a committed opening before those rows and their claims.
+  const journal = graph ? events : [
+    { type: "direct_opened", sequence: 1, timestamp: 0 },
+    ...events.map(event => ({ ...event, sequence: event.sequence + 1,
+      message_sequences: event.message_sequences?.map(sequence => sequence + 1) })),
+  ];
+  const state: Snapshot = { ...emptySnapshot, ...runFixture("steer-run", cursor + Number(!graph), {
+    ...(running && workerActivity), ...(!graph && { direct: "none" }),
+  }), config, phase: running ? "running" : "completed", ...(graph && { approved: true }),
+    deliveryFacts: fixtureDeliveries(journal, running ? ["exec"] : []),
+    planType: graph ? "graph" : "serial", events: journal, originalGoal: "Original task", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
     nodes: { task: { canResume: false, status: running ? "running" : "completed", revision: 1, head: null, instruction: "", error: null } },
     executions: [executionFixture({ id: "exec", node: "task", status: running ? "running" : "completed", revision: 1, attempt: 1,
       output: "", outputBytes: paged ? 100 : new TextEncoder().encode(output).length, startedAt: 1, completedAt: running ? null : 2, sessionId: "session", worktree: "/mock", before: "", after: "" })] };
@@ -106,7 +115,7 @@ function Fixture() {
           execution_id: "exec", request_id: options?.requestId, status: "queued" }]);
       return true;
     }}
-    config={config} active={running} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
+    config={config} locked={false} pendingRequest={false}
     nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />}</div></>;
 }
 createRoot(document.getElementById("root")!).render(<Fixture />);

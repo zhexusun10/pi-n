@@ -90,7 +90,7 @@ async function setupPage({ planType = "graph", running = false, twoRuns = false,
   const graph = { nodes: [{ id: "task", task: "Task" }], edges: [] };
   const lazyRun = runId => runFixture(runId, 1, running
     ? { live: true, active: true, activity: ["nodeRunning"] } : {});
-  const snapshot = { ...lazyRun("lazy-run"), config, planType, phase: running ? "running" : "completed", approved: true, paused: false,
+  const snapshot = { ...lazyRun("lazy-run"), config, planType, phase: running ? "running" : "completed", ...(planType === "graph" && { approved: true }), paused: false,
     originalGoal: "Load a conversation", graph, nodes: { task: { status: running ? "running" : "completed" } }, plan: null, executions: [], events: [], base: "", feedbackCounts: {} };
   const snapshots = { [snapshot.runId]: snapshot, ...(twoRuns ? {
     "other-run": { ...snapshot, ...lazyRun("other-run"), originalGoal: "Other conversation", graph },
@@ -163,7 +163,7 @@ async function setupComposerPicker(t) {
   const assetPath = `/${chunk.fileName}`;
   const requests = [];
   page.on("request", request => requests.push(new URL(request.url()).pathname));
-  const writes = () => requests.filter(path => /^\/api\/(save_config|composer_models|plan_goal|plan_goal_stream)$/.test(path));
+  const writes = () => requests.filter(path => /^\/api\/(save_config|composer_models|plan_goal|plan_goal_stream|start_direct)$/.test(path));
   await page.goto(origin, { waitUntil: "networkidle" });
   const draft = page.locator(".landing-screen textarea");
   const trigger = page.getByRole("button", { name: /Select model and thinking level: Alpha/ });
@@ -694,7 +694,9 @@ async function verifyTerminalRetry(name) {
   } finally { created.resolve(); await context.close(); }
 }
 
-test("a Home send previews during selection without admitting a Run and restores a refused draft", { timeout: 30000 }, async () => {
+for (const cancel of [false, true]) test(cancel
+  ? "Direct startup Stop during Home selection preserves the draft without an HTTP write"
+  : "a Home send previews during selection without admitting a Run and restores a refused draft", { timeout: 30000 }, async () => {
   const { context, page, errors } = await setupPage();
   const release = Promise.withResolvers();
   const select = Promise.withResolvers();
@@ -705,6 +707,7 @@ test("a Home send previews during selection without admitting a Run and restores
     if (route.request().postDataJSON().operation !== "select") return route.fallback();
     select.resolve();
     await release.promise;
+    if (cancel) return route.fallback();
     await route.fulfill({ status: 409, json: { errorInfo: {
       code: "SESSION_IN_USE", status: 409, message: "still in use", retryable: false,
     } } }).catch(() => {});
@@ -720,10 +723,25 @@ test("a Home send previews during selection without admitting a Run and restores
     await page.getByRole("status", { name: "Working…" }).waitFor();
     assert.equal(await page.locator('[data-run-id^="pending-"]').count(), 0);
     assert.equal(await page.locator(".pane-bottom-chat textarea").isDisabled(), true);
-    assert.equal(await page.locator(".prompt-box-stop-icon, .prompt-box-spin").count(), 0);
-    release.resolve();
-    await page.locator(".landing-delivery-warning").waitFor({ timeout: 5000 });
-    assert.ok(!requests.includes("/api/plan_goal_stream"));
+    const stop = page.getByRole("button", { name: "Click to interrupt execution", exact: true });
+    await stop.waitFor();
+    assert.equal(await page.locator(".prompt-box-stop-icon").count(), 1);
+    assert.equal(await page.locator(".prompt-box-spin").count(), 0);
+    if (cancel) {
+      await stop.click();
+      await input.waitFor();
+      const selected = page.waitForResponse(response => response.url().endsWith("/api/workbench_session") &&
+        response.request().postDataJSON().operation === "select");
+      release.resolve();
+      await selected;
+      await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.equal(await page.locator(".workbench").count(), 0);
+    } else {
+      release.resolve();
+      await page.locator(".landing-delivery-warning").waitFor({ timeout: 5000 });
+    }
+    assert.ok(!requests.includes("/api/control"));
+    assert.ok(!requests.includes("/api/plan_goal_stream") && !requests.includes("/api/start_direct"));
     assert.equal(await input.inputValue(), "preserve this draft");
     assert.deepEqual(errors, []);
   } finally { release.resolve(); await context.close(); }
@@ -753,7 +771,7 @@ for (const mode of ["Direct", "Compile"]) test(`${mode} keeps the Home bubble, W
     if (route.request().postDataJSON().operation === "select") await selection.promise;
     await route.fallback();
   });
-  await page.route("**/api/plan_goal_stream", async route => {
+  await page.route(mode === "Direct" ? "**/api/start_direct" : "**/api/plan_goal_stream", async route => {
     requests.push(route.request().postDataJSON());
     await submission.promise;
     await route.abort().catch(() => {});
@@ -779,7 +797,7 @@ for (const mode of ["Direct", "Compile"]) test(`${mode} keeps the Home bubble, W
     assert.equal(await mounted.evaluate(nodes => nodes.length === 5 && nodes.every(node => node.isConnected)), true);
     assert.equal(await bubble.count(), 1);
     assert.equal(await dots.count(), 3);
-    assert.deepEqual(requests.map(body => [body.mode, body.goal]), [[role, "Opening message"]]);
+    assert.deepEqual(requests.map(body => [body.mode, body.goal]), [[mode === "Direct" ? undefined : role, "Opening message"]]);
     assert.deepEqual(errors, []);
   } finally { selection.resolve(); submission.resolve(); await context.close(); }
 });
@@ -848,7 +866,7 @@ for (const switchProject of [false, true]) test(
   const selection = Promise.withResolvers();
   const writes = [];
   page.on("request", request => {
-    if (request.url().endsWith("/api/plan_goal_stream")) writes.push(request.postDataJSON());
+    if (/\/api\/(start_direct|plan_goal_stream)$/.test(request.url())) writes.push(request.postDataJSON());
   });
   await page.route("**/api/workbench_session", async route => {
     const body = route.request().postDataJSON();
@@ -891,7 +909,7 @@ test("a failed history read cannot give a new Home send the navigation spinner",
     await route.continue().catch(() => {});
   });
   await page.route("**/api/snapshot", route => route.fulfill({ status: 503, json: { error: "History unavailable" } }));
-  await page.route("**/api/plan_goal_stream", async route => {
+  await page.route("**/api/start_direct", async route => {
     await submit.promise;
     await route.abort().catch(() => {});
   });
@@ -901,7 +919,7 @@ test("a failed history read cannot give a new Home send the navigation spinner",
     await page.getByRole("alert").filter({ hasText: "History unavailable" }).waitFor();
     const input = page.locator(".landing-screen textarea");
     await input.fill("New message after navigation failed");
-    await Promise.all([page.waitForRequest("**/api/plan_goal_stream"), input.press("Enter")]);
+    await Promise.all([page.waitForRequest("**/api/start_direct"), input.press("Enter")]);
     await page.waitForTimeout(650);
     assert.equal(await page.locator(".workbench-module-loading").count(), 0);
     chunk.resolve();
@@ -959,7 +977,7 @@ test("a pending snapshot makes the retained conversation inert and failure resto
   const gate = new Promise(resolve => { release = resolve; });
   const mutations = [];
   page.on("request", request => {
-    if (/\/api\/(?:control|plan_goal_stream)$/.test(new URL(request.url()).pathname)) mutations.push(request.url());
+    if (/\/api\/(?:control|plan_goal_stream|start_direct)$/.test(new URL(request.url()).pathname)) mutations.push(request.url());
   });
   await page.route("**/api/snapshot", async route => {
     if (route.request().postDataJSON().runId !== "other-run") return route.fallback();
@@ -1101,7 +1119,7 @@ test("opening a running conversation keeps the loading composer disabled without
     const gate = new Promise(resolve => { release = resolve; });
     const mutations = [];
     page.on("request", request => {
-      if (/\/api\/(control|plan_goal_stream)$/.test(new URL(request.url()).pathname)) mutations.push(request.url());
+      if (/\/api\/(control|plan_goal_stream|start_direct)$/.test(new URL(request.url()).pathname)) mutations.push(request.url());
     });
     await page.route(`**/${workbenchChunk().fileName}`, async route => {
       await gate;

@@ -1808,7 +1808,13 @@ def answer(text):
     emit(type='message_end', message={'role':'assistant','content':[{'type':'text','text':text}]})
     emit(type='agent_settled')
 
-scenario = json.loads(sys.stdin.readline())['message']
+message = json.loads(sys.stdin.readline())['message']
+if message in ('graph', 'merger'):
+    scenario = message
+else:
+    frame = json.loads(message.removeprefix('\0pi-n-v1:'))
+    assert frame['kind'] == 'plannerTurn' and frame['turnId']
+    scenario = frame['text']
 emit(type='pi_n_bash_jobs', pending=2, waking=False)
 emit(type='pi_n_bash_jobs', pending=1, waking=False)
 answer('initial')
@@ -1869,9 +1875,15 @@ sys.stdin.read()
             "merger" => PiRole::Merger,
             _ => PiRole::Planner,
         };
+        let turn_id = uuid::Uuid::new_v4().to_string();
+        let task = if role == PiRole::Planner {
+            ExecutionInput::PlannerTurn { text: scenario, literal_slash: false, note: None, turn_id: &turn_id }
+        } else {
+            scenario.into()
+        };
         let result = run_pi_inner(PiRequest {
             role,
-            config: &config, cwd: temp.path(), task: scenario.into(),
+            config: &config, cwd: temp.path(), task,
             session_dir: &temp.path().join(&run), extension: None, tools: None,
             session_id: None, thinking: None, system_prompt: None, images: None,
             binding: ExecutionBinding {

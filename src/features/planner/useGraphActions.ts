@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useMemo, useRef } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { ownsStoppedDraft } from "../../lib/steerDelivery";
 import { ComposerDrafts } from "../../services/composerDrafts";
@@ -8,7 +8,6 @@ import type { graphApi } from "../../services/backend/graph";
 import { editableGraphDraft, type GraphDraft } from "../../services/snapshotOrdering";
 import type { GraphAction } from "../../services/runControls";
 import { captureGraphCommands, createGraphExecutor, type Approval, type GraphCommand } from "./application/graphCommands";
-import { createDirectApprovals } from "./application/directApprovals";
 import type { Graph, ManualNodeRequest, Snapshot } from "../../types";
 import type { RunForeground } from "../../hooks/useRunForeground";
 import type { RunContext } from "../conversation/application/runPublication";
@@ -17,13 +16,16 @@ import type { RepositoryAccess } from "../../hooks/useRepositoryStatus";
 import type { ConversationPort } from "../../services/conversationCommands";
 import type { PlannerSession } from "./usePlannerSession";
 
-type StopScope = Parameters<PlannerSession["handleInterrupt"]>;
+import type { RunInterrupt } from "../conversation/useRunInterrupt";
+
+type StopScope = Parameters<RunInterrupt>;
 
 type GraphDialog = "approval" | "editor";
 interface GraphInputs extends Pick<RunContext, "config" | "snapshots" | "index"> {
   dialog: GraphDialog | null;
-  foreground: Pick<RunForeground, "run" | "foregroundGeneration" | "busy" | "runNavigation" | "setError">;
-  repository: Pick<RepositoryAccess, "requireRepository" | "repositoryBlocked">;
+  interruptRun: RunInterrupt;
+  foreground: Pick<RunForeground, "run" | "foregroundGeneration" | "runNavigation" | "setError">;
+  repository: Pick<RepositoryAccess, "requireRepository">;
   receipts: Pick<RunReceipts, "publishRunReceipt">;
   conversation: Pick<ConversationPort, "control" | "recoverStopped">;
   commands: Pick<typeof graphApi, "saveGraph" | "updateUnstartedNodeTask" | "addManualNode">;
@@ -32,8 +34,8 @@ interface GraphInputs extends Pick<RunContext, "config" | "snapshots" | "index">
 
 export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts: ComposerDrafts, inputs: GraphInputs) {
   const { config, snapshots, conversation, commands, receipts, setModal } = inputs;
-  const { run, foregroundGeneration, busy, runNavigation, setError } = inputs.foreground;
-  const { requireRepository, repositoryBlocked } = inputs.repository;
+  const { run, foregroundGeneration, runNavigation, setError } = inputs.foreground;
+  const { requireRepository } = inputs.repository;
   const { publishRunReceipt } = receipts;
   const { routeType, selected, setSelected, setGoal, setRouteType } = planner;
   // Capture attempts and draft addresses from the click's render. The Stop
@@ -70,7 +72,7 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
   const connection = snapshots.connection;
   const decisions = useMemo(() => captureGraphCommands(state, routeType, selected, generation, config.repository, connection),
     [state, routeType, selected, generation, config.repository, connection]);
-  const { owner, direct } = decisions;
+  const { owner } = decisions;
   // A second click can arrive before busy renders, or while a confirmed
   // dialog is animating out. A new opening gets its own claim.
   const dialog = useMemo(() => ({ kind: inputs.dialog, claimed: false, owner }), [inputs.dialog, generation]);
@@ -91,13 +93,13 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
     recoverStopped, publishRunReceipt,
   });
 
-  const interruptOwned = useStableCallback(async (source: typeof owner, stop: PlannerSession["handleInterrupt"], scope: StopScope) => {
+  const interruptOwned = useStableCallback(async (source: typeof owner, stop: RunInterrupt, scope: StopScope) => {
     if (!current(source)) return;
     const stopped = await stop(...scope);
     if (stopped) recoverStopped(stopped, scope);
   });
-  const interrupt = useCallback((...scope: StopScope) => interruptOwned(owner, planner.handleInterrupt, scope),
-    [interruptOwned, owner, planner.handleInterrupt]);
+  const interrupt = useCallback((...scope: StopScope) => interruptOwned(owner, inputs.interruptRun, scope),
+    [interruptOwned, owner, inputs.interruptRun]);
 
   // Only this dialog can authorize a Compile approval. Direct dispatch never
   // goes through the dialog callback, even if the route changes while open.
@@ -181,23 +183,7 @@ export function useGraphActions(state: Snapshot, planner: PlannerSession, drafts
     return dispatch({ owner, action: "add_manual_node", send: () => commands.addManualNode(runId, request) });
   }, [owner, commands, dispatch]);
 
-  const [approvals] = useState(createDirectApprovals);
-  const status = useSyncExternalStore(approvals.subscribe, () => approvals.status(direct));
-  const pending = runNavigation.pendingId !== null;
-  const approveDirect = useStableCallback((command: Approval, retry: boolean) => {
-    if (!direct || direct.owner.runId !== command.owner.runId || direct.draftSequence !== command.draftSequence ||
-        busy || repositoryBlocked || pending || !current(command.owner)) return Promise.resolve(false);
-    return approvals.submit(command, retry, async () => (await execute(command)).status, () => {
-      const { runId } = command.owner;
-      return snapshots.isDeleted(runId) || !!snapshots.latest(runId)?.approved;
-    });
-  });
-  useEffect(() => {
-    if (direct && status === "ready" && !busy && !repositoryBlocked && !pending) void approveDirect(direct, false);
-  }, [direct, status, busy, repositoryBlocked, pending, approveDirect]);
-
   return {
-    retryDirectApproval: direct && status === "manual" ? () => approveDirect(direct, true) : undefined,
     openApproval, save, interrupt, control, addManualNode,
     updateUnstartedNodeTask,
   };

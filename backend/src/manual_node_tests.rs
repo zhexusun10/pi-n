@@ -176,7 +176,7 @@ fn manual_node_draft_validates_atomically_and_replays() {
     runtime
         .add_manual_node(request(Some("up"), Some("target"), false))
         .unwrap();
-    assert!(!runtime.state.approved);
+    assert!(!runtime.state.approved());
     assert_eq!(runtime.state.phase, "awaiting_approval");
     assert_eq!(runtime.state.nodes["new"].status, "waiting");
     assert!(!runtime
@@ -342,7 +342,7 @@ fn manual_node_after_review_awaits_approval_without_resetting_completed_work() {
     let mut add = request(Some("up"), Some("target"), false);
     add.confirmed_completed = confirmed(&runtime, &["target", "child"]);
     runtime.add_manual_node(add).unwrap();
-    assert!(!runtime.state.approved);
+    assert!(!runtime.state.approved());
     assert_eq!(runtime.state.phase, "awaiting_approval");
     assert_eq!(runtime.state.nodes["keep"].status, "completed");
     assert_eq!(runtime.state.nodes["keep"].head, keep_head);
@@ -351,7 +351,7 @@ fn manual_node_after_review_awaits_approval_without_resetting_completed_work() {
     assert_eq!(runtime.state.nodes["child"].status, "dirty");
     assert_eq!(runtime.state.nodes["new"].status, "waiting");
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert!(!replay.approved);
+    assert!(!replay.approved());
     assert_eq!(replay.nodes["keep"].head, keep_head);
     assert_eq!(replay.nodes["target"].status, "dirty");
 }

@@ -35,14 +35,17 @@ function Fixture() {
       ? [{ kind: "workspace_prepare", nodes: ["task"] }] : [];
   const status = finalizing ? "running" : completed ? "completed" : "failed";
   const retryPlanner = planner && !params.has("private");
-  const state: WireSnapshot = { ...emptySnapshot, ...runFixture("resume-run", 9, finalizing ? workerActivity :
+  const state: WireSnapshot = { ...emptySnapshot, ...runFixture("resume-run", 9, {
+    ...(!graph && { direct: !finalizing && !completed ? "resume" : "none" }),
+    ...(finalizing ? workerActivity :
     completed ? { turnOutcome: { status: "completed", sequence: 9 } } : {
       canResume: !planner, canContinuePlanner: retryPlanner, turnOutcome: { status: "failed", sequence: 9 },
       allow: retryPlanner ? ["continuePlanner"] : mode === "graph" ? ["resume"] : [],
-    }), config,
-    events: [{ type: finalizing ? "started" : completed ? "finished" : planner ? "planning_failed" : "failed",
+    }),
+  }), config,
+    events: [...(graph ? [] : [{ type: "direct_opened", sequence: 1, timestamp: 1 }]), { type: finalizing ? "started" : completed ? "finished" : planner ? "planning_failed" : "failed",
       sequence: 9, timestamp: 2, execution_id: planner ? undefined : "exec" }],
-    phase: finalizing ? "running" : completed ? "completed" : "needs_attention", approved: true,
+    phase: finalizing ? "running" : completed ? "completed" : "needs_attention", ...(graph && { approved: true }),
     planType: graph ? "graph" : "serial", originalGoal: "Original task", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
     ...(planner ? { planningId: "failed-planner", planning: { planningId: "failed-planner", runId: "resume-run", planType: "graph", status: "failed", error: "failed",
       roles: {}, totalPlanningDuration: 0, modelDuration: 0,
@@ -54,6 +57,7 @@ function Fixture() {
   if (duringWriteback) {
     state.phase = "publishing";
     Object.assign(state, runFixture(state.runId, 10, { live: true, active: true, activity: ["publishing"] }));
+    state.workbench.publication = "publishing";
     state.canResume = false;
     state.nodes.task.canResume = params.get("writeback") === "disjoint";
     state.graph.nodes[0].isolatedWorkspace = true;
@@ -77,6 +81,7 @@ function Fixture() {
       sequence: 10, timestamp: 2, execution_id: "merger-execution" }];
     state.phase = publicationMerger ? (mergerRunning ? "merging" : publicationFailed ? "publication_failed" : "completed")
       : mergerRunning ? "running" : paused ? "paused" : "needs_attention";
+    state.workbench.publication = publicationFailed ? "failed" : publicationMerger && mergerRunning ? "merging" : undefined;
     state.paused = paused;
     state.canResume = nodeMerger && !mergerRunning;
     state.nodes.task.status = nodeMerger ? "blocked" : "completed";
@@ -87,6 +92,7 @@ function Fixture() {
       state.nodes.sibling = { status: "completed", canResume: false, revision: 1, head: null, instruction: "", error: null };
     }
     state.mergers = [{ ...state.executions[0], id: "merger-execution", node: publicationMerger ? "merger" : "merge:task",
+      composer: mergerRunning ? "steer" : mergerStatus === "failed" ? "continue" : "read_only",
       status: mergerStatus, sessionId: "merger-session", completedAt: mergerRunning ? null : 2 }];
     if (writer) {
       state.batchHandoff = { recoveryExecutionIds: [], consumers: [] };
@@ -113,8 +119,7 @@ function Fixture() {
       onSendMessage={text => { setCalls(previous => [...previous, `send:${text}`]); return true; }}
       onContinuePlanner={() => setCalls(previous => [...previous, "resume_planner"])}
       onControl={(action, extra) => setCalls(previous => [...previous, extra?.node ? `${action}:${extra.node}` : action])}
-      config={config} active={finalizing || mergerRunning || !!writer || duringWriteback} locked={false} pendingRequest={false}
-      publishing={duringWriteback || (publicationMerger && mergerRunning)} publicationFailed={publicationMerger && mergerStatus === "failed"}
+      config={config} locked={false} pendingRequest={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} /></div></>;
 }
 createRoot(document.getElementById("root")!).render(<Fixture />);

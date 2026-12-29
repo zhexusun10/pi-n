@@ -147,7 +147,7 @@ export function createPlanningRecovery(service: PlanningRecoverySource, publish:
     capture: (repository?: string): Scope => ({ repository, generation }),
     current,
     async restore(scope: Scope, snapshot?: Snapshot) {
-      if (!current(scope) || !scope.repository) return;
+      if (!current(scope) || !scope.repository || snapshot?.planType === "serial") return;
       const ticket = ++request;
       try {
         const summaries = await service.listPlannings(scope.repository);

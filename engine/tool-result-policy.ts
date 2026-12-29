@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { toolTruncation, withToolTruncation } from './contracts/tool-truncation.ts';
 import type { AgentSession, AgentToolResult } from './pi-compat.ts';
 import type { CallBinding } from './tool-call-identity.ts';
 import { resultPhase, runToolResult } from './tool-scope.ts';
@@ -103,7 +104,7 @@ function setScriptOutputRange(details: Record<string, unknown>, content: Result[
 function editedDetails(message: ToolMessage, replacement: ToolMessage, custom: boolean): ToolMessage['details'] {
   const { details } = message;
   const toolName = custom ? undefined : message.toolName;
-  const reserved = (key: string) => /^piN[A-Z]/.test(key) || key === 'truncation' || key === 'displayTruncated' ||
+  const reserved = (key: string) => /^piN[A-Z]/.test(key) || key === 'displayTruncated' ||
     ((message.toolName === 'bash' || message.toolName === 'codemode') && key === 'backgroundStatus') ||
     ((toolName === 'bash' || toolName === 'codemode') &&
       ['jobId', 'fullOutputPath', 'fullOutputError'].includes(key)) ||
@@ -111,13 +112,17 @@ function editedDetails(message: ToolMessage, replacement: ToolMessage, custom: b
     (toolName === 'codemode' && key === 'calls') ||
     (toolName === 'edit' && ['diff', 'patch', 'firstChangedLine'].includes(key));
   try {
-    const next = replacement.details === undefined ? undefined : JSON.parse(JSON.stringify(replacement.details));
+    let next = replacement.details === undefined ? undefined : JSON.parse(JSON.stringify(replacement.details));
     const facts = details && typeof details === 'object' && !Array.isArray(details)
       ? Object.entries(details).filter(([key]) => reserved(key)) : [];
-    if (!next || typeof next !== 'object' || Array.isArray(next)) return facts.length ? Object.fromEntries(facts) : next;
-    for (const key of Object.keys(next)) if (reserved(key)) delete next[key];
-    for (const [key, value] of facts) next[key] = value;
-    return next;
+    if (next && typeof next === 'object' && !Array.isArray(next)) {
+      for (const key of Object.keys(next)) if (reserved(key)) delete next[key];
+      for (const [key, value] of facts) next[key] = value;
+    } else if (facts.length) {
+      next = Object.fromEntries(facts);
+    }
+    // Both inputs are JSON snapshots; the only field inserted is a boolean.
+    return withToolTruncation(next, toolTruncation(details)) as ToolMessage['details'];
   } catch {
     // Invalid late metadata cannot abort serialization or undo a valid body edit.
     return details;
@@ -162,7 +167,11 @@ export function hasEditedBody(message: ToolMessage) {
   return editedBodies.has(message.content);
 }
 
-export function bindToolResults(session: AgentSession, applies: () => boolean) {
+export function bindToolResults(session: AgentSession, applies: () => boolean, owner: (id: string) => CallBinding) {
+  // On a deadline Pi throws away the result details, but the last Bash
+  // update still carries the native tail flag. Keep only the bit, scoped
+  // to this reply's binding and exact descendant, never the output itself.
+  const limited = new WeakMap<CallBinding, Set<string>>();
   const { agent, extensionRunner: runner } = session;
   const registry = runner.getModelRegistry();
   const after = agent.afterToolCall;
@@ -259,6 +268,13 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
         forwarded: settledFailures.has(context.result.content), aborted: !!signal?.aborted,
         replacement: scope.replacement ?? replacements.has(toolCall.name),
       });
+      if (toolCall.name === 'bash' && !scope.binding) {
+        const clipped = limited.get(owner(toolCall.id))?.delete(toolCall.id);
+        if (clipped && isError && context.result.isError === undefined &&
+            !execution.replacement && execution.truncated === undefined) {
+          execution = { ...execution, truncated: true };
+        }
+      }
       if (toolCall.name === 'codemode' && !execution.replacement) {
         const { content, details } = context.result;
         if (content[0]?.type === 'text' && Array.isArray((details as { calls?: unknown })?.calls)) {
@@ -306,6 +322,12 @@ export function bindToolResults(session: AgentSession, applies: () => boolean) {
   agent.afterToolCall = complete;
   return {
     promote,
+    bashLimited(id: string) {
+      const key = owner(id);
+      let ids = limited.get(key);
+      if (!ids) limited.set(key, ids = new Set());
+      ids.add(id);
+    },
     replaced: (name: string) => replacements.has(name),
     nested(name: string, parent: string): After {
       const scope = { parent, replacement: isReplacement(name) };

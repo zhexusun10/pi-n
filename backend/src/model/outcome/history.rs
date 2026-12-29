@@ -157,7 +157,13 @@ impl TurnHistory {
             }
             PlannerReviewStarted { .. } => self.stop_during_review = false,
             StopRequested => self.stop_during_review = true,
-            PlanningStarted { .. } | Approved { .. } | DraftEdited { .. }
+            // Imported replies are history. The next real dispatch may
+            // publish a new answer, but this prefix never notifies.
+            ConversationBranched { .. } => {
+                self.reply = None;
+                self.delivered = false;
+            }
+            DirectOpened { .. } | PlanningStarted { .. } | Approved { .. } | DraftEdited { .. }
             | NodeTaskUpdated { .. } => self.reset(),
             Finished { execution_id, .. } | MergerFinished { execution_id, .. }
             | Failed { execution_id: Some(execution_id), .. }

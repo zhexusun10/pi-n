@@ -105,6 +105,7 @@ mod tests {
 
     fn steer(execution: &str, node: &str, instruction: &str) -> EventKind {
         EventKind::Steered {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
             execution_id: execution.into(),
             node: node.into(),
             instruction: instruction.into(),
@@ -115,6 +116,7 @@ mod tests {
 
     fn planner_steer(id: &str, instruction: &str) -> EventKind {
         EventKind::PlannerSteerSubmitted {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
             receipt_in_metadata: true,
             planning_id: "plan".into(),
             request_id: id.into(),

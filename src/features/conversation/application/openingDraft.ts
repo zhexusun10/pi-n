@@ -1,10 +1,10 @@
-import type { PlanningDisposition } from "../../../lib/plannerAdmission";
+import type { OpeningDisposition } from "../../../lib/openingDisposition";
 import { ComposerDrafts, revokePreview } from "../../../services/composerDrafts";
 import { landingDraftKey, type LandingGoal } from "../../../services/landingDraft";
 
 /** Claim before dispatch, not at completion. Another home composer can accept
  * a fresh draft while this request is in flight. Only restore into empty slots. */
-export function claimPlannerDraft(drafts: ComposerDrafts, repository: string, landing: LandingGoal, carry?: ComposerDrafts) {
+export function claimOpeningDraft(drafts: ComposerDrafts, repository: string, landing: LandingGoal, carry?: ComposerDrafts) {
   const key = landingDraftKey(repository);
   const claim = landing.claim(repository);
   const text = claim.text;
@@ -35,7 +35,7 @@ export function claimPlannerDraft(drafts: ComposerDrafts, repository: string, la
   return {
     // Only the composer transfer, not a transport receipt, owns these files.
     transferred() { transferred = true; },
-    settle(outcome: PlanningDisposition, fallback?: string) {
+    settle(outcome: OpeningDisposition, fallback?: string) {
       try {
         if (carry) {
           // Even an accepted plugin call can lose its Run projection. Never

@@ -1,36 +1,23 @@
-import type { ChatMessage, Config, FileAttachment, ImageAttachment, PlanMode } from "../../../types";
+import type { OpeningOptions } from "../../conversation/application/openingLifecycle";
+import type { ChatMessage, Config } from "../../../types";
 import type { Decision } from "../../../lib/runCapabilities";
 import type { WorkbenchSessionRef } from "../../../services/apiContract.generated";
-import { ownsOpening, type WorkbenchOpening } from "../../conversation/application/workbenchRefs";
+import { ownsOpening } from "../../conversation/application/workbenchRefs";
 import type { ApiRequest } from "../../../services/apiTypes";
 
 // The caller chooses an owner when the user acts. A later view or graph
 // projection cannot turn a new conversation into a revision or vice versa.
 export type PlannerTarget =
-  | { kind: "new"; mode: PlanMode; workbench?: WorkbenchSessionRef }
+  | { kind: "new"; mode: "graph"; workbench?: WorkbenchSessionRef }
   | { kind: "revision"; runId: string }
   | { kind: "continue"; runId: string; planningId: string }
   | { kind: "replacement"; runId: string; editSequence: number };
-
-export interface PlannerStartOptions {
-  commandInstance?: string;
-  sentAt?: number;
-  fromHome?: boolean;
-  onRunStarted?: () => void;
-  requestId?: string;
-  opening?: WorkbenchOpening;
-  literalSlash?: boolean;
-  displayText?: string;
-  rawText?: string;
-  files?: Array<File | FileAttachment>;
-  images?: ImageAttachment[];
-}
 
 export interface PlannerLaunch {
   goal: string;
   target: PlannerTarget;
   source?: Decision;
-  options: PlannerStartOptions;
+  options: OpeningOptions;
   editedMessage?: ChatMessage;
 }
 
@@ -38,11 +25,12 @@ export type StartPlanner = (launch: PlannerLaunch) => { accepted: boolean; compl
 
 /** A continuation reopens a retained turn and a replacement claims a saved
  * edit. Neither may post the images in a local preview a second time. */
-export function plannerRequest({ goal, target, options }: PlannerLaunch, config: Config): ApiRequest<"plan_goal_stream"> & { mode: PlanMode } {
+export function plannerRequest({ goal, target, options }: PlannerLaunch, config: Config): ApiRequest<"plan_goal_stream"> & { mode: "graph" } {
   const base = { goal: goal.trim(), config };
   const input = { images: options.images, literalSlash: options.literalSlash };
   switch (target.kind) {
     case "new": {
+      if (target.mode !== "graph") throw new Error("Expected Compile opening");
       if (options.opening && !ownsOpening(target.workbench, options.opening)) {
         throw new Error("Opening belongs to another workbench session");
       }

@@ -409,6 +409,26 @@ pub(super) fn hot_count(service: &Arc<Service>) -> usize {
         .map_or(0, |hot| hot.recent.lock().unwrap().len())
 }
 
+/// Retire only the exact unpublished owner while it is still fenced by
+/// Runtime. A failed COMMIT acknowledgement can hide an already durable
+/// opening, so the next lookup must replay instead of trusting an empty child.
+pub(super) fn discard_opening(service: &Arc<Service>, runtime: &mut Runtime, owner: &str) {
+    if owner.is_empty() || runtime.state.run_id != owner || !runtime.state.events.is_empty()
+        || service.driving.load(std::sync::atomic::Ordering::Acquire)
+        || service.planning.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return;
+    }
+    if let Err(error) = runtime.replace_state(Default::default()) {
+        eprintln!("Cannot release provisional Run {owner}: {error}");
+        return;
+    }
+    if let Some(pins) = known_context(service).and_then(|registry| registry.hot.upgrade()) {
+        let mut recent = pins.recent.lock().unwrap_or_else(|error| error.into_inner());
+        recent.retain(|(id, child)| id != owner || !Arc::ptr_eq(child, service));
+    }
+}
+
 pub(super) fn invalidate_service_cache(root: &Path, id: Option<&str>) {
     let registry = directory()
         .lock()
@@ -474,6 +494,25 @@ pub(super) fn service_for_run(
     run_id: &str,
     create: bool,
 ) -> ApiResult<Arc<Service>> {
+    lookup_run_service(primary, run_id, create, |_| Ok(()))
+}
+
+/// Existing services decide under their Runtime lock. A cold lookup must
+/// validate immutable selectors before opening a recovering Runtime.
+pub(super) fn checked_run_service(
+    primary: &Arc<Service>,
+    run_id: &str,
+    check: impl FnOnce(&crate::store::Store) -> ApiResult<()>,
+) -> ApiResult<Arc<Service>> {
+    lookup_run_service(primary, run_id, false, check)
+}
+
+fn lookup_run_service(
+    primary: &Arc<Service>,
+    run_id: &str,
+    create: bool,
+    check: impl FnOnce(&crate::store::Store) -> ApiResult<()>,
+) -> ApiResult<Arc<Service>> {
     let registry = lookup_context(primary).map_err(ApiError::internal)?;
     let root = &registry.root;
     if run_id.is_empty() {
@@ -516,6 +555,9 @@ pub(super) fn service_for_run(
     let exists = exists()?;
     if !exists && (!create || deleted()?) {
         return Err(ApiError::run_not_found());
+    }
+    if exists {
+        check(&reader)?;
     }
     let app = registry
         .app

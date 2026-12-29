@@ -17,6 +17,11 @@ impl Driver<'_> {
             {
                 return Ok(true);
             }
+            // Direct settles with its writer. It owns no private workspace,
+            // source publication or post-delivery Planner review.
+            if runtime.state.is_direct() {
+                return Ok(false);
+            }
             if runtime.batch_workspaces() && runtime.state.phase == RunPhase::Completed {
                 if let Err(error) = runtime.defer_cleanup_worktrees() {
                     eprintln!("Cannot retire completed batch workspaces: {error}");

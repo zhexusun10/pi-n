@@ -7,21 +7,11 @@ fn ambient_mixed_hook_can_review_the_turn_it_requested_without_reentry() {
     let project = tempfile::tempdir().unwrap();
     let repo = project.path().to_str().unwrap();
     let mut rt = Runtime::open(&root).unwrap();
-    rt.create_with_goal(
+    rt.open_direct_fixture(
         "work".into(),
-        Graph {
-            nodes: vec![Node {
-                id: "task".into(),
-                task: "work".into(),
-                isolated_workspace: None,
-            }],
-            edges: vec![],
-        },
         serde_json::from_value(json!({"repository":repo,"model":"test/model"})).unwrap(),
-    )
-    .unwrap();
-    rt.set_route("serial").unwrap();
-    rt.approve().unwrap();
+        None,
+    ).unwrap();
     let run = rt.state.run_id.clone();
     let service = Arc::new(Service {
         runtime: Mutex::new(rt),

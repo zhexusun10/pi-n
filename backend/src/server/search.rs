@@ -735,6 +735,7 @@ fn load_run_search_data(
     };
 
     let mut first_prompt_ts: Option<u64> = None;
+    let mut entry = crate::store::EntryCheck::default();
     let mut deliveries = DeliveryIndex::default();
     let mut branch = ConversationBranch::default();
     let mut imports = Vec::new();
@@ -751,6 +752,9 @@ fn load_run_search_data(
             return Ok(None);
         };
 
+        if entry.observe(&kind).is_err() {
+            return Ok(None);
+        }
         if !deliveries.push(sequence, &kind) {
             continue;
         }
@@ -764,7 +768,7 @@ fn load_run_search_data(
 
         let live_input = matches!(event.kind, EventKind::Steered { .. });
         match event.kind {
-            EventKind::PlanningStarted { .. } | EventKind::Created { .. } => {
+            EventKind::DirectOpened { .. } | EventKind::PlanningStarted { .. } | EventKind::Created { .. } => {
                 first_prompt_ts.get_or_insert(timestamp);
             }
             EventKind::PlannerSteerSubmitted { instruction, .. } => {
@@ -801,7 +805,7 @@ fn load_run_search_data(
                 candidates.push(RawUserCandidate::node(sequence, node, instruction, timestamp));
             }
             EventKind::ConversationEdited { target, instruction, first_turn, .. } => {
-                if !first_turn || state.plan_type.as_deref() != Some("serial") {
+                if !first_turn || !state.is_direct() {
                     candidates.push(RawUserCandidate::node(sequence, target, instruction, timestamp));
                 }
             }
@@ -809,7 +813,7 @@ fn load_run_search_data(
         }
     }
 
-    let is_serial = state.plan_type.as_deref() == Some("serial");
+    let is_serial = state.is_direct();
 
     let ConversationBranch { planner: planner_branch, executions: execution_branch } = branch;
 

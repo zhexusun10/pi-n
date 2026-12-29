@@ -1,12 +1,11 @@
 //! Parse transport data once. Routing, preflight and admission use the same
 //! target. Only the driver can construct an automatic review.
 use super::*;
-use crate::api_contract::{PlannerRequest, WorkbenchSessionRef, WorkbenchTurn};
+use crate::api_contract::{PlannerRequest, WorkbenchTurn};
 use serde_json::Value;
 
 pub(in crate::server) enum TurnTarget {
     New {
-        mode: &'static str,
         workbench: Option<WorkbenchTurn>,
     },
     Revision(String),
@@ -32,13 +31,6 @@ pub(in crate::server) enum TurnTarget {
 impl TurnTarget {
     pub(in crate::server) fn run_id(&self) -> Option<&str> {
         self.revision().map(|(run, _)| run)
-    }
-
-    pub(in crate::server) fn mode(&self) -> &'static str {
-        match self {
-            Self::New { mode, .. } => mode,
-            _ => "graph",
-        }
     }
 
     pub(super) fn continuation(&self) -> Option<&str> {
@@ -96,12 +88,6 @@ pub(in crate::server) struct Callbacks<'a> {
     pub preview: Option<GraphPreviewCallback>,
 }
 
-pub(super) fn bounded_config(mut config: Config) -> Config {
-    config.max_feedback = config.max_feedback.min(MAX_FEEDBACK);
-    config.max_parallel = config.max_parallel.min(MAX_GRAPH_NODE_WORKERS);
-    config
-}
-
 impl TryFrom<PlannerRequest> for TurnRequest {
     type Error = String;
 
@@ -121,29 +107,22 @@ impl TryFrom<PlannerRequest> for TurnRequest {
             edit_sequence,
             literal_slash,
         } = input;
-        let workbench = match (workbench_session_id, session_binding, opening_ticket) {
-            (None, None, None) => None,
-            (Some(workbench_session_id), Some(session_binding), opening_ticket)
-                if mode.is_some()
-                    && commands::input::workbench_id(&workbench_session_id)
-                    && commands::input::canonical_uuid(&session_binding)
-                    && opening_ticket.as_deref().is_none_or(commands::input::canonical_uuid) =>
-                Some(WorkbenchTurn {
-                    session: WorkbenchSessionRef { workbench_session_id, session_binding },
-                    opening_ticket,
-                }),
-            _ => return Err("Expected a bound workbench session and mode for a first turn".into()),
-        };
-        let mode = resolve_plan_mode(mode.as_deref())?;
+        if mode.as_deref().is_some_and(|mode| mode != "graph") {
+            return Err("Planner requests require graph mode".into());
+        }
+        let workbench = opening::workbench(workbench_session_id, session_binding, opening_ticket)?;
+        if workbench.is_some() && mode.is_none() {
+            return Err("Expected an explicit Compile mode for a workbench turn".into());
+        }
         let target = match (
             revision_run_id,
             continue_planning_id,
             edit_sequence,
             workbench,
         ) {
-            (None, None, None, workbench) => TurnTarget::New { mode, workbench },
+            (None, None, None, workbench) => TurnTarget::New { workbench },
             (Some(run), continuation, edit, None)
-                if mode == "graph" && is_valid_planning_id(&run) =>
+                if is_valid_planning_id(&run) =>
             {
                 match (continuation, edit) {
                     (Some(planning), None)
@@ -189,7 +168,7 @@ impl TurnRequest {
     ) -> Result<Self, String> {
         let target = match (mode, revision) {
             ("graph", Some(run)) if is_valid_planning_id(&run) => TurnTarget::Revision(run),
-            ("graph" | "serial", None) => TurnTarget::New { mode, workbench: None },
+            ("graph", None) => TurnTarget::New { workbench: None },
             _ => return Err("Select exactly one Planner target and use graph mode for revisions".into()),
         };
         Self::for_target(goal, config, images, true, target)
@@ -207,7 +186,7 @@ impl TurnRequest {
         Ok(Self {
             literal_slash: literal_slash && goal.starts_with('/'),
             goal,
-            config: bounded_config(config),
+            config: opening::bounded_config(config),
             images,
             target,
         })
@@ -276,9 +255,10 @@ mod tests {
         let message = |goal: &str, mode, run: Option<&str>| TurnRequest::literal_message(
             goal.into(), config(), None, mode, run.map(str::to_owned),
         );
-        let direct = message("/build", "serial", None).unwrap();
-        assert!(direct.literal_slash);
-        assert!(matches!(direct.target, TurnTarget::New { workbench: None, .. }));
+        assert!(message("/build", "serial", None).is_err());
+        let opening = message("/build", "graph", None).unwrap();
+        assert!(opening.literal_slash);
+        assert!(matches!(opening.target, TurnTarget::New { workbench: None }));
         let revision = message("more", "graph", Some("run")).unwrap();
         assert!(!revision.literal_slash);
         assert_eq!(revision.target.run_id(), Some("run"));
@@ -297,7 +277,7 @@ mod tests {
             if let Some(ticket) = opening { selectors["openingTicket"] = json!(ticket); }
             let wire = input(selectors.clone());
             let request = TurnRequest::decode(&wire).unwrap();
-            let TurnTarget::New { workbench: Some(target), mode: "graph" } = request.target else {
+            let TurnTarget::New { workbench: Some(target) } = request.target else {
                 panic!("missing workbench target");
             };
             assert_eq!(target.session.workbench_session_id, id);
@@ -341,6 +321,7 @@ mod tests {
     fn planner_targets_can_never_fall_back_to_an_opening_or_conflict() {
         for selectors in [
             json!({"mode":"other"}),
+            json!({"mode":"serial"}),
             json!({"revision_run_id":"r"}),
             json!({"editSequnce":4}),
             json!({"revisionRunId":null}),

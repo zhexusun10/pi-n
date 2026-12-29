@@ -303,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_isolates_unstamped_and_foreign_schemas_within_v1() {
+    fn startup_isolates_unstamped_and_foreign_schemas_within_current_format() {
         for change in [
             "ALTER TABLE transcript_format DROP COLUMN schema_id; DROP TABLE settings;",
             "ALTER TABLE transcript_format DROP COLUMN schema_id;",
@@ -318,7 +318,7 @@ mod tests {
             drop(original);
             let db = Connection::open(&path).unwrap();
             db.execute_batch(change).unwrap();
-            assert_eq!(db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
+            assert_eq!(db.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0)).unwrap(), store::FORMAT_VERSION);
             drop(db);
             let before = fs::read(&path).unwrap();
             assert!(store::Store::open(&path).err().unwrap().contains("schema_id"));
@@ -366,7 +366,7 @@ mod tests {
 
     #[test]
     fn startup_preserves_incompatible_data_and_reuses_its_new_store() {
-        for version in [0, store::FORMAT_VERSION, 999] {
+        for version in [0, store::FORMAT_VERSION, store::FORMAT_VERSION + 1, 999] {
             let temp = TempDir::new().unwrap();
             let root = temp.path().canonicalize().unwrap();
             let before = unsupported(&root, version);

@@ -14,7 +14,11 @@ pub(super) fn create(
     mode: Option<String>,
     receipt: Option<&mut api_transport::ReceiptGuard>,
 ) -> ApiResult<Snapshot> {
-    let mode = resolve_plan_mode(mode.as_deref()).map_err(ApiError::invalid)?;
+    let mode = match mode.as_deref() {
+        None | Some("serial") => "serial",
+        Some("graph") => "graph",
+        Some(_) => return Err(ApiError::invalid("Unknown conversation fork mode")),
+    };
     let construction = construction_gate(service)?;
     let _construction = construction
         .try_read()
@@ -51,18 +55,10 @@ fn import_admitted(
         .try_read()
         .map_err(|_| "Project removal in progress; retry the operation")?;
     let cwd = crate::runtime::resolve_repository(root, &config)?;
-    // Keep the source project and model choices, but honor current Compile
-    // permissions and isolation settings, not a possibly stale Direct snapshot.
+    // Only a Compile destination reads Planner and scheduling preferences.
     if planner {
-        if let Some(saved) = runtime.store.settings()? {
-            config = Config {
-                repository: config.repository,
-                model: config.model,
-                thinking_level: config.thinking_level,
-                role_models: config.role_models,
-                ..saved.config
-            };
-        }
+        config = runtime.store.settings()?.map(|saved| saved.config)
+            .unwrap_or_default().with_direct_selection(&config);
     }
     config.environment = None;
     let mut goal = state.original_goal.clone();
@@ -138,19 +134,12 @@ fn import_admitted(
     fs::create_dir_all(&sessions).map_err(|e| e.to_string())?;
     fs::create_dir(&directory).map_err(|e| e.to_string())?;
     let fork_id = fork.run_id.clone();
+    let mut preserve = false;
     let result = (|| {
         let rebind = |text: &mut String| {
             crate::attachment_inputs::fork_mentions(root, &state.run_id, &fork.run_id, text)
         };
         rebind(&mut goal)?;
-        let mut graph = Graph::default();
-        if !planner {
-            graph.nodes.push(Node {
-                isolated_workspace: None,
-                id: "task".into(),
-                task: goal.clone(),
-            });
-        }
         let direct_session = (!planner).then(|| Uuid::new_v4().to_string());
         let history = prefix.save(
             root,
@@ -165,29 +154,32 @@ fn import_admitted(
         )?;
         let bytes = history.output.len();
         let writer = runtime.app.writer()?;
-        crate::attachment_inputs::adopt_for_run(
-            root,
-            &writer,
-            &fork.run_id,
-            &[&goal],
-        )?;
-        let mut events = vec![
-            EventKind::Created {
+        let mut events = if planner {
+            crate::attachment_inputs::adopt_for_run(root, &writer, &fork.run_id, &[&goal])?;
+            let mut events = vec![
+                EventKind::Created {
+                    goal,
+                    graph: Graph::default(),
+                    config,
+                    planning_id: None,
+                    planning: None,
+                },
+                EventKind::WorkspaceIsolationSelected { isolated: false },
+            ];
+            if !cfg!(feature = "fixture") {
+                events.push(EventKind::EnvironmentPolicyRequested);
+            }
+            events.push(EventKind::Routed { plan_type: "graph".into(), images: history.images });
+            events
+        } else {
+            vec![EventKind::DirectOpened {
                 goal,
-                graph,
-                config,
-                planning_id: None,
-                planning: None,
-            },
-            EventKind::WorkspaceIsolationSelected { isolated: false },
-        ];
-        if planner && !cfg!(feature = "fixture") {
-            events.push(EventKind::EnvironmentPolicyRequested);
-        }
-        events.push(EventKind::Routed {
-            plan_type: mode.into(),
-            images: history.images,
-        });
+                config: config.into(),
+                images: history.images,
+                literal_slash: false,
+                origin: crate::model::DirectOrigin::Imported,
+            }]
+        };
         // For Compile, the prefix is read-only history, not a worker or a
         // Planner attempt. The user's next message starts the first turn.
         if let Some(session_id) = direct_session {
@@ -211,9 +203,6 @@ fn import_admitted(
                 metrics: None,
                 pid: None,
             };
-            events.push(EventKind::Approved {
-                base: String::new(),
-            });
             events.push(EventKind::Started {
                 execution,
                 message_sequences: Some(vec![]),
@@ -246,21 +235,25 @@ fn import_admitted(
         }
         // One atomic import, not a live dispatch: do not replay tool side effects,
         // baseline captures, notifications or Ambient Hook delivery for old turns.
+        let commit = |receipt: Option<&crate::store::CommandReceipt>| {
+            let result = writer.commit_command(&mut fork, events, |_| {}, crate::store::CommitOptions {
+                receipt, ..Default::default()
+            });
+            // An uncertain COMMIT may already own these files.
+            preserve = !matches!(result, Err(crate::store::CommitError::RolledBack(_)));
+            result.map(|_| ()).map_err(ApiError::from)
+        };
         if let Some(guard) = receipt {
-            guard.commit_snapshot(root, &state.run_id, &fork_id, |receipt| {
-                writer.commit_command(&mut fork, events, |_| {}, crate::store::CommitOptions {
-                    receipt: Some(receipt), ..Default::default()
-                }).map(|_| ()).map_err(ApiError::internal)
-            })?;
+            guard.commit_snapshot(root, &state.run_id, &fork_id, |receipt| commit(Some(receipt)))?;
         } else {
-            writer.commit_events(&mut fork, events, |_| {})?;
+            commit(None)?;
         }
         // The usual Created observer is intentionally skipped above. Sample
         // the new conversation's Fast default once, after the import commits.
         crate::pi_extensions::initialize_run_speed(&fork.run_id);
         Ok(fork)
     })();
-    if result.is_err() {
+    if result.is_err() && !preserve {
         let _ = fs::remove_dir_all(directory);
         for bucket in [
             crate::attachment_inputs::BUCKET,

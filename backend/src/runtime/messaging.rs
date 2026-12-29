@@ -207,39 +207,6 @@ impl Runtime {
         Ok(events)
     }
 
-    /// Record a turn addressed to a completed node without changing its result
-    /// or scheduling another execution. The finished Pi process cannot be steered.
-    pub fn message_completed_node(
-        &mut self,
-        node: &str,
-        instruction: &str,
-        images: Option<Vec<ImageAttachment>>,
-    ) -> Result<(), String> {
-        let event = self.completed_node_message(node, instruction, images)?;
-        self.emit(event)
-    }
-
-    pub(crate) fn completed_node_message(
-        &self, node: &str, instruction: &str, images: Option<Vec<ImageAttachment>>,
-    ) -> Result<EventKind, String> {
-        if !self.state.approved
-            || self.state.nodes.get(node).map(|n| n.status.as_str()) != Some("completed")
-        {
-            return Err("Select a completed node to message".into());
-        }
-        if !has_message_content(instruction, images.as_deref()) {
-            return Err("Enter a message for the node".into());
-        }
-        Ok(EventKind::NodeMessaged {
-            node: node.into(),
-            instruction: instruction.trim().into(),
-            images,
-            queued: false,
-            literal_slash: false,
-            request_id: None,
-        })
-    }
-
     /// Waiting/invalidated nodes already have scheduled work. Add input without
     /// turning it into a continuation of stale files or waking a paused Run.
     pub(crate) fn queue_waiting_node_message(
@@ -247,26 +214,27 @@ impl Runtime {
         node: &str,
         instruction: &str,
         images: Option<Vec<ImageAttachment>>,
-        request_id: Option<String>,
-        literal_slash: bool,
+        request: Option<(String, InputIdentity)>,
     ) -> Result<bool, String> {
         self.check_opening_recovery(node, true)?;
         let state = self.state.nodes.get(node).ok_or("Select a node")?;
         if !matches!(state.status.as_str(), "waiting" | "dirty" | "blocked") {
             return Ok(false);
         }
-        if !self.state.approved {
+        if !self.state.execution_admitted() {
             return Err("Approve the graph before updating a node".into());
         }
         if !has_message_content(instruction, images.as_deref()) {
             return Err("Enter an instruction for the node".into());
         }
+        let (request_id, identity) = request.unzip();
         self.emit(EventKind::NodeMessaged {
+            literal_slash: identity.as_ref().is_some_and(|receipt| receipt.literal_slash),
+            identity,
             node: node.into(),
             instruction: instruction.trim().into(),
             images,
             queued: true,
-            literal_slash,
             request_id,
         })?;
         Ok(true)
@@ -282,7 +250,7 @@ impl Runtime {
         instruction: &str,
         images: Option<Vec<ImageAttachment>>,
     ) -> Result<(), String> {
-        self.intervene_with_request_id(node, instruction, images, None, false)
+        self.intervene_with_request_id(node, instruction, images, None)
     }
 
     pub(crate) fn intervene_with_request_id(
@@ -290,16 +258,15 @@ impl Runtime {
         node: &str,
         instruction: &str,
         images: Option<Vec<ImageAttachment>>,
-        request_id: Option<String>,
-        literal_slash: bool,
+        request: Option<(String, InputIdentity)>,
     ) -> Result<(), String> {
         if !has_message_content(instruction, images.as_deref()) {
             return Err("Enter an instruction for the node".into());
         }
-        if self.queue_waiting_node_message(node, instruction, images.clone(), request_id.clone(), literal_slash)? {
+        if self.queue_waiting_node_message(node, instruction, images.clone(), request.clone())? {
             return Ok(());
         }
-        let events = self.intervention_events(node, instruction, images, request_id, literal_slash, None)?;
+        let events = self.intervention_events(node, instruction, images, request, None)?;
         self.emit_outputs(events)
     }
 
@@ -308,7 +275,7 @@ impl Runtime {
     #[cfg(not(feature = "fixture"))]
     pub(crate) fn admit_prepared_call(
         &mut self, node: &str, instruction: &str, images: Option<Vec<ImageAttachment>>,
-        request: String, literal_slash: bool, reservation: &mut Option<engine::idle::SavedReservation>,
+        request: String, identity: InputIdentity, reservation: &mut Option<engine::idle::SavedReservation>,
     ) -> Result<(), String> {
         self.check_opening_recovery(node, true)?;
         let session = reservation.as_ref().and_then(|held| held.prepared_session())
@@ -324,7 +291,7 @@ impl Runtime {
             return Err("The node is not ready for a prepared Pi input".into());
         }
         let receipt = self.before_prepared_call(writer)?;
-        let mut events = self.intervention_events(node, instruction, images, Some(request), literal_slash, Some(session.into()))?;
+        let mut events = self.intervention_events(node, instruction, images, Some((request, identity)), Some(session.into()))?;
         if let Some(receipt) = receipt { events.insert(0, receipt); }
         let mut admitted = None;
         let transfer = || {
@@ -339,7 +306,7 @@ impl Runtime {
 
     fn intervention_events(
         &self, node: &str, instruction: &str, images: Option<Vec<ImageAttachment>>,
-        request_id: Option<String>, literal_slash: bool, prepared_session: Option<String>,
+        request: Option<(String, InputIdentity)>, prepared_session: Option<String>,
     ) -> Result<Vec<EventKind>, String> {
         if !self.state.executions.iter().any(|execution| {
             execution.node == node && (execution.after.is_some() || execution.status == "failed")
@@ -348,14 +315,16 @@ impl Runtime {
         }
         let standalone = self.validate_node_turn(node, NodeUpdate::Followup)? == TurnIntent::Standalone;
         let mut events: Vec<_> = self.failed_node_models_event(Some(&[node.to_string()])).into_iter().collect();
+        let (request_id, identity) = request.unzip();
         events.push(EventKind::Invalidated {
+            literal_slash: identity.as_ref().is_some_and(|receipt| receipt.literal_slash),
+            identity,
             replaces_sequence: None,
             prepared_session,
             nodes: vec![node.into()],
             target: node.into(),
             instruction: instruction.trim().into(),
             human: true,
-            literal_slash,
             request_id,
             images,
             workspace: None,
@@ -390,6 +359,7 @@ impl Runtime {
             return Err(changed.into());
         }
         Ok(EventKind::Invalidated {
+            identity: None,
             nodes: vec![node.into()],
             target: node.into(),
             replaces_sequence: Some(sequence),
@@ -460,7 +430,7 @@ impl Runtime {
         {
             return Err("This node shares publication inputs or has no retained private workspace; wait for delivery or retry failed publication".into());
         }
-        if !self.state.approved {
+        if !self.state.execution_admitted() {
             return Err("Approve the graph before updating a node".into());
         }
         if !self.state.nodes.contains_key(node) {

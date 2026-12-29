@@ -152,9 +152,10 @@ function alignPublicationReaders(layers: string[][], edges: readonly GraphEdge[]
 }
 
 /** A saved Run owns its display capability; existing feedback edges remain visible. */
-export function graphFeedbackEnabled(state: Pick<Snapshot, "graph" | "config">, draftEnabled = false): boolean {
+export function graphFeedbackEnabled(state: Pick<Snapshot, "graph" | "config" | "planType">, draftEnabled = false): boolean {
+  if (state.planType === "serial") return false;
   return state.graph.edges.some(edge => edge.feedback)
-    || (state.config ? (state.config.feedbackEnabled ?? false) : draftEnabled);
+    || (state.config ? ("feedbackEnabled" in state.config && state.config.feedbackEnabled === true) : draftEnabled);
 }
 
 function cardTiming(attempts: Snapshot["executions"]) {

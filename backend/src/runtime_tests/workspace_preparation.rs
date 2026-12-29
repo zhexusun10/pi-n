@@ -151,7 +151,7 @@ fn approval_captures_planner_files_before_allocating_graph_workspaces() {
         // A planner-authored single 'task' stays a graph after event replay.
         let id = runtime.state.run_id.clone();
         let replay = runtime.store.load(&id).unwrap();
-        assert_eq!(replay.plan_type.as_deref(), Some("graph"));
+        assert_eq!(replay.plan_type(), Some("graph"));
         assert_eq!(
             crate::snapshot_view::snapshot_metadata(&replay).unwrap()["planType"],
             "graph"
@@ -164,9 +164,8 @@ fn approval_captures_planner_files_before_allocating_graph_workspaces() {
 
 #[test]
 fn explicit_serial_route_still_uses_source() {
-    let (_temp, source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let (_temp, source, mut runtime) = setup_direct(true);
+    assert!(runtime.state.execution_admitted() && !runtime.state.approved());
     let job = runtime.jobs().unwrap().remove(0);
     assert_eq!(Path::new(&job.execution.worktree), source);
 }
@@ -179,7 +178,7 @@ fn moved_binding_blocks_approval_without_migrating_or_snapshotting() {
     fs::rename(&source, &moved).unwrap();
     let before = workspace::git(&moved, &["rev-parse", "HEAD"]).unwrap();
     assert!(runtime.approve().unwrap_err().contains("项目绑定已失效"));
-    assert!(!runtime.state.approved);
+    assert!(!runtime.state.approved());
     assert!(runtime.state.executions.is_empty());
     assert_eq!(
         workspace::git(&moved, &["rev-parse", "HEAD"]).unwrap(),
@@ -285,10 +284,9 @@ fn first_graph_dispatch_materializes_once() {
 
 #[test]
 fn serial_run_never_materializes_a_plain_directory() {
-    let (_temp, source, mut runtime) = setup(false, single());
+    let (_temp, source, mut runtime) = setup_direct(false);
     workspace::remove_shadow_repo(&source).unwrap();
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    assert!(runtime.state.execution_admitted() && !runtime.state.approved());
     assert_eq!(runtime.state.base, "");
     let job = runtime.jobs().unwrap().remove(0);
     assert_eq!(Path::new(&job.execution.worktree), source);

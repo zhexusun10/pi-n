@@ -13,17 +13,36 @@ fn image(name: &str) -> ImageAttachment {
     }
 }
 
-fn routed(name: &str) -> EventKind {
-    EventKind::Routed {
-        plan_type: "serial".into(),
+fn opening(name: &str) -> EventKind {
+    EventKind::DirectOpened {
+        goal: String::new(),
+        config: crate::model::DirectConfig::default(),
+        origin: crate::model::DirectOrigin::HomePrompt,
+        literal_slash: false,
         images: Some(vec![image(name)]),
+    }
+}
+
+fn followup(name: &str) -> EventKind {
+    EventKind::Invalidated {
+        identity: None,
+        nodes: vec!["task".into()],
+        target: "task".into(),
+        literal_slash: false,
+        instruction: String::new(),
+        human: true,
+        replaces_sequence: None,
+        prepared_session: None,
+        request_id: None,
+        images: Some(vec![image(name)]),
+        workspace: None,
+        source_direct: true,
     }
 }
 
 fn state(id: &str) -> Snapshot {
     Snapshot {
         run_id: id.into(),
-        nodes: [("task".into(), Default::default())].into_iter().collect(),
         ..Default::default()
     }
 }
@@ -41,17 +60,10 @@ fn events_and_checkpoints_share_bytes_without_changing_replay_or_image_metadata(
     let path = dir.path().join("events.sqlite");
     let mut store = Store::open(&path).unwrap();
     let mut live = state("a");
-    store.append(&mut live, EventKind::Created {
-        goal: "test".into(),
-        graph: crate::model::Graph {
-            nodes: vec![crate::model::Node { id: "task".into(), task: "test".into(), isolated_workspace: None }],
-            edges: vec![],
-        },
-        config: crate::model::Config::default(),
-        planning_id: None,
-        planning: None,
-    }).unwrap();
-    store.append(&mut live, routed("first")).unwrap();
+    store.append(&mut live, opening("first")).unwrap();
+    assert!(live.execution_admitted() && !live.approved());
+    assert_eq!(live.direct_origin(), Some(crate::model::DirectOrigin::HomePrompt));
+    assert!(live.opening_claim("task").is_some());
     let mut inline = image("small");
     inline.data = "piNImageBlob".into();
     store
@@ -90,6 +102,14 @@ fn events_and_checkpoints_share_bytes_without_changing_replay_or_image_metadata(
         )
         .unwrap();
     store.save_checkpoint(&live, true);
+    store.check_replay_cuts(&live, |cut, replay| {
+        assert_eq!(replay.entry, live.entry, "checkpoint cut {cut}");
+        assert_eq!(replay.phase, live.phase, "checkpoint cut {cut}");
+        assert_eq!(replay.nodes["task"].instruction_images, live.nodes["task"].instruction_images);
+        assert_eq!(replay.turn_input("attempt").unwrap().turn_id, live.turn_input("attempt").unwrap().turn_id);
+        assert!(replay.opening_claim("task").is_some());
+        assert!(replay.planning.is_none() && replay.planning_id.is_none());
+    });
     assert_eq!(count(&store), 1);
     // The inline limit applies to an image, not to the combined Run metadata.
     let leaked: bool = store.connection.query_row(
@@ -141,13 +161,27 @@ fn events_and_checkpoints_share_bytes_without_changing_replay_or_image_metadata(
 fn retention_replays_both_sides_of_a_checkpoint_without_hydrating_blobs() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let mut live = state("retention");
-    store.append(&mut live, routed("prefix")).unwrap();
+    // Git snapshots and feedback are Compile-only evidence. Bind the
+    // attachment to a pending human turn and replace it after the cut.
+    store.append(&mut live, EventKind::Created {
+        goal: "work".into(),
+        graph: crate::model::direct_graph("work"),
+        config: crate::model::Config::default(),
+        planning_id: None,
+        planning: None,
+    }).unwrap();
+    store.append(&mut live, EventKind::Approved { base: String::new() }).unwrap();
+    store.append(&mut live, followup("prefix")).unwrap();
+    let first = live.event_cursor();
     store.append(&mut live, EventKind::SourceSnapshotted { head: "before".into() }).unwrap();
     store.append(&mut live, EventKind::FeedbackResolved {
         execution_id: "sender".into(), disposition: "applied".into(),
     }).unwrap();
     store.save_checkpoint(&live, false);
-    store.append(&mut live, routed("suffix")).unwrap();
+    let mut replacement = followup("suffix");
+    let EventKind::Invalidated { replaces_sequence, .. } = &mut replacement else { unreachable!() };
+    *replaces_sequence = Some(first);
+    store.append(&mut live, replacement).unwrap();
     store.append(&mut live, EventKind::SourceSnapshotted { head: "after".into() }).unwrap();
     let reads = || crate::store::ACCESS_COUNTS.with_borrow(|counts| counts.image_reads);
     let before = reads();
@@ -172,12 +206,12 @@ fn image_writes_roll_back_and_corruption_never_borrows_another_runs_data() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let mut a = state("a");
     store.connection.execute_batch("CREATE TEMP TRIGGER fail BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'rollback'); END;").unwrap();
-    assert!(store.append(&mut a, routed("first")).is_err());
+    assert!(store.append(&mut a, opening("first")).is_err());
     assert_eq!(count(&store), 0);
     assert!(a.events.is_empty());
     store.connection.execute_batch("DROP TRIGGER fail").unwrap();
-    store.append(&mut a, routed("first")).unwrap();
-    store.append(&mut state("b"), routed("other")).unwrap();
+    store.append(&mut a, opening("first")).unwrap();
+    store.append(&mut state("b"), opening("other")).unwrap();
     assert_eq!(count(&store), 2);
     let revision = || store.run_history_revision("a").unwrap().unwrap();
     let before = revision();
@@ -188,7 +222,7 @@ fn image_writes_roll_back_and_corruption_never_borrows_another_runs_data() {
     assert!(store.load("a").is_err());
     let changed = revision();
     assert!(changed != before, "cached replay must recheck modified image data");
-    assert!(store.append(&mut a, routed("again")).is_err());
+    assert!(store.append(&mut a, followup("again")).is_err());
     assert_eq!(a.events.len(), 1);
     store
         .connection
@@ -200,7 +234,7 @@ fn image_writes_roll_back_and_corruption_never_borrows_another_runs_data() {
     store.delete_run("b").unwrap();
     assert!(revision() == removed, "normal Run deletion must not evict unrelated histories");
     assert_eq!(count(&store), 0);
-    store.append(&mut state("c"), routed("third")).unwrap();
+    store.append(&mut state("c"), opening("third")).unwrap();
     store.clear().unwrap();
     assert_eq!(count(&store), 0);
 }
@@ -214,11 +248,11 @@ fn database_without_image_storage_is_rejected_without_rewriting_events() {
         .connection
         .execute_batch("DROP TABLE event_images")
         .unwrap();
-    let original = serde_json::to_string(&routed("legacy")).unwrap();
+    let original = serde_json::to_string(&opening("legacy")).unwrap();
     store
         .connection
         .execute(
-            "INSERT INTO events(run_id,timestamp,payload,kind) VALUES('a',1,?1,'routed')",
+            "INSERT INTO events(run_id,timestamp,payload,kind) VALUES('a',1,?1,'direct_opened')",
             [&original],
         )
         .unwrap();

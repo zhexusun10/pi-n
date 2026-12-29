@@ -194,19 +194,27 @@ fn a_stalled_saved_command_cannot_hold_runtime_or_authorize_a_stale_writer() {
     use std::time::Duration;
     for action in ["catalog", "execute", "intervene"] {
         let (_temp, repo, primary, ids) = workspace_deletion_fixture();
-        let run = &ids[0];
-        let target = service_for_run(&primary, run, false).unwrap();
         let direct = action == "intervene";
+        let id = Uuid::new_v4().to_string();
+        let run = if direct { &id } else { &ids[0] };
+        let target = service_for_run(&primary, run, direct).unwrap();
         if direct {
             let mut runtime = target.runtime.lock().unwrap();
-            let mut state = runtime.state.clone();
-            state.plan_type = Some("serial".into());
-            state.nodes.insert("task".into(), NodeState { status: "completed".into(), ..Default::default() });
-            state.executions.push(serde_json::from_value(serde_json::json!({
-                "id":Uuid::new_v4(), "node":"task", "sessionId":run, "status":"completed",
-                "revision":1, "attempt":1, "startedAt":1, "worktree":repo, "before":"", "after":"done"
-            })).unwrap());
-            runtime.replace_state(state).unwrap();
+            let config = serde_json::from_value(serde_json::json!({
+                "repository":repo,"model":"test/model"
+            })).unwrap();
+            runtime.open_direct_fixture("test".into(), config, None).unwrap();
+            let execution_id = Uuid::new_v4().to_string();
+            let execution = serde_json::from_value(serde_json::json!({
+                "id":execution_id, "node":"task", "sessionId":run, "status":"running",
+                "revision":1, "attempt":1, "startedAt":1, "worktree":repo, "before":""
+            })).unwrap();
+            runtime.emit_outputs(vec![
+                EventKind::Started { execution, message_sequences: None, fresh_restart: false },
+                EventKind::Finished { execution_id, head: String::new(), output: String::new(),
+                    output_bytes: 0, metrics: None },
+                EventKind::Settled,
+            ]).unwrap();
         }
         let (request, responsive) = crate::engine::idle::tests::during_cancel(run, &repo, direct, |instance| {
             let body = serde_json::json!({"operation":action, "repository":repo, "mode":"graph",
@@ -342,10 +350,7 @@ fn workspace_deletion_removes_interrupted_cold_history_without_writing_recovery_
     {
         let runtime = primary.runtime.lock().unwrap();
         let mut state = Snapshot { run_id: run.clone(), ..Default::default() };
-        let graph = serde_json::from_value(serde_json::json!({
-            "nodes":[{"id":"task", "task":"test"}], "edges":[]
-        })).unwrap();
-        let config = serde_json::from_value(serde_json::json!({
+        let config: Config = serde_json::from_value(serde_json::json!({
             "repository": source, "model":"test/model", "maxParallel":1
         })).unwrap();
         let execution = serde_json::from_value(serde_json::json!({
@@ -353,9 +358,10 @@ fn workspace_deletion_removes_interrupted_cold_history_without_writing_recovery_
             "startedAt":1, "worktree":"", "before":"", "status":"running"
         })).unwrap();
         for event in [
-            EventKind::Created { goal: String::new(), graph, config, planning_id: None, planning: None },
-            EventKind::Routed { plan_type: "serial".into(), images: None },
-            EventKind::Approved { base: "base".into() },
+            EventKind::DirectOpened {
+                goal: "test".into(), config: config.into(), images: None,
+                literal_slash: false, origin: crate::model::DirectOrigin::Standalone,
+            },
             EventKind::Started { execution, message_sequences: None, fresh_restart: false },
         ] {
             runtime.store.append(&mut state, event).unwrap();
@@ -654,8 +660,7 @@ fn active_service_guards_defer_shadow_gc() {
     primary.driving.store(false, Ordering::SeqCst);
     {
         let mut runtime = primary.runtime.lock().unwrap();
-        runtime.state.plan_type = Some("graph".into());
-        runtime.state.phase = "completed".into();
+        runtime.state.lifecycle = crate::model::RunState::fixture("completed", true);
         // While runtime lock is held, `service_is_active_graph_or_planning`
         // must conservatively treat the service as active.
         assert!(service_is_active_graph_or_planning(&primary));

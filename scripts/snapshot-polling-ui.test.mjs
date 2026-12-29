@@ -12,7 +12,7 @@ const baseline = [{ sequence: 1, timestamp: 1, type: "created" }];
 const pollingRun = (runId, phase, cursor = 1) => ({
   ...runFixture(runId, cursor, phase === "running" ? { active: true, live: true, scheduling: true }
     : phase === "completed" ? { turnOutcome: completed(1) } : {}),
-  phase,
+  planType: "graph", approved: true, phase,
 });
 function fixture(name, handle, ...options) {
   return mount(name, async (route, command, body) => {
@@ -88,7 +88,7 @@ test("one unavailable Run cannot starve other polls, and a stale poll cannot ove
       return true;
     }
     const make = goal => ({ ...pollingRun(body.runId, "running"), config: { repository: "/a" },
-      title: goal, graph: { nodes: [], edges: [] }, events: baseline, nodes: {}, executions: [], approved: false });
+      title: goal, graph: { nodes: [], edges: [] }, events: baseline, nodes: {}, executions: [] });
     if (body.runId === "background") backgroundRequests += 1;
     const request = body.runId === "view" ? ++viewedRequests : 0;
     // An action may immediately supersede the blocked read. A newer reply

@@ -38,7 +38,7 @@ try {
     ...emptySnapshot,
     graph: example,
     config,
-    runId: "run-123",
+    runId: "run-123", planType: "graph", approved: false,
     phase: "awaiting_approval",
     plan: {
       executionBatches: [["api_spec"], ["frontend", "backend"], ["qa_review"]],
@@ -48,15 +48,15 @@ try {
   };
   const mergerState = {
     ...state,
-    approved: true,
+    approved: true, phase: "needs_attention",
     originalGoal: "merge", graph: { nodes: [{ id: "join", task: "Join results" }], edges: [] },
     nodes: { join: { status: "blocked", revision: 1, head: null, instruction: "", error: "conflict" } },
     mergers: [{ id: "merger-1", node: "merge:join", revision: 1, attempt: 1, sessionId: "merger-1",
-      worktree: "/worktrees/join", before: "base", after: null, status: "completed", output: "", startedAt: 1, completedAt: 2 }],
+      worktree: "/worktrees/join", before: "base", after: null, status: "completed", composer: "read_only", output: "", startedAt: 1, completedAt: 2 }],
   };
   const failedMergerState = {
     ...mergerState,
-    mergers: [{ ...mergerState.mergers[0], id: "merger-failed", status: "failed" }],
+    mergers: [{ ...mergerState.mergers[0], id: "merger-failed", composer: "continue", status: "failed" }],
   };
   const publicationMergerState = {
     ...mergerState,
@@ -65,7 +65,7 @@ try {
   };
   const runningMergerState = {
     ...mergerState,
-    mergers: [{ ...mergerState.mergers[0], id: "merger-running", status: "running", completedAt: null }],
+    mergers: [{ ...mergerState.mergers[0], id: "merger-running", composer: "steer", status: "running", completedAt: null }],
   };
   const cases = [
     ["layout/Sidebar", "Sidebar", { projects: [], activeRepo: "", runs: [], currentRunId: "", runIndicators: {}, onSelectProject: noop, onOpenProject: noop, onRemoveProject: noop, onLoadRun: noop, onDeleteRun: noop, onNewConversation: noop, onOpenSettings: noop }],

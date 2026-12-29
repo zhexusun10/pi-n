@@ -17,6 +17,16 @@ export function requireExecutionDelivery<T extends { execution_id?: unknown; req
   }
 }
 
+/** Queued input is claimed by a subsequent Started event. Require the
+ * same positive evidence for snapshots, deltas and standalone histories. */
+export function requireQueuedInput(event: { queued?: unknown; node?: unknown; instruction?: unknown; images?: unknown }) {
+  if (!Object.hasOwn(event, "queued") || event.queued !== true ||
+      typeof event.node !== "string" || !event.node || typeof event.instruction !== "string" ||
+      (!event.instruction && !(Array.isArray(event.images) && event.images.length))) {
+    throw new Error("Invalid queued node input");
+  }
+}
+
 export function requestKey(owner: string, request: string) {
   return JSON.stringify([owner, request]);
 }

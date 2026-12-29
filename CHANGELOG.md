@@ -13,6 +13,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Compile state-machine tests interleave worker callbacks, user controls, retries and restarts, checking live state against full and checkpoint replay after every step.
+- Run storage and checkpoints retain version 1 during development. The schema fingerprint distinguishes incompatible layouts within V1.
+- Direct starts through `start_direct`. The first message, ordered images, workspace selection and receipt commit together before a worker starts. Compile retains manual and automatic approval, including single-node graphs.
+- `npm run test:direct` exercises [Direct admission and recovery](docs/architecture/runtime.md#replay-and-admission) with SQLite faults, a local model, Pi and a browser.
+- Direct conversations store only the project and worker model choices. Approval, feedback, review and workspace isolation remain Compile settings.
 - First-turn regression tests inject SQLite failures, interrupt Planner streams and check for duplicate submissions against a local test provider.
 - The Compile Planner now loads `.pi/mcp.json` from trusted projects.
 - ACP and A2A now share worker execution without sharing wire output. Compile reports graph progress and usage. ACP remembers the selected mode, reuses idle Compile workers, and forwards authorized client MCP servers only to the Planner.
@@ -62,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Workbench
 
+- The backend now supplies graph status labels, pending-work indicators, composer modes and sidebar activity. The workbench keeps its existing display rules, including read-only completed Merger conversations.
 - Direct keeps one standby process with a smaller V8 young generation and prioritizes refilling the empty slot over queued background imports. Cancelled or foreground-claimed starts do not consume that priority. Home also replaces a dead or outdated spare without waiting for the first turn. On Windows, source prewarms skip automatic V8 disk-cache writes without changing explicit caches, private runtime seeds or baseline verification.
 - Home shows the opening message and the existing Working… indicator while Direct or Compile prepares the session. As the title fades line by line, the conversation rises into view and the opening bubble grows from its lower-right corner. The same conversation stays mounted through startup. A refused selection returns to the original draft. A failed history read no longer leaves a navigation spinner on the next Home send.
 - Subsequent messages, including Steer and Queue, fade and grow gently from the lower-right corner. Working… stays aligned, and moving a queued message into the transcript does not replay its entrance.
@@ -105,6 +111,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- Removed the history-only `message_node` control action. The workbench continues to use `intervene` for follow-ups and queued input.
 - The mandatory Compile checklist, its Planner instructions, tool and workbench card.
 - Batch-based workspace isolation and the separate switch for the Planner’s standard `write` and `edit` tools.
 - Extension command dispatch through `/api/provider_auth`. That endpoint remains available for provider and account operations.
@@ -112,7 +119,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Continuing an Agent no longer flashes the Send arrow before Stop. Expired Home sessions offer a restart icon instead of a banner and keep the draft. Light-theme error text uses the existing strong error red.
+- Desktop startup distinguishes process exits, readiness timeouts and pipe read failures. Diagnostic text in stderr cannot change the retry policy.
+- Tool cards use the tool's truncation flag in live output and history. Printed warnings and short display previews do not count as truncation. Code Mode and MCP still report a cut when saving the full text fails. Bash retains the flag on timeout, even when a result filter replaces the output. Restoring the flag does not restore discarded preview text.
+- Compile rejects positional arrays in Graph IR and unknown or null Planner edit fields instead of silently accepting unintended workspace or edge settings. Planner file-based revisions reject missing or malformed node-removal protection instead of falling back to stale settings.
+- Direct Stop targets the observed dispatch or execution. Follow-ups reject replaced branches, and retries reject a reused request ID with different input or delivery intent. Recovery distinguishes a missing Pi host from an unverified one and never resends a plugin title as user input.
+- Continuing an Agent no longer flashes the Send arrow before Stop. Home session expiry leaves the composer and draft unchanged, without a banner or refresh button. Light-theme error text uses the existing strong error red.
 - Fixed two Rust borrow errors in Planner dispatch and session receipt validation that blocked `npm run dev`.
 - Stop recovery now retries a truncated response with the same request ID. A late receipt cannot restore a draft for a different execution or a revised node, even before its next execution starts.
 - Direct, Planner and node conversations now use the same server decisions for message status and queue controls. Loading a different transcript page no longer changes which messages can be recalled. Incomplete or stale delivery updates trigger a fresh snapshot instead of retaining old queue controls.
@@ -121,11 +132,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A post-publication Merger follow-up accepts a symlink or Windows junction to its own source project. Redirected private slots remain invalid.
 - Resolving a separate node conflict no longer hides a failed Compile write-back or loses its failure sequence after restart.
 - Planner `read_graph` now previews which nodes a reviewer edit will restore, distinguishing active repairs, work already delivered and private results still awaiting write-back.
+- Compile checks each reviewer’s saved verdict before applying a batch or stopping related workers. Conflicting evidence leaves the batch pending, including after restart.
 - Withdrawing Compile feedback before repair starts now keeps queued questions without sending stale recheck instructions. An unchanged follow-up on another branch no longer forces a completed join to rerun.
 - A failed node Merger can no longer resume after another block replaces its conflict, even if the retry never reached dispatch.
 - Manually resolving a Compile workspace conflict no longer restarts downstream nodes or discards their independent failures. Dependents rerun only if the repaired task changes their input.
 - Compile now checks edits to a node’s opening task against the same text requirement as new graphs and refreshes plan warnings on edit and replay. Direct still accepts image-only openings.
 - ACP and A2A Compile keep the failure type of a failed node even when another branch finishes successfully later.
+- Editing a sent message while following the latest reply keeps Working and session details pinned instead of sliding them down when the old reply disappears.
 - Opening a sent message for editing keeps the bubble outline in place and no longer scrolls the conversation when the top of the message is out of view. Confirming an edit in Direct or a graph node no longer flashes the bubble by replaying its entrance animation.
 - Pausing or halting Compile now releases unused private workspace reservations before waiting for other workers. Failed preflight starts and worker panics no longer leave stale ownership records.
 - Direct no longer counts a checked-out writer against the idle limit or closes extra sessions during concurrent cleanup. A waiting command cannot use a removed writer, even if the same session is reopened.

@@ -164,7 +164,7 @@ fn after_review_graph_edits_preserve_results_until_inputs_change() {
         // The old attempt was superseded, not started on the new directive.
         rt.update_unstarted_node_task("first", "updated input", "adjusted input").unwrap();
         let mut replay = rt.store.load(&rt.state.run_id).unwrap();
-        assert!(!replay.approved);
+        assert!(!replay.approved());
         assert_eq!(replay.nodes["first"].status, "dirty");
         assert!(replay.superseded_execution_ids.contains(&first.execution.id));
         assert_eq!(replay.graph.nodes[0].task, "adjusted input");
@@ -456,7 +456,7 @@ fn continuation(auto: bool, followup_first: bool) {
     fs::write(repo.join("release-review"), "go").unwrap();
     if !auto {
         let pending = wait(&service, |s| s.phase == "awaiting_approval");
-        assert!(!pending.approved);
+        assert!(!pending.approved());
         assert_eq!(pending.nodes["first"].status, "completed");
         assert_eq!(pending.executions.len(), 1);
         assert_eq!(snapshot_metadata(&pending).unwrap()["turnOutcome"]["status"], "awaiting_approval");
@@ -581,7 +581,7 @@ fn post_task_review_notifies_for_the_gate_committed_after_an_approval_change() {
     let replay = runtime.store.load(&live.run_id).unwrap();
     for state in [&runtime.state, &replay] {
         assert!(state.config.as_ref().unwrap().auto_approve);
-        assert!(!state.approved);
+        assert!(!state.approved());
         assert_eq!(state.executions.len(), 1);
         let view = snapshot_metadata(state).unwrap();
         let outcome = &view["turnOutcome"];
@@ -1057,7 +1057,7 @@ fn post_task_review_approval_survives_repeated_continuation() {
     assert_eq!(result.phase, "awaiting_approval");
     let runtime = service.runtime.lock().unwrap();
     let replay = runtime.store.load(&run).unwrap();
-    assert!(!replay.approved);
+    assert!(!replay.approved());
     assert_eq!(replay.nodes["first"].status, "completed");
     assert_eq!(replay.nodes["second"].status, "waiting");
     assert_eq!(replay.executions.len(), 1);
@@ -1073,7 +1073,7 @@ fn post_task_review_uses_current_auto_approval_default_for_invalid_settings() {
     wait_for_driver_exit(&service);
     let runtime = service.runtime.lock().unwrap();
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert_eq!(replay.approved, Config::default().auto_approve);
+    assert_eq!(replay.approved(), Config::default().auto_approve);
     assert_eq!(replay.nodes["first"].status, "completed");
     assert_eq!(replay.nodes["second"].status, "completed");
     assert!(repo.join("second.txt").exists());
@@ -1421,7 +1421,7 @@ emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'tex
             .is_some_and(|graph| graph.nodes.len() == 1)
     });
     assert_eq!(live.phase, "planning");
-    assert!(!live.approved);
+    assert!(!live.approved());
     assert!(!live.has_live_work());
     assert!(
         live.graph.nodes.is_empty(),
@@ -1586,7 +1586,7 @@ fn an_interrupted_review_does_not_change_a_followup_or_create_a_resume_action() 
 }
 
 #[test]
-fn post_task_review_passive_message_preserves_delivery_and_draft_across_replay() {
+fn post_task_review_rejected_input_and_rename_preserve_delivery_and_draft_across_replay() {
     for verified in [false, true] {
         let (_temp, repo, service) = setup(true, true);
         if !verified {
@@ -1599,22 +1599,35 @@ fn post_task_review_passive_message_preserves_delivery_and_draft_across_replay()
         let original = snapshot_metadata(&before).unwrap();
         assert_eq!(before.phase, "completed");
         assert_eq!(original["turnOutcome"]["status"], "completed");
-        let response = dispatch(
+        let rejected = dispatch(
             &service,
             "control",
             serde_json::json!({
                 "action":"message_node", "node":"first", "runId":before.run_id,
                 "instruction":"note", "detail":"metadata"
             }),
-        )
-        .unwrap();
+        ).unwrap_err();
+        assert_eq!(rejected.code, ErrorCode::InvalidRequest);
+        assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), before.event_cursor());
+        assert!(!service.driving.load(Ordering::SeqCst));
+        // A real metadata commit moves the cursor without taking the
+        // delivered turn or the interrupted review's continuation.
+        let response = dispatch(
+            &service,
+            "composer_rename",
+            serde_json::json!({
+                "runId":before.run_id, "title":"reviewed task", "detail":"metadata"
+            }),
+        ).unwrap();
         let rt = service.runtime.lock().unwrap();
         let after = rt.store.load(&before.run_id).unwrap();
         assert_eq!(after.executions.len(), before.executions.len());
-        assert!(matches!(
-            &after.events.last().unwrap().kind,
-            EventKind::NodeMessaged { queued: false, .. }
-        ));
+        assert_eq!(after.events.len(), before.events.len() + 1);
+        assert!(matches!(&after.events.last().unwrap().kind,
+            EventKind::ConversationRenamed { title } if title == "reviewed task"));
+        assert_eq!(after.approved(), before.approved());
+        assert_eq!(after.planning_id, before.planning_id);
+        assert_eq!(after.nodes["first"].head, before.nodes["first"].head);
         for view in [
             response,
             snapshot_metadata(&rt.state).unwrap(),

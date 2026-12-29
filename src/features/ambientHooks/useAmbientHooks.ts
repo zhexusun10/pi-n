@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
-import type { usePlannerLifecycle } from "../../hooks/usePlannerLifecycle";
+import type { StartDirect } from "../direct/application/launch";
+import { submissionId, type ComposerSubmission } from "../conversation/application/submission";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { t } from "../../i18n";
-import type { HookAuthorOptions } from "../../services/composerCommands";
+import type { HookAuthorOptions } from "../conversation/composerModels";
 import { ambientApi } from "../../services/backend/ambient";
 import { notifyHookRunChanges, subscribeHookRunChanges, subscribeRuntimeEventsStatus } from "../../services/runtimeEvents";
 import type { PlanRouteType, Snapshot } from "../../types";
@@ -36,8 +37,8 @@ export function useAmbientHookRuns(repository: string, index: ConversationIndex,
 }
 
 export function useAmbientHookAuthor(state: Snapshot, setError: (message: string) => void, routeType: PlanRouteType,
-  startPlanGoal: ReturnType<typeof usePlannerLifecycle>["startPlanGoal"], send: (prompt: string) => boolean | Promise<boolean>) {
-  return useStableCallback((prompt: string, sourceRunId: string | undefined, { separateWriter, preserveLandingDraft }: HookAuthorOptions) => {
+  startDirect: StartDirect, send: (prompt: string, submission?: ComposerSubmission) => boolean | Promise<boolean>) {
+  return useStableCallback((prompt: string, sourceRunId: string | undefined, { separateWriter, preserveLandingDraft, directCursor }: HookAuthorOptions) => {
     if (sourceRunId && sourceRunId !== state.runId) return false;
     // Only slash commands and edits reuse the current Direct. The dialog never does.
     if (sourceRunId && !separateWriter && (state.planType ?? routeType) === "serial") {
@@ -45,16 +46,16 @@ export function useAmbientHookAuthor(state: Snapshot, setError: (message: string
         setError(t("Direct 会话正在启动，请稍后再提交 Hook。"));
         return false;
       }
-      return Promise.resolve(send(prompt)).then(accepted => {
+      return Promise.resolve(send(prompt, directCursor && submissionId(directCursor))).then(accepted => {
         if (accepted) notifyHookRunChanges();
         return accepted;
       });
     }
-    if (!sourceRunId) return startPlanGoal({ goal: prompt, target: { kind: "new", mode: "serial" },
+    if (!sourceRunId) return startDirect({ goal: prompt,
       options: { fromHome: !preserveLandingDraft, onRunStarted: notifyHookRunChanges } }).accepted;
     // Keep the original binding until the separate writer has a durable Run ID.
     return new Promise<boolean>(resolve => {
-      const { completion } = startPlanGoal({ goal: prompt, target: { kind: "new", mode: "serial" }, options: {
+      const { completion } = startDirect({ goal: prompt, options: {
         onRunStarted: () => { notifyHookRunChanges(); resolve(true); },
       } });
       void completion.then(() => resolve(false));

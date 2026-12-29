@@ -14,7 +14,7 @@ import { completed, fixtureConfig, homeFixture, runFixture } from "./run-snapsho
 
 const store = new RunSnapshotStore(emptySnapshot);
 function snapshot(fields: Partial<WireSnapshot> & ReturnType<typeof runFixture>) {
-  const value = validateRunSnapshot({ ...homeFixture(), ...fields });
+  const value = validateRunSnapshot({ ...homeFixture(), planType: "graph", approved: true, ...fields });
   if (!store.commit(value)) throw new Error(`Rejected ${value.runId} at ${value.eventCursor}`);
 }
 

@@ -20,7 +20,6 @@ fn delivery() -> Snapshot {
             )
             .unwrap(),
         ),
-        plan_type: Some("graph".into()),
         original_goal: "Run the check".into(),
         nodes: [(
             "task".into(),
@@ -196,14 +195,40 @@ fn a_recovered_or_replaced_attempt_cannot_commit_an_old_review() {
     }
 }
 
-fn passive_message() -> EventKind {
-    EventKind::NodeMessaged {
+fn rename() -> EventKind {
+    EventKind::ConversationRenamed { title: "new display title".into() }
+}
+
+#[test]
+fn queued_node_input_retires_the_original_review_generation() {
+    let queued = || EventKind::NodeMessaged {
+        identity: None,
         node: "task".into(),
-        instruction: "note for later".into(),
-        queued: false,
+        instruction: "additional constraint".into(),
+        queued: true,
         request_id: None,
         images: None,
         literal_slash: false,
+    };
+    let mut pending = delivery();
+    let target = pending.review_target().unwrap();
+    let mut active = started();
+    let attempt = active.planning.clone().unwrap();
+    assert!(active.planner_projection().allows_commit(&attempt));
+    let mut failed = terminal("failed");
+    assert!(failed.planner_projection().continuation.is_ok());
+
+    // Keep the writer and timestamps fixed. The queue admission itself
+    // must fence review, before a replacement execution starts.
+    for state in [&mut pending, &mut active, &mut failed] {
+        append(state, queued());
+        assert_eq!(state.nodes["task"].pending_messages.len(), 1);
+        let restored: Snapshot = serde_json::from_value(json!(&*state)).unwrap();
+        for view in [&*state, &restored] {
+            assert!(!target.is_current(view));
+            assert!(!view.planner_projection().allows_commit(&attempt));
+            assert!(view.planner_projection().continuation.is_err());
+        }
     }
 }
 
@@ -213,7 +238,7 @@ fn review_admission_pins_the_delivery_generation_even_when_the_execution_is_unch
     let original = state.review_target().unwrap();
     let mut planning = plan();
     planning.review = Some(ReviewDelivery { execution_id: "first".into() });
-    append(&mut state, passive_message());
+    append(&mut state, rename());
     assert!(state.may_start_review(&planning, Some(&original)));
     assert!(!state.may_start_review(&planning, None));
     for replace in ["publication", "question"] {
@@ -235,7 +260,7 @@ fn review_admission_pins_the_delivery_generation_even_when_the_execution_is_unch
     }
     let mut active = started();
     let admitted = active.planning.clone().unwrap();
-    append(&mut active, passive_message());
+    append(&mut active, rename());
     assert!(active.planner_projection().allows_commit(&admitted));
     append(
         &mut active,
@@ -289,7 +314,7 @@ fn turn_outcome_matches_review_recovery_and_never_reuses_a_previous_success() {
         let original = snapshot_metadata(&state).unwrap()["turnOutcome"].clone();
         assert_eq!(original["status"], expected);
         assert_eq!(original.get("sequence").is_none(), expected == "pending");
-        append(&mut state, passive_message());
+        append(&mut state, rename());
         assert_eq!(snapshot_metadata(&state).unwrap()["turnOutcome"], original);
         let restored: Snapshot =
             serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
@@ -383,7 +408,7 @@ fn reservations_require_the_same_unclaimed_current_delivery() {
     ] {
         let mut other = state.clone();
         match scenario {
-            "serial" => other.plan_type = Some("serial".into()),
+            "serial" => other.entry = crate::model::RunEntry::Direct { origin: crate::model::DirectOrigin::Standalone },
             "disabled" => other.config.as_mut().unwrap().post_task_review = false,
             "standalone" => {
                 other.standalone_execution_ids.insert("first".into());
@@ -603,7 +628,7 @@ fn review_index_live_checkpoint_tail_and_full_replay_share_the_same_ownership() 
         for _ in 0..32 {
             check(&loaded);
         }
-        append(&mut loaded, passive_message());
+        append(&mut loaded, rename());
         check(&loaded);
         assert_eq!(
             history::REPLAYED_EVENTS.get(),

@@ -187,7 +187,7 @@ test('failed Planner discovery cannot borrow an error string, later clock or for
   const repository = '/repo';
   const turn = { planningId: 'failed', runId: 'run', repository, status: 'failed', roles: {},
     totalPlanningDuration: 0, modelDuration: 0, error: 'Planning was stopped for this Run' };
-  const snapshot = { ...emptySnapshot, ...runFixture('run', 4), phase: 'planning_failed' as const,
+  const snapshot = { ...emptySnapshot, ...runFixture('run', 4), planType: 'graph' as const, approved: false, phase: 'planning_failed' as const,
     planningId: turn.planningId, planning: turn };
   for (const candidate of [{ ...turn, status: 'success' }, { ...turn, runId: 'other' }, { ...turn, planningId: 'other' }]) {
     const published: Array<PlanningSummary | null> = [];
@@ -362,7 +362,7 @@ test('linked recovery takes the committed route from its own running Planner sna
   const repository = 'C:\\Users\\repo';
   const summary: PlanningSummary = { planningId: 'review', runId: 'graph-run', repository,
     roles: {}, status: 'running', totalPlanningDuration: 0, modelDuration: 0 };
-  const snapshot: Snapshot = { ...emptySnapshot, ...runFixture("graph-run", 1, planningActivity), phase: 'running', planType: 'graph',
+  const snapshot: Snapshot = { ...emptySnapshot, ...runFixture("graph-run", 1, planningActivity), approved: true, phase: 'running', planType: 'graph',
     config: { ...defaultConfig, repository }, planningId: 'review', planning: { ...summary, planType: 'graph' } };
   assert.equal(runningPlanningFromSnapshot(summary, snapshot, 'c:/users/repo/')?.planType, 'graph');
   assert.equal(runningPlanningFromSnapshot({ ...summary, planType: 'serial' }, snapshot, repository)?.planType, 'graph');
@@ -376,7 +376,7 @@ test('stale, superseded and foreign planning hints cannot resurrect or combine R
   const repository = '/repo';
   const summary: PlanningSummary = { planningId: 'review', runId: 'graph-run', repository,
     roles: {}, status: 'running', totalPlanningDuration: 0, modelDuration: 0 };
-  const snapshot: Snapshot = { ...emptySnapshot, ...runFixture("graph-run", 1, planningActivity), phase: 'running', planType: 'graph',
+  const snapshot: Snapshot = { ...emptySnapshot, ...runFixture("graph-run", 1, planningActivity), approved: true, phase: 'running', planType: 'graph',
     config: { ...defaultConfig, repository }, planningId: 'review', planning: summary };
   assert.equal(runningPlanningFromSnapshot(summary, { ...snapshot, planning: { ...summary, runId: "other" } }, repository), null);
   assert.equal(runningPlanningFromSnapshot(summary, { ...snapshot, ...runFixture("graph-run", 2) }, repository), null);

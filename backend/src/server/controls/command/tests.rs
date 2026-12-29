@@ -4,6 +4,18 @@ use serde_json::{json, Value};
 
 #[cfg(feature = "fixture")]
 mod faults;
+mod direct_tests;
+
+fn direct() -> (tempfile::TempDir, Arc<Service>, String) {
+    let temp = tempfile::tempdir().unwrap();
+    let service = primary(temp.path());
+    let config = serde_json::from_value(json!({"repository":temp.path(),"model":"test/model"})).unwrap();
+    let mut runtime = service.runtime.lock().unwrap();
+    runtime.open_direct_fixture("work".into(), config, None).unwrap();
+    let id = runtime.state.run_id.clone();
+    drop(runtime);
+    (temp, service, id)
+}
 
 fn draft() -> (tempfile::TempDir, Arc<Service>, String) {
     let temp = tempfile::tempdir().unwrap();
@@ -250,11 +262,9 @@ fn malformed_stop_never_falls_back_to_the_whole_graph() {
 
 #[test]
 fn stop_rejects_unbound_or_ambiguous_targets_before_any_effect() {
-    let (_root, service, run) = draft();
+    let (_root, service, run) = direct();
     let id = {
         let mut runtime = service.runtime.lock().unwrap();
-        runtime.set_route("serial").unwrap();
-        runtime.approve().unwrap();
         runtime.jobs().unwrap().remove(0).execution.id
     };
     let before = service.runtime.lock().unwrap().state.event_cursor();
@@ -279,22 +289,36 @@ fn stop_rejects_unbound_or_ambiguous_targets_before_any_effect() {
 
 #[test]
 fn stop_never_relabels_independent_failures_or_grants_queue_recovery() {
-    for kind in [FailureKind::Unknown, FailureKind::Transport, FailureKind::Persistence] {
-        let (_root, service, run) = draft();
-        let e = {
+    for is_direct in [true, false] {
+        for kind in [FailureKind::Unknown, FailureKind::Transport, FailureKind::Persistence] {
+            let (_root, service, run) = if is_direct { direct() } else { draft() };
+            let e = {
+                let mut rt = service.runtime.lock().unwrap();
+                if !is_direct { rt.approve().unwrap(); }
+                rt.jobs().unwrap().remove(0).execution
+            };
+            let direct = json!({"runId":run, "action":"stop","executionId":e.id});
+            let graph = json!({"runId":run, "action":"stop","node":"task","executionId":e.id});
+            let (body, foreign) = if is_direct { (direct, graph) } else { (graph, direct) };
+            let cursor = service.runtime.lock().unwrap().state.event_cursor();
+            let (_, mut guard) = admit(&service, "control", &foreign);
+            let error = dispatch(&service, "control", foreign, &mut guard).unwrap_err();
+            assert_eq!(error.code, ErrorCode::Conflict);
+            {
+                let rt = service.runtime.lock().unwrap();
+                assert_eq!(rt.store.load(&run).unwrap().event_cursor(), cursor);
+                assert!(!rt.state.paused && !rt.state.stop_requested);
+                assert!(rt.state.execution_stop_requests.is_empty());
+            }
+            let (_, mut guard) = admit(&service, "control", &body);
+            dispatch(&service, "control", body, &mut guard).unwrap();
             let mut rt = service.runtime.lock().unwrap();
-            rt.set_route("serial").unwrap();
-            rt.approve().unwrap();
-            rt.jobs().unwrap().remove(0).execution
-        };
-        let body = json!({"runId":run, "action":"stop","node":"task","executionId":e.id});
-        let (_, mut guard) = admit(&service, "control", &body);
-        dispatch(&service, "control", body, &mut guard).unwrap();
-        let mut rt = service.runtime.lock().unwrap();
-        rt.finish(&e, Err(ExecutionFailure::new(kind, "process killed"))).unwrap();
-        let replay = rt.store.load(&run).unwrap();
-        assert_eq!(replay.nodes["task"].failure(), Some(kind));
-        assert!(replay.stop_boundary("task", &e.id).is_err());
+            assert_eq!(rt.state.paused && rt.state.stop_requested, is_direct);
+            rt.finish(&e, Err(ExecutionFailure::new(kind, "process killed"))).unwrap();
+            let replay = rt.store.load(&run).unwrap();
+            assert_eq!(replay.nodes["task"].failure(), Some(kind));
+            assert!(replay.stop_boundary("task", &e.id).is_err());
+        }
     }
 }
 
@@ -541,7 +565,7 @@ fn creation_interrupted_in_first_observer_keeps_the_commit_and_never_reopens() {
     assert_eq!(reader.selected_run().unwrap(), Some(run.clone()));
     let replay = reader.load(&run).unwrap();
     assert_eq!(replay.events.len(), 3);
-    assert_eq!(replay.plan_type.as_deref(), Some("graph"));
+    assert_eq!(replay.plan_type(), Some("graph"));
     let compact = reader.read_receipt(&token, crate::model::now()).unwrap().unwrap();
     assert!(!compact.contains("private"));
     assert_eq!(owner.status(&token)["outcome"]["status"], 200);
@@ -648,7 +672,7 @@ fn graph_creation_selects_a_routed_draft_only_on_commit_and_edits_share_the_rece
         dispatch(&target, name, body.clone(), &mut guard).unwrap();
         let runtime = target.runtime.lock().unwrap();
         let stored = runtime.store.load(&run).unwrap();
-        assert_eq!(stored.plan_type.as_deref(), Some("graph"));
+        assert_eq!(stored.plan_type(), Some("graph"));
         assert_eq!(runtime.store.selected_run().unwrap(), Some(run.clone()));
         assert_eq!(stored.graph.nodes.len(), if step == "add" { 2 } else { 1 });
         assert_eq!(
@@ -677,10 +701,8 @@ fn graph_creation_selects_a_routed_draft_only_on_commit_and_edits_share_the_rece
 }
 
 fn editable_node() -> (tempfile::TempDir, Arc<Service>, String, Value, PathBuf, String) {
-    let (root, service, run) = draft();
+    let (root, service, run) = direct();
     let mut runtime = service.runtime.lock().unwrap();
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
     let job = runtime.jobs().unwrap().remove(0);
     let e = &job.execution;
     let dir = root.path().join("sessions").join(&e.id);

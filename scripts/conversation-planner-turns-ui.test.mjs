@@ -220,7 +220,7 @@ test("actual App preserves a landing draft while authoritative bootstrap blocks 
       return route.fulfill({ json: { result: { config, snapshot: empty, runs: [saved.runId], conversations: fixtureSummaries([saved]),
         repositoryInfo: { path: config.repository, name: "Bootstrap gate", branch: "main", head: "", clean: true }, dataPath: "/mock" } } });
     }
-    if (command === "plan_goal_stream") {
+    if (command === "plan_goal_stream" || command === "start_direct") {
       planRequests += 1;
       return route.fulfill({ json: { result: {} } });
     }
@@ -692,7 +692,7 @@ test("actual App reopens a provisional conversation before the Planner assigns a
   const config = { repository: "/mock/provisional", model: "test/model", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const empty = homeFixture();
 
-  const other = { ...empty, ...settledFixture("other-run", 1), config, planType: "serial", phase: "completed", approved: true,
+  const other = { ...empty, ...settledFixture("other-run", 2), config, planType: "serial", phase: "completed",
     originalGoal: "Other", graph: { nodes: [{ id: "task", task: "Other" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, instruction: "", error: null } },
     executions: [{ id: "other-exec", node: "task", status: "completed", revision: 1, attempt: 1, startedAt: 1, completedAt: 2, sessionId: "s", worktree: "/mock", before: "", after: "", output: "" }] };
@@ -722,6 +722,7 @@ test("actual App reopens a provisional conversation before the Planner assigns a
   try {
     await page.goto(ui.origin, { waitUntil: "networkidle" });
     const input = page.locator(".landing-screen textarea");
+    await page.getByRole("button", { name: "Compile", exact: true }).click();
     await input.fill("PROVISIONAL GOAL"); await input.press("Enter");
     await page.waitForFunction(() => !!document.querySelector('[data-run-id^="pending-"]'));
     // Switch away while the Planner is still starting.

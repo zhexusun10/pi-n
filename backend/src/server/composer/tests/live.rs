@@ -123,7 +123,7 @@ fn rejected(service: &Arc<Service>, body: Value, expected: u16) {
 
 #[test]
 fn literal_merger_and_merger_commands_have_distinct_live_owners_and_dialogs() {
-    let (_temp, service, previous, _) = recovery_fixture("merger");
+    let (_temp, service, previous, _) = recovery_fixture("merger", false);
     let node = Execution { id: Uuid::new_v4().to_string(), attempt: previous.attempt + 1, ..previous.clone() };
     let merger = Execution { id: Uuid::new_v4().to_string(), ..node.clone() };
     let (run, queued) = {
@@ -290,7 +290,7 @@ fn planner_catalog_and_delayed_slash_command_require_the_same_live_attempt() {
 
 #[test]
 fn withdrawal_requires_current_owner_even_for_replay() {
-    let (_temp, service, _, mut body) = recovery_fixture("worker");
+    let (_temp, service, _, mut body) = recovery_fixture("worker", false);
     body["operation"] = json!("withdraw");
     body.as_object_mut().unwrap().remove("executionId");
     rejected(&service, body.clone(), 400);
@@ -361,7 +361,7 @@ emit(type='message_end', message=dict(role='assistant',content=[dict(type='text'
 emit(type='agent_settled')
 if fault != 'LostRpc': sys.stdin.read()
 "#;
-    let (temp, service, execution, mut request) = recovery_fixture("task");
+    let (temp, service, execution, mut request) = recovery_fixture("task", true);
     request["operation"] = json!("withdraw");
     assert!(!commands::lookup("composer_command")
         .unwrap()

@@ -1,6 +1,7 @@
 //! Hash the exact JSON before appending its checksum so ordinary reads can
 //! validate the streamed projection without rebuilding a JSON tree.
 use super::{images, Connection, Snapshot};
+use crate::model::{Config, DirectConfig};
 use crate::snapshot_view::{Checkpoint, CHECKPOINT_VERSION};
 use git2::{ObjectType, Oid};
 
@@ -8,13 +9,25 @@ use git2::{ObjectType, Oid};
 impl super::Store {
     /// For a disposable journal only. Force the real checkpoint encoder,
     /// validation and SQL suffix reader at every business-event boundary.
-    pub(crate) fn check_replay_cuts(&self, live: &Snapshot, mut check: impl FnMut(usize, &Snapshot)) {
+    pub(crate) fn check_replay_cuts(&self, live: &Snapshot, check: impl FnMut(usize, &Snapshot)) {
+        self.check_replay_from(live, 0, check);
+    }
+
+    /// Sequence tests always need full replay, but only need to advance
+    /// checkpoints from the previous operation through the new batch.
+    pub(crate) fn check_replay_from(
+        &self, live: &Snapshot, first_cut: usize, mut check: impl FnMut(usize, &Snapshot),
+    ) {
+        assert!(first_cut <= live.events.len());
         let run = &live.run_id;
         self.connection.execute("DELETE FROM checkpoints WHERE run_id=?1", [run]).unwrap();
         check(0, &self.load(run).unwrap());
         let mut prefix = Snapshot { run_id: run.clone(), ..Default::default() };
         for (index, event) in live.events.iter().enumerate() {
             crate::model::apply(&mut prefix, event);
+            if index + 1 < first_cut {
+                continue;
+            }
             self.save_checkpoint(&prefix, false);
             // A rejected checkpoint would silently test full replay instead.
             assert_eq!(self.load_valid_checkpoint(run).unwrap().unwrap().0, event.sequence);
@@ -76,12 +89,39 @@ pub(super) fn decode(mut payload: String, source: Option<(&Connection, &str)>) -
         return Err("Checkpoint checksum mismatch".into());
     }
     let invalid = |error| format!("Unsupported checkpoint data: {error}");
-    if !payload.contains(images::REF) {
-        return serde_json::from_str(&payload).map_err(invalid);
+    let mut state: Snapshot = if payload.contains(images::REF) {
+        let mut value = serde_json::from_str::<serde_json::Value>(&payload).map_err(invalid)?;
+        images::restore(&mut value, source)?;
+        serde_json::from_value(value).map_err(invalid)?
+    } else {
+        serde_json::from_str(&payload).map_err(invalid)?
+    };
+    if state.is_direct() {
+        // The shared Snapshot decoder supplies defaults for omitted graph
+        // settings. Read the original Direct payload strictly, then adapt it
+        // exactly as DirectOpened does on live reduction and full replay.
+        #[derive(serde::Deserialize)]
+        struct Opening {
+            config: DirectConfig,
+        }
+        let opening: Opening = serde_json::from_str(&payload).map_err(invalid)?;
+        state.config = Some(Config::from(&opening.config));
+        if let Some(settings) = &state.model_config {
+            super::validate_direct_models(settings)?;
+        }
+        // Entry selects the mode. A Direct checkpoint must still contain
+        // exactly its derived source slot, never a substituted graph.
+        if state.isolated_workspaces != Some(false)
+            || !matches!(state.graph.nodes.as_slice(), [node] if node.id == "task"
+                && node.task == state.original_goal && node.isolated_workspace.is_none())
+            || !state.graph.edges.is_empty() || state.nodes.len() != 1 || !state.nodes.contains_key("task")
+            || state.planning.is_some() || state.planning_id.is_some()
+            || state.review_graph.is_some() || state.preview_graph.is_some()
+        {
+            return Err("Inconsistent Direct checkpoint".into());
+        }
     }
-    let mut value = serde_json::from_str::<serde_json::Value>(&payload).map_err(invalid)?;
-    images::restore(&mut value, source)?;
-    serde_json::from_value(value).map_err(invalid)
+    Ok(state)
 }
 
 #[cfg(test)]
@@ -150,12 +190,136 @@ mod tests {
                 ..Default::default()
             };
             state.phase = phase.into();
-            state.approved = approved;
+            state.entry = crate::model::RunEntry::Compile { approved };
             state.paused = paused;
             // Generate an otherwise correct payload through the normal writer.
             let (encoded, _) = encode(&state).unwrap();
             assert!(decode(encoded, None).is_err(), "{phase}");
         }
+    }
+
+    #[test]
+    fn direct_config_is_identical_on_admission_full_replay_and_every_checkpoint_cut() {
+        use crate::model::{DirectOrigin, EventKind, RoleModelConfig, RunModelConfig};
+        use serde_json::{json, Value};
+        let store = crate::store::Store::open(std::path::Path::new(":memory:")).unwrap();
+        let configured = Config {
+            repository: "source".into(),
+            model: "mock/base".into(),
+            thinking_level: "medium".into(),
+            role_models: [
+                ("planner".into(), RoleModelConfig { model: "mock/planner".into(), thinking_level: None }),
+                ("nodeAgent".into(), RoleModelConfig { model: "mock/node".into(), thinking_level: Some("high".into()) }),
+            ].into(),
+            max_parallel: 7,
+            max_feedback: 4,
+            auto_approve: true,
+            feedback_enabled: true,
+            isolated_workspaces_enabled: true,
+            post_task_review: true,
+            ..Default::default()
+        };
+        let mut live = Snapshot { run_id: "direct-config".into(), ..Default::default() };
+        let opening = DirectConfig::from(&configured);
+        let adapted = Config::from(&opening);
+        store.append(&mut live, EventKind::DirectOpened {
+            goal: "work".into(), config: opening, origin: DirectOrigin::Standalone,
+            literal_slash: false, images: None,
+        }).unwrap();
+        let override_models = |settings| EventKind::ConversationModelsUpdated {
+            settings, nodes: vec!["task".into()],
+        };
+        let planner = RunModelConfig::from_config(&configured);
+        assert!(store.append(&mut live, override_models(planner.clone())).is_err());
+        assert_eq!(live.events.len(), 1);
+        let mut models = RunModelConfig::from_config(&adapted);
+        models.model = "mock/updated".into();
+        store.append(&mut live, override_models(models.clone())).unwrap();
+        let check = |state: &Snapshot| {
+            let config = state.config.as_ref().unwrap();
+            assert_eq!(json!(config), json!(adapted));
+            assert_eq!((config.max_parallel, config.max_feedback), (1, 0));
+            assert!(!config.auto_approve && !config.post_task_review && !config.feedback_enabled);
+            assert!(!config.isolated_workspaces_enabled && config.environment.is_none());
+            assert_eq!(config.node_agent_settings(), configured.node_agent_settings());
+            assert!(!config.role_models.contains_key("planner"));
+            assert_eq!(state.model_config.as_ref(), Some(&models));
+            assert!(state.execution_admitted() && !state.approved());
+        };
+        check(&live);
+        store.check_replay_cuts(&live, |_, replay| check(replay));
+
+        let stored = |sql: &str| -> Value {
+            let raw: String = store.connection.query_row(sql, [&live.run_id], |row| row.get(0)).unwrap();
+            serde_json::from_str(&raw).unwrap()
+        };
+        let event = stored("SELECT payload FROM events WHERE run_id=?1 AND kind='direct_opened'");
+        let checkpoint = stored("SELECT payload FROM checkpoints WHERE run_id=?1");
+        assert_eq!(checkpoint["formatVersion"], 1);
+        assert_eq!(event["config"], checkpoint["config"]);
+        let direct = &checkpoint["config"];
+        assert_eq!(direct["repository"], "source");
+        assert_eq!(direct["model"], "mock/base");
+        assert_eq!(direct["thinkingLevel"], "medium");
+        assert_eq!(direct["roleModels"], json!({"nodeAgent": {"model": "mock/node", "thinkingLevel": "high"}}));
+        for key in ["maxParallel", "maxFeedback", "feedbackEnabled", "autoApprove",
+                    "postTaskReview", "isolatedWorkspacesEnabled", "environment"] {
+            assert!(direct.get(key).is_none(), "Direct persisted {key}");
+        }
+        assert!(checkpoint["modelConfig"]["roleModels"].get("planner").is_none());
+
+        // The same global preferences remain meaningful for Compile.
+        let mut compile = Snapshot { run_id: "compile-config".into(), ..Default::default() };
+        store.append(&mut compile, EventKind::Created {
+            goal: "work".into(), config: configured.clone(), graph: crate::model::direct_graph("work"),
+            planning: None, planning_id: None,
+        }).unwrap();
+        store.append(&mut compile, override_models(planner.clone())).unwrap();
+        store.check_replay_cuts(&compile, |_, replay| {
+            assert_eq!(json!(replay.config), json!(configured));
+            assert_eq!(replay.model_config.as_ref(), Some(&planner));
+            assert!(!replay.execution_admitted());
+        });
+    }
+
+    #[test]
+    fn direct_entry_cannot_authorize_a_substituted_graph_or_planner() {
+        let mut state = Snapshot { run_id: "direct".into(), ..Default::default() };
+        crate::model::apply(&mut state, &crate::model::Event {
+            sequence: 1,
+            timestamp: 1,
+            kind: crate::model::EventKind::DirectOpened {
+                goal: "work".into(),
+                config: DirectConfig::default(),
+                origin: crate::model::DirectOrigin::Standalone,
+                literal_slash: false,
+                images: None,
+            },
+        });
+        let (valid, _) = encode(&state).unwrap();
+        assert!(decode(valid.clone(), None).is_ok());
+        // Even a value equal to Config's default is out of schema on Direct.
+        let (prefix, _) = valid.rsplit_once(",\"checksum\":").unwrap();
+        let mut injected = prefix.replacen("\"config\":{", "\"config\":{\"autoApprove\":true,", 1);
+        injected.push('}');
+        let checksum = Oid::hash_object(ObjectType::Blob, injected.as_bytes()).unwrap();
+        injected.pop();
+        injected.push_str(&format!(",\"checksum\":\"{checksum}\"}}"));
+        assert!(decode(injected, None).unwrap_err().contains("autoApprove"));
+        let invalid = |state: &Snapshot| {
+            let (encoded, _) = encode(state).unwrap();
+            assert!(decode(encoded, None).unwrap_err().contains("Inconsistent Direct checkpoint"));
+        };
+        state.planning_id = Some("planner".into());
+        invalid(&state);
+        state.planning_id = None;
+        state.isolated_workspaces = Some(true);
+        invalid(&state);
+        state.isolated_workspaces = Some(false);
+        let mut second = state.graph.nodes[0].clone();
+        second.id = "unapproved".into();
+        state.graph.nodes.push(second);
+        invalid(&state);
     }
 
     #[test]

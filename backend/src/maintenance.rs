@@ -29,7 +29,7 @@ struct WorkspacePlan {
 }
 
 fn run_is_stale_reclaimable(state: &Snapshot) -> bool {
-    if state.plan_type.as_deref() == Some("serial") {
+    if state.plan_type() == Some("serial") {
         return false;
     }
     if matches!(

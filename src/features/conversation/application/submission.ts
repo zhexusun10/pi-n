@@ -17,19 +17,22 @@ export function submissionId(cursor?: ConversationCursor): SubmissionId {
 
 export type SubmissionResult = boolean | void | Promise<boolean | void>;
 type SubmissionKind = "send" | "edit";
-export type CaptureSubmissionView = (kind: SubmissionKind) => { cursor: ConversationCursor; follow: () => void };
+export type CaptureSubmissionView = (kind: SubmissionKind | "observe") => { cursor: ConversationCursor; follow: () => void };
 
 /** Both editors and composers capture the operation before preparing inputs.
  * View ownership gates dispatch only. An accepted write still owns its original
  * draft after navigation, while the viewport can independently retire follow. */
 export function beginSubmission<T extends object>(kind: SubmissionKind, intent: T,
-  isCurrent: () => boolean, captureView?: CaptureSubmissionView | null) {
+  isCurrent: () => boolean, captureView?: CaptureSubmissionView | null, observed?: ConversationCursor) {
   const view = captureView?.(kind);
-  const request = { ...intent, ...submissionId(view?.cursor) };
+  // A saved plugin may have been observed before the callback completed.
+  // Retain that branch while acquiring the actual UI follow effect now.
+  const cursor = observed ?? view?.cursor;
+  const request = { ...intent, ...submissionId(cursor) };
   let dispatched = false;
   return {
     async dispatch(send: (request: T & SubmissionId) => SubmissionResult) {
-      if (dispatched || (view && !!view.cursor.runId && !view.cursor.source) || !isCurrent()) return false;
+      if (dispatched || (cursor?.runId && !cursor.source) || !isCurrent()) return false;
       dispatched = true;
       // A new turn is visible optimistically. An edit keeps its preview in
       // place until the branch is accepted, including through slow conversion.

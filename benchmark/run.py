@@ -130,7 +130,7 @@ class PiNClient:
             raise RuntimeError(f"Pi^n {command}: {detail}") from exc
         if not isinstance(reply, dict) or set(reply) != {"result"}:
             raise RuntimeError(f"Invalid Pi^n {command} response: {reply!r}")
-        if command in ("plan_goal", "snapshot", "control") and isinstance(reply["result"], dict):
+        if command in ("plan_goal", "start_direct", "snapshot", "control") and isinstance(reply["result"], dict):
             self.last_snapshot = reply["result"]
         return reply["result"]
 
@@ -144,13 +144,14 @@ def run_goal(client, instruction, config, timeout, poll_interval=1.0):
     while True:
         if snap.get("runId") != run_id:
             raise RuntimeError("Pi^n switched runs during the trial")
+        if snap.get("planType") != "graph":
+            raise RuntimeError("Compile trial returned an unexpected Run mode")
         phase = snap.get("phase")
         if phase == "completed":
-            if (not snap.get("approved") or snap.get("planType") not in ("serial", "graph")
+            if (snap.get("approved") is not True
                 or not snap.get("nodes") or any(
                     node.get("status") != "completed" for node in snap["nodes"].values()
-                ) or (snap.get("planType") == "graph" and
-                      (snap.get("publication") or {}).get("status") != "completed")):
+                ) or (snap.get("publication") or {}).get("status") != "completed"):
                 raise RuntimeError("Pi^n reported completion without published successful work")
             return snap
         if phase in TERMINAL_FAILURES or phase == "awaiting_approval":

@@ -3,6 +3,71 @@ use crate::cleanup::{Manifest, Target, Task};
 use rusqlite::{params, OptionalExtension};
 use std::{collections::BTreeSet, path::Path};
 
+fn source_path(repository: &Path) -> Option<std::path::PathBuf> {
+    if !repository.is_absolute() {
+        return None;
+    }
+    crate::path_identity::actual_path(repository).ok().or_else(|| repository.canonicalize().ok())
+}
+
+/// Direct owns no private checkout or planning directory. A failed admission
+/// must not leave a provisional owner that startup could treat as an orphan
+/// and use to delete the user's still-unsent attachment originals.
+pub(super) struct DirectOwnership {
+    source: Option<std::path::PathBuf>,
+    targets: BTreeSet<Target>,
+}
+
+impl DirectOwnership {
+    pub(super) fn prepare(store: &Store, run: &str, kind: &crate::model::EventKind) -> Option<Self> {
+        let crate::model::EventKind::DirectOpened { goal, config, images, .. } = kind else {
+            return None;
+        };
+        let paths = images.iter().flatten().filter_map(|image| image.original_path.as_deref());
+        let texts = std::iter::once(goal.as_str()).chain(paths);
+        let targets = store.connection.path().and_then(|path| Path::new(path).parent())
+            .map(|root| crate::attachment_inputs::adoption_targets(root, run, texts))
+            .unwrap_or_default();
+        Some(Self { source: source_path(Path::new(&config.repository)), targets })
+    }
+
+    pub(super) fn insert(&self, tx: &rusqlite::Transaction<'_>, run: &str) -> Result<(), String> {
+        if let Some(source) = &self.source {
+            insert_source(tx, source)?;
+        }
+        insert_targets(tx, run, &self.targets)
+    }
+}
+
+fn insert_targets(
+    tx: &rusqlite::Transaction<'_>,
+    run: &str,
+    targets: &BTreeSet<Target>,
+) -> Result<(), String> {
+    for target in targets {
+        let payload = serde_json::to_string(target).map_err(|error| error.to_string())?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO run_owned_directories(run_id,target) VALUES(?1,?2)",
+            params![run, payload],
+        ).map_err(|error| error.to_string())?;
+        if inserted == 0 && !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM run_owned_directories WHERE run_id=?1 AND target=?2)",
+            params![run, payload], |row| row.get::<_, bool>(0),
+        ).map_err(|error| error.to_string())? {
+            return Err("Attachment ownership was not persisted".into());
+        }
+    }
+    Ok(())
+}
+
+fn insert_source(db: &rusqlite::Connection, source: &Path) -> Result<(), String> {
+    db.execute(
+        "INSERT OR IGNORE INTO cleanup_sources(path) VALUES(?1)",
+        [source.to_string_lossy().as_ref()],
+    ).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
 impl Store {
     pub(crate) fn ensure_not_deleted(&self, run_id: &str) -> Result<(), String> {
         if self.run_was_deleted(run_id)? {
@@ -22,37 +87,16 @@ impl Store {
             .connection
             .unchecked_transaction()
             .map_err(|error| error.to_string())?;
-        for target in targets {
-            let payload = serde_json::to_string(target).map_err(|error| error.to_string())?;
-            tx.execute(
-                "INSERT OR IGNORE INTO run_owned_directories(run_id,target) VALUES(?1,?2)",
-                params![run_id, payload],
-            )
-            .map_err(|error| error.to_string())?;
-        }
+        insert_targets(&tx, run_id, targets)?;
         tx.commit().map_err(|error| error.to_string())
     }
 
     /// Source folders remain user data even after their last conversation is
     /// deleted (including a former private checkout adopted as a project).
     pub(crate) fn remember_cleanup_source(&self, repository: &Path) -> Result<(), String> {
-        if !repository.is_absolute() {
-            return Ok(());
-        }
-        let Some(source) = crate::path_identity::actual_path(repository)
-            .ok()
-            .or_else(|| repository.canonicalize().ok())
-        else {
-            return Ok(());
-        };
+        let Some(source) = source_path(repository) else { return Ok(()) };
         let _guard = store_write_guard()?;
-        self.connection
-            .execute(
-                "INSERT OR IGNORE INTO cleanup_sources(path) VALUES(?1)",
-                [source.to_string_lossy().as_ref()],
-            )
-            .map_err(|error| error.to_string())?;
-        Ok(())
+        insert_source(&self.connection, &source)
     }
 
     pub(crate) fn cleanup_sources(&self) -> Result<BTreeSet<std::path::PathBuf>, String> {

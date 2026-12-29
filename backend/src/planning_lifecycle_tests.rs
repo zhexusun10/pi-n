@@ -19,7 +19,7 @@ fn planner_tool_snapshots_use_current_run_state_at_each_tool_start() {
     let mut candidate = {
         let mut runtime = primary.runtime.lock().unwrap();
         runtime.state.run_id = owner.into();
-        runtime.state.approved = true;
+        runtime.state.entry = crate::model::RunEntry::Compile { approved: true };
         runtime.state.graph.nodes = ["completed", "running", "rerun", "blocked"]
             .into_iter()
             .map(|name| Node {
@@ -95,6 +95,14 @@ fn planner_tool_snapshots_use_current_run_state_at_each_tool_start() {
     assert_eq!(data["nodeStatuses"]["running"], "completed");
 }
 
+// Commit only T1. No driver is running so each control can be raced against
+// the exact next call to jobs() without relying on a scheduler sleep.
+#[cfg(feature = "fixture")]
+fn opening(runtime: &mut Runtime, config: Config, goal: &str, images: Option<Vec<ImageAttachment>>) -> Result<String, String> {
+    runtime.open_direct_fixture(goal.into(), config, images)?;
+    Ok(runtime.state.run_id.clone())
+}
+
 #[test]
 fn startup_cleanup_recovers_unqueued_completed_workspaces_and_provisional_attempts() {
     let temp = tempfile::tempdir().unwrap();
@@ -104,26 +112,18 @@ fn startup_cleanup_recovers_unqueued_completed_workspaces_and_provisional_attemp
     let primary = service(&root);
     let id = {
         let mut runtime = primary.runtime.lock().unwrap();
-        runtime
-            .create_with_goal(
-                "test".into(),
-                Graph {
-                    nodes: vec![Node {
-                        isolated_workspace: None,
-                        id: "task".into(),
-                        task: "test".into(),
-                    }],
-                    edges: vec![],
-                },
-                config(&source),
-            )
-            .unwrap();
-        runtime.set_route("serial").unwrap();
-        runtime
-            .emit(EventKind::PublicationCompleted {
-                head: "test".into(),
-            })
-            .unwrap();
+        // Only Compile can publish managed workspaces. Leave its successful
+        // publication as the final event to model a crash before cleanup.
+        let graph = Graph {
+            nodes: vec![Node { id: "task".into(), task: "test".into(), isolated_workspace: Some(false) }],
+            edges: vec![],
+        };
+        runtime.create_with_goal("test".into(), graph, config(&source)).unwrap();
+        runtime.approve().unwrap();
+        let job = runtime.jobs().unwrap().remove(0);
+        runtime.finish(&job.execution, Ok((String::new(), "done".into()))).unwrap();
+        runtime.emit(EventKind::PublicationCompleted { head: "test".into() }).unwrap();
+        assert_eq!(runtime.state.phase, "completed");
         runtime.state.run_id.clone()
     };
     let workspace = crate::workspace::workspaces_parent(&root)
@@ -201,6 +201,61 @@ mod turn_lifecycle {
             runtime.state.run_id.clone()
         };
         (temp, service, run)
+    }
+
+    fn direct() -> (tempfile::TempDir, Arc<Service>, String) {
+        let temp = tempfile::tempdir().unwrap();
+        let repository = crate::fixture::repository(temp.path()).unwrap();
+        let service = service(&temp.path().join("runtime"));
+        let run = opening(&mut service.runtime.lock().unwrap(), config(&repository), "work", None).unwrap();
+        (temp, service, run)
+    }
+
+    #[test]
+    fn direct_admission_and_single_task_compile_have_disjoint_authority() {
+        let (_temp, service, run) = draft();
+        {
+            let mut runtime = service.runtime.lock().unwrap();
+            assert!(!runtime.state.execution_admitted());
+            assert!(runtime.jobs().unwrap().is_empty());
+            assert_eq!(runtime.state.phase, "awaiting_approval");
+            assert!(runtime.state.executions.is_empty());
+            let stop = serde_json::from_value(serde_json::json!({
+                "action":"stop", "runId":run, "directStartIndex":0, "directStartSequence":0,
+            })).unwrap();
+            let seen = runtime.state.event_cursor();
+            drop(runtime);
+            assert_eq!(dispatch_control(stop, &service).unwrap_err().code, ErrorCode::Conflict);
+            let mut runtime = service.runtime.lock().unwrap();
+            assert_eq!(runtime.state.event_cursor(), seen);
+            runtime.approve().unwrap();
+            assert!(runtime.state.approved() && runtime.state.execution_admitted());
+            assert_eq!(runtime.jobs().unwrap().len(), 1);
+        }
+        let (_temp, service, run) = direct();
+        let initial = service.runtime.lock().unwrap().store.load(&run).unwrap();
+        assert_eq!(initial.phase, "running");
+        assert!(initial.execution_admitted() && !initial.approved());
+        assert_eq!(initial.nodes["task"].status, "waiting");
+        assert!(initial.executions.is_empty());
+        assert!(initial.planning.is_none() && initial.planning_id.is_none());
+        assert!(initial.approval_sequence().is_none());
+        assert_eq!(initial.events.len(), 1);
+        assert!(matches!(initial.events[0].kind, EventKind::DirectOpened { .. }));
+        for action in ["approve", "reject"] {
+            let request = serde_json::from_value(serde_json::json!({
+                "action":action, "runId":run, "draftSequence":initial.event_cursor(),
+            })).unwrap();
+            assert_eq!(dispatch_control(request, &service).unwrap_err().code, ErrorCode::Conflict);
+        }
+        let mut runtime = service.runtime.lock().unwrap();
+        assert_eq!(runtime.state.event_cursor(), initial.event_cursor());
+        assert_eq!(runtime.jobs().unwrap().len(), 1);
+        let dispatched = runtime.store.load(&run).unwrap();
+        assert_eq!(dispatched.executions.len(), 1);
+        assert!(!dispatched.events.iter().any(|e| matches!(e.kind,
+            EventKind::PlanningStarted { .. } | EventKind::Created { .. } |
+            EventKind::Routed { .. } | EventKind::Approved { .. })));
     }
 
     fn approved() -> (tempfile::TempDir, Arc<Service>, String) {
@@ -583,11 +638,9 @@ mod turn_lifecycle {
 
     #[test]
     fn direct_retry_cannot_unpause_a_replacement_message() {
-        let (_temp, service, run) = draft();
+        let (_temp, service, run) = direct();
         service.driving.store(true, Ordering::SeqCst);
         let mut runtime = service.runtime.lock().unwrap();
-        runtime.set_route("serial").unwrap();
-        runtime.approve().unwrap();
         let task = runtime.jobs().unwrap().remove(0);
         runtime.pause(true).unwrap();
         runtime.request_execution_stop(None).unwrap();
@@ -672,8 +725,8 @@ mod turn_lifecycle {
         service.driving.store(true, Ordering::SeqCst);
         let error = approve(&reviewed).unwrap_err();
         assert_eq!(error.code.status(), 409);
-        assert!(!service.runtime.lock().unwrap().state.approved);
-        assert!(approve(&edited).unwrap().approved);
+        assert!(!service.runtime.lock().unwrap().state.approved());
+        assert!(approve(&edited).unwrap().approved());
     }
 
     #[test]
@@ -786,9 +839,9 @@ mod turn_lifecycle {
         let mut enabled = committed.config.clone().unwrap();
         enabled.auto_approve = true;
         save_config_projection(enabled, Some(run), &service, false).unwrap();
-        assert!(!service.runtime.lock().unwrap().state.approved);
+        assert!(!service.runtime.lock().unwrap().state.approved());
         let approved = turn.finish(Ok(committed)).unwrap();
-        assert!(approved.approved);
+        assert!(approved.approved());
         assert_eq!(*service.drive_signal.0.lock().unwrap(), 1);
         assert_eq!(
             approved
@@ -824,7 +877,7 @@ mod turn_lifecycle {
                 .approve_if_enabled(&service)
                 .unwrap()
                 .unwrap()
-                .approved
+                .approved()
         );
         assert_eq!(*service.drive_signal.0.lock().unwrap(), 1);
     }
@@ -842,7 +895,7 @@ mod turn_lifecycle {
             std::fs::remove_dir(&planning).unwrap();
         }
         std::fs::write(planning, "not a directory").unwrap();
-        let (error, summary) = fixture_direct("Keep this draft".into(), config(&repository))
+        let (error, summary) = fixture_graph("Keep this draft".into(), config(&repository))
             .observe(
                 &service,
                 PlannerCallbacks {
@@ -859,7 +912,7 @@ mod turn_lifecycle {
     }
 
     #[test]
-    fn direct_stop_at_run_started_keeps_the_undispatched_opening() {
+    fn direct_stop_after_commit_keeps_the_undispatched_opening() {
         let temp = tempfile::tempdir().unwrap();
         let repository = crate::fixture::repository(temp.path()).unwrap();
         let service = service(&temp.path().join("runtime"));
@@ -870,24 +923,17 @@ mod turn_lifecycle {
             name: None,
             original_path: None,
         }];
-        let result = fixture_direct("Review the screenshot".into(), config(&repository))
-            .images(Some(images.clone()))
-            .observe(
-                &service,
-                PlannerCallbacks {
-                    started: &mut |id, _| {
-                        let request = serde_json::from_value(serde_json::json!({
-                    "action": "stop", "runId": id, "directStartIndex": 0, "directStartSequence": 0,
-                })).unwrap();
-                        dispatch_control(request, &service).unwrap();
-                        command(&service, id, "stop");
-                    },
-                    route: &mut |_| {},
-                    line: &mut |_| {},
-                    preview: None,
-                },
-            )
-            .unwrap();
+        let id = opening(&mut service.runtime.lock().unwrap(), config(&repository),
+            "Review the screenshot", Some(images.clone())).unwrap();
+        let request = serde_json::from_value(serde_json::json!({
+            "action": "stop", "runId": id, "directStartIndex": 0, "directStartSequence": 0,
+        })).unwrap();
+        let result = dispatch_control(request, &service).unwrap();
+        let stale = serde_json::from_value(serde_json::json!({
+            "action": "stop", "runId": id, "directStartIndex": 0, "directStartSequence": 0,
+        })).unwrap();
+        assert!(dispatch_control(stale, &service).is_err());
+        assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), result.event_cursor());
         assert_eq!(result.phase, "paused");
         assert!(result.stop_requested && result.can_resume_node("task"));
         assert_eq!(
@@ -908,23 +954,59 @@ mod turn_lifecycle {
     }
 
     #[test]
-    fn direct_stop_after_finished_does_not_pause_the_completed_turn() {
+    fn direct_restart_after_admission_fences_old_stop_and_requires_explicit_resume() {
+        let (_temp, service, run) = direct();
+        let mut runtime = service.runtime.lock().unwrap();
+        let original = runtime.state.event_cursor();
+        let recovered = runtime.load_run(&run).unwrap();
+        assert!(recovered.paused && !recovered.approved());
+        assert!(recovered.execution_admitted());
+        assert!(recovered.executions.is_empty());
+        drop(runtime);
+        let stop = serde_json::from_value(serde_json::json!({
+            "action": "stop", "runId": run, "directStartIndex": 0, "directStartSequence": original,
+        })).unwrap();
+        assert_eq!(dispatch_control(stop, &service).unwrap_err().code, ErrorCode::Conflict);
+        let mut runtime = service.runtime.lock().unwrap();
+        assert!(runtime.approve().is_err());
+        assert!(runtime.jobs().unwrap().is_empty());
+        let saved = runtime.store.load(&run).unwrap();
+        assert!(saved.paused && saved.can_resume_node("task"));
+        runtime.resume_node("task").unwrap();
+        assert_eq!(runtime.jobs().unwrap().remove(0).task, "work");
+    }
+
+    #[test]
+    fn direct_image_write_failure_cannot_leave_an_admitted_run() {
         let temp = tempfile::tempdir().unwrap();
         let repository = crate::fixture::repository(temp.path()).unwrap();
-        let service = service(&temp.path().join("runtime"));
-        let run = {
+        let root = temp.path().join("runtime");
+        let service = service(&root);
+        let db = rusqlite::Connection::open(root.join("events.sqlite")).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER reject_images BEFORE INSERT ON events
+             WHEN NEW.kind='direct_opened'
+             BEGIN SELECT RAISE(ABORT,'reject opening images'); END;",
+        ).unwrap();
+        let mut runtime = service.runtime.lock().unwrap();
+        let error = opening(&mut runtime, config(&repository), "", Some(vec![ImageAttachment {
+            r#type: "image".into(), mime_type: "image/png".into(), data: "aGVsbG8=".into(),
+            name: None, original_path: None,
+        }])).unwrap_err();
+        assert!(error.contains("reject opening images"), "{error}");
+        assert!(!runtime.store.contains_run(&runtime.state.run_id).unwrap());
+        assert!(runtime.state.events.is_empty() && runtime.state.executions.is_empty());
+        assert!(runtime.state.graph.nodes.is_empty() && !runtime.state.execution_admitted());
+    }
+
+    #[test]
+    fn direct_stop_after_finished_does_not_pause_the_completed_turn() {
+        let (_temp, service, run) = direct();
+        {
             let mut runtime = service.runtime.lock().unwrap();
-            let graph = Graph {
-                nodes: vec![Node { isolated_workspace: None, id: "task".into(), task: "done".into() }],
-                edges: vec![],
-            };
-            runtime.create(graph, config(&repository)).unwrap();
-            runtime.set_route("serial").unwrap();
-            runtime.approve().unwrap();
             let job = runtime.jobs().unwrap().remove(0);
             runtime.finish(&job.execution, Ok((String::new(), "done".into()))).unwrap();
-            runtime.state.run_id.clone()
-        };
+        }
         // A delayed Stop can arrive either side of the driver's Settled event.
         let finished = command(&service, &run, "stop");
         assert!(!finished.paused && !finished.stop_requested);
@@ -941,18 +1023,15 @@ mod turn_lifecycle {
 
     #[test]
     fn direct_stop_before_dispatch_can_only_claim_the_observed_slot() {
-        let (_temp, service, run) = draft();
+        let (_temp, service, run) = direct();
         let stop = |index: usize, seen: i64| {
             let request = serde_json::from_value(serde_json::json!({
                 "action": "stop", "runId": run, "directStartIndex": index, "directStartSequence": seen,
             })).unwrap();
             dispatch_control(request, &service)
         };
-        assert!(stop(0, 0).is_err(), "a Graph draft has no Direct slots");
         let seen = {
             let mut runtime = service.runtime.lock().unwrap();
-            runtime.set_route("serial").unwrap();
-            runtime.approve().unwrap();
             let first = runtime.jobs().unwrap().remove(0);
             runtime.finish_test_turn(&first, "done");
             assert!(runtime.jobs().unwrap().is_empty());
@@ -971,7 +1050,7 @@ mod turn_lifecycle {
 
     #[test]
     fn direct_stop_cannot_cross_resume_of_an_undispatched_turn() {
-        let (_temp, service, run) = draft();
+        let (_temp, service, run) = direct();
         let stop = |sequence: Option<i64>| {
             let request = serde_json::from_value(serde_json::json!({
                 "action": "stop", "runId": run, "directStartIndex": 0, "directStartSequence": sequence,
@@ -979,9 +1058,7 @@ mod turn_lifecycle {
             dispatch_control(request, &service)
         };
         let opening = {
-            let mut runtime = service.runtime.lock().unwrap();
-            runtime.set_route("serial").unwrap();
-            runtime.approve().unwrap();
+            let runtime = service.runtime.lock().unwrap();
             runtime.state.events.last().unwrap().sequence
         };
         assert!(stop(Some(opening)).unwrap().can_resume_node("task"));
@@ -1003,11 +1080,9 @@ mod turn_lifecycle {
 
     #[test]
     fn direct_stop_fences_the_worker_without_losing_run_pause() {
-        let (_temp, service, run) = draft();
+        let (_temp, service, run) = direct();
         let (first, current) = {
             let mut runtime = service.runtime.lock().unwrap();
-            runtime.set_route("serial").unwrap();
-            runtime.approve().unwrap();
             let first = runtime.jobs().unwrap().remove(0);
             runtime.finish_test_turn(&first, "done");
             assert!(runtime.jobs().unwrap().is_empty());
@@ -1079,7 +1154,7 @@ if (process.env.PI_N_CONTINUE_INTERRUPTED !== 'true') {
   const id = arg('--session-id');
   const session = path.join(arg('--session-dir'), `test_${id}.jsonl`);
   const header = {type:'session',version:3,piNFormat:1,piNRunId:process.env.PI_N_ACTIVE_RUN_ID,id,cwd:process.cwd()};
-  const turn = {type:'message',id:'revision',parentId:null,message:{role:'user',content:'revise'}};
+  const turn = {type:'message',id:'revision',parentId:null,message:{role:'user',piNTurnId:process.env.PI_N_FIXTURE_TURN_ID,content:'revise'}};
   fs.writeFileSync(session, JSON.stringify(header)+'\n'+JSON.stringify(turn)+'\n');
   process.exit(1);
 }
@@ -1160,7 +1235,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
             .run(&service)
             .unwrap();
         assert_eq!(retried.run_id, run);
-        assert!(retried.approved);
+        assert!(retried.approved());
         assert_eq!(*service.drive_signal.0.lock().unwrap(), 1);
         assert!(!service.runtime.lock().unwrap().store.load(&run).unwrap().stop_requested);
     }
@@ -1180,7 +1255,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
 
         service.driving.store(true, Ordering::SeqCst);
         let approved = command(&service, &run, "approve");
-        assert!(approved.approved && !approved.stop_requested);
+        assert!(approved.approved() && !approved.stop_requested);
         let mut runtime = service.runtime.lock().unwrap();
         let job = runtime.jobs().unwrap().remove(0);
         runtime.finish(&job.execution, Ok((String::new(), "done".into()))).unwrap();
@@ -1352,9 +1427,9 @@ fn restart_recovers_current_planning_and_leaves_legacy_files_untouched() {
         let state = snapshot(&restored).unwrap();
         assert_eq!(state.run_id, id);
         assert_eq!(state.phase, "planning_failed");
-        assert_eq!(state.plan_type.as_deref(), Some("graph"));
+        assert_eq!(state.plan_type(), Some("graph"));
         assert_eq!(state.original_goal, "Original goal");
-        assert!(!state.approved);
+        assert!(!state.approved());
         assert!(state.executions.is_empty());
         let summary = state.planning.as_ref().unwrap();
         assert_eq!(summary.roles["planner"].tools, 1);
@@ -1565,7 +1640,7 @@ fn git_planning_failure_diagnostics_survive_restart() {
     recover_plannings(&restarted).unwrap();
     let restored = history(id, &restarted).unwrap();
     assert_eq!(restored.phase, "planning_failed");
-    assert!(!restored.approved);
+    assert!(!restored.approved());
     assert!(restored.executions.is_empty());
     assert_eq!(
         restored.planning.as_ref().unwrap().error.as_deref(),

@@ -213,7 +213,12 @@ fn assert_replays(
         {
             let mut retry = body.clone();
             retry["action"] = json!(action);
-            let result = post(service, "control", retry).unwrap();
+            let result = post(service, "control", retry);
+            if body["action"] != action {
+                conflict(result.unwrap_err());
+                continue;
+            }
+            let result = result.unwrap();
             assert_eq!(result["planningId"], current);
             let receipts: Vec<_> = result["events"]
                 .as_array()
@@ -366,7 +371,12 @@ fn delayed_planner_commands_cannot_cross_attempts_or_replay_on_a_new_owner() {
     let mut refused = stale(&run, &b.plan, ACTIONS[1]);
     for action in [ACTIONS[1], ACTIONS[1], ACTIONS[0]] {
         refused["action"] = json!(action);
-        post(&s, "control", refused.clone()).unwrap();
+        let outcome = post(&s, "control", refused.clone());
+        if action == ACTIONS[1] {
+            outcome.unwrap();
+        } else {
+            conflict(outcome.unwrap_err());
+        }
     }
     {
         let rt = s.runtime.lock().unwrap();

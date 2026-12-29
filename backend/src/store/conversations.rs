@@ -23,6 +23,7 @@ pub struct ConversationSummary {
     pub last_sequence: i64,
     pub plan_type: Option<String>,
     pub phase: RunPhase,
+    pub live: bool,
     pub has_active_executions: bool,
     pub planner_running: bool,
 }
@@ -65,7 +66,7 @@ impl super::Store {
                 "SELECT timestamp, (
                     SELECT json_extract(payload, '$.goal')
                     FROM events
-                    WHERE run_id = ?1 AND kind IN ('planning_started', 'created')
+                    WHERE run_id = ?1 AND kind IN ('planning_started', 'created', 'direct_opened')
                     ORDER BY sequence LIMIT 1
                  )
                  FROM events
@@ -301,6 +302,8 @@ fn read_single_run_summary_from(
         .query(params![id, after_sequence])
         .map_err(|e| e.to_string())?;
     let mut latest = None;
+    let mut entry = super::EntryCheck::from_state(&state);
+    entry.occupied |= after_sequence > 0;
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let sequence = row.get(0).map_err(|e| e.to_string())?;
         let timestamp = row.get(1).map_err(|e| e.to_string())?;
@@ -310,6 +313,9 @@ fn read_single_run_summary_from(
         *replay_bytes = replay_bytes.saturating_add(payload.map_or(0, str::len));
         let kind = payload.and_then(|payload| super::reduced_event(payload).ok());
         let succeeded = kind.is_some_and(|kind| {
+            if entry.observe(&kind).is_err() {
+                return false;
+            }
             // Invalid references in a damaged Run must not poison the cache
             // mutex or prevent unrelated Runs/settings from loading.
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -367,8 +373,9 @@ fn build_summary(state: &Snapshot, updated_at: u64, last_sequence: i64) -> Optio
         title,
         updated_at,
         last_sequence,
-        plan_type: state.plan_type.clone(),
+        plan_type: state.plan_type().map(str::to_owned),
         phase: state.phase,
+        live: state.turn_live(facts),
         has_active_executions: facts.has_active_executions(),
         planner_running: facts.planner_running,
     })

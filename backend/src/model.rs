@@ -110,6 +110,135 @@ pub enum WorkbenchInput {
     Prepared,
 }
 
+/// Only the first committed event can establish the origin of a Direct Run.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectOrigin {
+    Standalone,
+    HomePrompt,
+    HomePrepared,
+    Imported,
+}
+
+impl DirectOrigin {
+    pub(crate) fn workbench_input(self) -> Option<WorkbenchInput> {
+        match self {
+            Self::HomePrompt => Some(WorkbenchInput::Prompt),
+            Self::HomePrepared => Some(WorkbenchInput::Prepared),
+            Self::Standalone | Self::Imported => None,
+        }
+    }
+}
+
+/// One durable authority for mode and execution. A single-node graph is
+/// still a Compile Run and cannot acquire authority through its shape.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RunEntry {
+    #[default]
+    Empty,
+    Direct { origin: DirectOrigin },
+    Compile { approved: bool },
+}
+
+impl RunView {
+    pub fn execution_admitted(&self) -> bool {
+        match self.entry {
+            RunEntry::Empty => false,
+            RunEntry::Direct { .. } => true,
+            RunEntry::Compile { approved } => approved,
+        }
+    }
+
+    pub fn approved(&self) -> bool {
+        matches!(self.entry, RunEntry::Compile { approved: true })
+    }
+
+    pub fn direct_origin(&self) -> Option<DirectOrigin> {
+        match self.entry {
+            RunEntry::Direct { origin } => Some(origin),
+            _ => None,
+        }
+    }
+
+    pub fn is_direct(&self) -> bool {
+        self.direct_origin().is_some()
+    }
+
+    pub fn plan_type(&self) -> Option<&'static str> {
+        match self.entry {
+            RunEntry::Empty => None,
+            RunEntry::Direct { .. } => Some("serial"),
+            RunEntry::Compile { .. } => Some("graph"),
+        }
+    }
+}
+
+pub(crate) fn direct_graph(goal: &str) -> Graph {
+    Graph {
+        nodes: vec![Node { id: "task".into(), task: goal.into(), isolated_workspace: None }],
+        edges: Vec::new(),
+    }
+}
+
+/// The original selector and effective delivery intent are compared before
+/// looking up a live writer. The ticket is the event's business request ID.
+/// An instance alone is a label, never a transferable launch capability.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InputIdentity {
+    pub action: InputAction,
+    pub execution_id: Option<String>,
+    pub branch_sequence: Option<i64>,
+    pub command_instance: Option<String>,
+    pub literal_slash: bool,
+    pub follow_up: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputAction {
+    Intervene,
+    Steer,
+    InterruptSteer,
+    ContinueMerger,
+    SteerPlanner,
+    InterruptSteerPlanner,
+}
+
+#[cfg(test)]
+impl InputIdentity {
+    pub(crate) fn fixture(action: InputAction) -> Self {
+        Self {
+            action,
+            execution_id: None,
+            branch_sequence: None,
+            command_instance: None,
+            literal_slash: false,
+            follow_up: false,
+        }
+    }
+}
+
+/// A point-in-time workbench action. This is never part of the journal
+/// or a checkpoint and cannot authorize the subsequent command.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectRecovery {
+    #[ts(inline)]
+    pub action: DirectRecoveryAction,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub execution_id: Option<String>,
+    #[ts(type = "number")]
+    pub recovery_sequence: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectRecoveryAction { Resume, Wait, New, Reinvoke, None }
+
 /// A Planner continuation owns the original dispatch, not a new prompt.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -277,6 +406,98 @@ pub struct Config {
     pub environment: Option<EnvironmentConfig>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectRoles {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node_agent: Option<RoleModelConfig>,
+}
+
+/// A Direct conversation owns a project and a Node Agent selection. Compile
+/// preferences never enter its opening event, checkpoint or client snapshot.
+#[derive(Clone, Debug, Serialize, Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DirectConfig {
+    pub repository: String,
+    pub model: String,
+    #[serde(default = "default_thinking_level")]
+    #[ts(type = "ThinkingLevel")]
+    pub thinking_level: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, inline)]
+    pub role_models: Option<DirectRoles>,
+    #[cfg(feature = "fixture")]
+    #[ts(skip)]
+    #[serde(default = "test_engine")]
+    pub engine: String,
+    #[cfg(feature = "fixture")]
+    #[ts(skip)]
+    #[serde(default = "test_command")]
+    pub pi_command: String,
+    #[cfg(feature = "fixture")]
+    #[ts(skip)]
+    #[serde(default = "test_args")]
+    pub pi_args: Vec<String>,
+}
+
+impl From<Config> for DirectConfig {
+    fn from(mut config: Config) -> Self {
+        let node_agent = config.role_models.remove("nodeAgent");
+        Self {
+            repository: config.repository,
+            model: config.model,
+            thinking_level: config.thinking_level,
+            role_models: node_agent.map(|node| DirectRoles { node_agent: Some(node) }),
+            #[cfg(feature = "fixture")]
+            engine: config.engine,
+            #[cfg(feature = "fixture")]
+            pi_command: config.pi_command,
+            #[cfg(feature = "fixture")]
+            pi_args: config.pi_args,
+        }
+    }
+}
+
+impl From<&Config> for DirectConfig {
+    fn from(config: &Config) -> Self {
+        config.clone().into()
+    }
+}
+
+impl Default for DirectConfig {
+    fn default() -> Self {
+        Config::default().into()
+    }
+}
+
+/// Adapt the source-only, single-worker conversation to shared execution
+/// code. No saved preferences or Planner role participate in this conversion.
+impl From<&DirectConfig> for Config {
+    fn from(config: &DirectConfig) -> Self {
+        Self {
+            repository: config.repository.clone(),
+            model: config.model.clone(),
+            thinking_level: config.thinking_level.clone(),
+            role_models: config.role_models.as_ref().and_then(|roles| roles.node_agent.clone())
+                .map(|node| ("nodeAgent".to_owned(), node)).into_iter().collect(),
+            max_parallel: 1,
+            max_feedback: 0,
+            feedback_enabled: false,
+            auto_approve: false,
+            post_task_review: false,
+            isolated_workspaces_enabled: false,
+            environment: None,
+            #[cfg(feature = "fixture")]
+            engine: config.engine.clone(),
+            #[cfg(feature = "fixture")]
+            pi_command: config.pi_command.clone(),
+            #[cfg(feature = "fixture")]
+            pi_args: config.pi_args.clone(),
+        }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -323,6 +544,24 @@ pub(crate) fn node_agent_settings(
 }
 
 impl Config {
+    /// Keep the destination's own graph and Planner defaults when copying
+    /// a Direct conversation's user-selected project and execution model.
+    pub(crate) fn with_direct_selection(mut self, source: &Config) -> Self {
+        self.repository.clone_from(&source.repository);
+        self.model.clone_from(&source.model);
+        self.thinking_level.clone_from(&source.thinking_level);
+        self.role_models.remove("nodeAgent");
+        if let Some(node) = source.role_models.get("nodeAgent") {
+            self.role_models.insert("nodeAgent".into(), node.clone());
+        }
+        self
+    }
+
+    pub(crate) fn apply_workspace_preferences(&mut self, saved: &Config) {
+        self.feedback_enabled = saved.feedback_enabled;
+        self.isolated_workspaces_enabled = saved.isolated_workspaces_enabled;
+    }
+
     /// Saved Node Agent settings, before process-level environment overrides.
     pub fn node_agent_settings(&self) -> RoleModelConfig {
         node_agent_settings(&self.model, &self.thinking_level, &self.role_models)
@@ -899,6 +1138,15 @@ fn delivery_identity<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D
     Ok(id)
 }
 
+// A queue claim must be explicit. Dropping this field during decoding
+// could turn a history-only record into runnable input on replay.
+fn require_queued_input<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    if !bool::deserialize(d)? {
+        return Err(serde::de::Error::custom("Unsupported non-queued node message"));
+    }
+    Ok(true)
+}
+
 fn require_planner_metadata<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     if !bool::deserialize(d)? {
         return Err(serde::de::Error::custom("Unsupported Planner steer receipt format"));
@@ -909,6 +1157,16 @@ fn require_planner_metadata<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bo
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EventKind {
+    /// Complete opening input. The host requirement is durable, its live
+    /// reservation and the private payload of a prepared call never are.
+    DirectOpened {
+        goal: String,
+        config: DirectConfig,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        images: Option<Vec<ImageAttachment>>,
+        literal_slash: bool,
+        origin: DirectOrigin,
+    },
     /// A conversation exists before its graph has been compiled.
     PlanningStarted {
         goal: String,
@@ -921,6 +1179,7 @@ pub enum EventKind {
     },
     /// A Planner steer has been accepted by Pi^n, but not necessarily by Pi.
     PlannerSteerSubmitted {
+        identity: InputIdentity,
         #[serde(deserialize_with = "require_planner_metadata")]
         receipt_in_metadata: bool,
         #[serde(deserialize_with = "delivery_identity")]
@@ -1210,6 +1469,7 @@ pub enum EventKind {
         execution_id: String,
     },
     Steered {
+        identity: InputIdentity,
         #[serde(deserialize_with = "delivery_identity")]
         execution_id: String,
         node: String,
@@ -1242,14 +1502,17 @@ pub enum EventKind {
         scope: WithdrawalScope,
         messages: Vec<RecalledMessage>,
     },
-    /// A passive message; queued turns accompany the next normal dispatch.
+    /// An intervention queued for the next normal dispatch.
     NodeMessaged {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        identity: Option<InputIdentity>,
         node: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         literal_slash: bool,
         instruction: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         images: Option<Vec<ImageAttachment>>,
+        #[serde(deserialize_with = "require_queued_input")]
         queued: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
@@ -1313,6 +1576,8 @@ pub enum EventKind {
         continuation: FeedbackContinuation,
     },
     Invalidated {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        identity: Option<InputIdentity>,
         nodes: Vec<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         literal_slash: bool,
@@ -1433,6 +1698,7 @@ pub enum EventKind {
     /// An opening on a new execution, committed alongside MergerStarted.
     /// The request is replayable but never enters a live Steer queue.
     MergerContinued {
+        identity: InputIdentity,
         execution_id: String,
         previous_execution_id: String,
         node: String,
@@ -1516,6 +1782,7 @@ impl EventKind {
     /// The only durable transitions that can establish or change a Run's project.
     pub(crate) fn repository_binding(&self) -> Option<&str> {
         match self {
+            Self::DirectOpened { config, .. } => Some(&config.repository),
             Self::Created { config, .. }
             | Self::PlanningStarted { config, .. }
             | Self::DraftEdited { config, .. } => Some(&config.repository),
@@ -1525,11 +1792,37 @@ impl EventKind {
 
     pub(crate) fn validate_current_format(&self) -> Result<(), String> {
         match self {
+            Self::DirectOpened { goal, images, literal_slash, origin, .. }
+                if (*origin != DirectOrigin::Imported && !has_message_content(goal, images.as_deref()))
+                    || (*literal_slash && !goal.starts_with('/')) =>
+            {
+                return Err("Invalid Direct opening input".into());
+            }
+            Self::Routed { plan_type, .. } if plan_type != "graph" => {
+                return Err("Unsupported graph routing event".into());
+            }
+            Self::PlanningStarted { plan_type, .. } if plan_type.as_deref().is_some_and(|mode| mode != "graph") => {
+                return Err("Unsupported Planner route".into());
+            }
+            Self::PlanningStarted { planning, .. } | Self::Created { planning: Some(planning), .. }
+                if planning.plan_type.as_deref().is_some_and(|mode| mode != "graph") =>
+            {
+                return Err("Unsupported Planner summary route".into());
+            }
             Self::Started { execution, .. } | Self::MergerStarted { execution } => {
                 require_revision(execution.revision)?;
                 if !execution.output.is_empty() {
                     return Err("Executions must start without inline output".into());
                 }
+            }
+            Self::NodeMessaged { queued: false, .. } => {
+                return Err("Unsupported non-queued node message".into());
+            }
+            Self::Invalidated { request_id, identity, .. }
+            | Self::NodeMessaged { request_id, identity, .. }
+                if identity.is_some() != request_id.is_some() =>
+            {
+                return Err("Incomplete node input request identity".into());
             }
             Self::Invalidated { prepared_session: Some(session), request_id, human, .. }
                 if !human || session.is_empty() || request_id.as_deref().is_none_or(str::is_empty) =>
@@ -1614,8 +1907,6 @@ pub struct Snapshot {
     pub run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan_type: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planning_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1711,7 +2002,7 @@ impl Snapshot {
     /// Only Direct opts out of dependency scheduling. A draft with no
     /// nodes or no explicit workspace choices is still a graph.
     pub(crate) fn planner_workspaces(&self) -> bool {
-        self.plan_type.as_deref() != Some("serial")
+        !self.is_direct()
     }
 
     /// Shared results have no commit. A sealed commit remains private until
@@ -1863,7 +2154,7 @@ impl Snapshot {
         if changed {
             self.reconcile_feedback_inputs();
         }
-        if !self.approved {
+        if !self.approved() {
             self.lifecycle.advance(Transition::Draft { empty: self.graph.nodes.is_empty() });
         } else if changed {
             self.publication = None;
@@ -1966,6 +2257,17 @@ impl Snapshot {
         }
     }
 
+    /// Only used when the app has no saved defaults. Internal execution
+    /// limits for a Direct slot must never become preferences for future Runs.
+    pub(crate) fn settings_seed(&self) -> Option<Config> {
+        let config = self.config.as_ref()?;
+        Some(if self.is_direct() {
+            Config::default().with_direct_selection(config)
+        } else {
+            config.clone()
+        })
+    }
+
     /// Creation config overlaid with this conversation's saved model selection.
     /// Non-model settings and repository stay with the original configuration.
     pub fn effective_config(&self) -> Option<Config> {
@@ -1979,7 +2281,7 @@ impl Snapshot {
     }
 
     fn recovery_is_idle(&self) -> bool {
-        self.approved
+        self.execution_admitted()
             // Between DAG dispatch and delivery there may be no live writer.
             // An unrelated failure must not turn Pause into a run-wide retry.
             && !(self.planner_workspaces() && self.scheduling_in_progress() && !self.paused)
@@ -2020,8 +2322,7 @@ impl Snapshot {
     /// Direct has no graph-wide Resume button. Stop or crash recovery can
     /// pause its only task before Started, with no failed attempt to retry.
     pub(crate) fn paused_direct_task(&self) -> bool {
-        self.plan_type.as_deref() == Some("serial")
-            && self.approved
+        self.is_direct()
             && self.paused
             && self.phase == RunPhase::Paused
             && self.graph.nodes.len() == 1
@@ -2061,7 +2362,7 @@ impl Snapshot {
             || self
                 .nodes
                 .values()
-                .any(|node| node.status == "running" || (self.approved && node.status == "dirty"))
+                .any(|node| node.status == "running" || (self.execution_admitted() && node.status == "dirty"))
     }
 
     pub fn is_node_user_paused(&self, node: &str) -> bool {

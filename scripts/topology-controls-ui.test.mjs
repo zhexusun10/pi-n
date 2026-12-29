@@ -184,12 +184,12 @@ test("server permissions bind topology controls, editor locks and publication re
     await page.locator(".react-flow__pane").click({ button: "right", position: { x: 12, y: 12 } });
     await checkDisabled(page.getByRole("menuitem", { name: "New node" }), /publication/);
     await page.keyboard.press("Escape");
-    state = { ...state, ...runFixture(runId, 11), phase: "publication_failed", approved: true,
+    state = { ...state, ...runFixture(runId, 11, { workbench: { publication: "failed" } }), phase: "publication_failed", approved: true,
       publication: { status: "failed", heads: [], repository: "/a", error: "Conflict" },
       capabilities: runCapabilitiesFixture(runId, 11, { retryPublication: { allowed: false, reason: "running" } }) };
     await checkDisabled(button("Retry publication"), /running tasks/);
     assert.deepEqual(calls, []);
-    state = { ...state, ...runFixture(runId, 17, { allow: ["retryPublication"] }) };
+    state = { ...state, ...runFixture(runId, 17, { allow: ["retryPublication"], workbench: { publication: "failed" } }) };
     await button("Retry publication").click();
     await waitFor(() => calls.length > 0);
     assert.deepEqual(calls.map(({ runId, action, recoverySequence }) => [runId, action, recoverySequence]),
@@ -308,7 +308,8 @@ test("topology Pause/Continue controls running nodes and distinguishes paused at
   const execution = (id, node, status) => ({ id, node, status, revision: 1, attempt: 1, sessionId: id,
     worktree: "/work", before: "", after: null, output: "", startedAt: 1000, completedAt: status === "running" ? null : 2000 });
   const running = cursor => runFixture("pause-run", cursor, { ...workerActivity, scheduling: true, allow: ["pause"] });
-  const paused = cursor => runFixture("pause-run", cursor, { canResume: true, allow: ["resume"] });
+  const paused = cursor => runFixture("pause-run", cursor, { canResume: true, allow: ["resume"],
+    workbench: { graphOverride: "paused", resumingPausedWork: cursor < 12, hasOtherFailures: true } });
   let current = { ...running(1), config, planType: "graph", approved: true, paused: false, phase: "running",
     originalGoal: "Pause graph", graph: { nodes: [{ id: "task", task: "Work" }, { id: "broken", task: "Failed independently" }], edges: [] },
     nodes: { task: { status: "running", revision: 1, instruction: "", error: null }, broken: { status: "failed", revision: 1, instruction: "", error: "Provider failed" } },
@@ -341,7 +342,7 @@ test("topology Pause/Continue controls running nodes and distinguishes paused at
         actions.push(body);
         assert.equal(body.runId, current.runId);
         assert.equal(body.node, undefined, "topology controls stay global even with a node selected");
-        current = body.action === "pause" ? { ...current, ...runFixture(current.runId, 4, workerActivity), paused: true, phase: "paused" }
+        current = body.action === "pause" ? { ...current, ...runFixture(current.runId, 4, { ...workerActivity, workbench: { graphOverride: "pausing" } }), paused: true, phase: "paused" }
           : current.nodes.task.status === "paused" ? { ...current, paused: false, ...running(current.eventCursor + 1), phase: "running",
             nodes: { ...current.nodes, task: { ...current.nodes.task, status: "running", error: null } },
             executions: [...current.executions, { ...execution("second", "task", "running"), attempt: 2 }] }
@@ -418,7 +419,7 @@ test("topology Pause/Continue controls running nodes and distinguishes paused at
     // A paused Run can still project a completed phase after a restart. The
     // explicit pause state must keep Continue usable instead of latching the
     // terminal-phase disable rule.
-    current = { ...current, paused: true, ...runFixture(current.runId, 14, { allow: ["resume"] }), phase: "completed",
+    current = { ...current, paused: true, ...runFixture(current.runId, 14, { allow: ["resume"], workbench: { graphOverride: "paused" } }), phase: "completed",
       nodes: { task: { ...current.nodes.task, status: "completed" }, broken: { ...current.nodes.broken, status: "completed" } },
       executions: current.executions.map(item => item.status === "running" ? { ...item, status: "completed", completedAt: 4000 } : item) };
     const restartContinue = bottom.getByRole("button", { name: "Resume", exact: true });

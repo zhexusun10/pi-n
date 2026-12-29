@@ -85,13 +85,14 @@ impl RevisionDelta {
     }
 }
 
-/// Provisional runtime facts for a Planner edit. Re-evaluate at commit.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PlannerRevisionContext {
-    pub graph: Graph,
-    pub completed_nodes: BTreeSet<String>,
-    pub approved: bool,
+ir::graph_record! {
+    /// Provisional runtime facts for a Planner edit. Re-evaluate at commit.
+    #[derive(Clone, Debug)]
+    pub struct PlannerRevisionContext {
+        pub graph: Graph,
+        pub completed_nodes: BTreeSet<String>,
+        pub approved: bool,
+    }
 }
 
 impl PlannerRevisionContext {

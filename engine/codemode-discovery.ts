@@ -1,4 +1,5 @@
 // Keep the session's tool policy separate from Pi's native discovery and execution.
+import { captureOutputLimit } from './pi-output-compat.ts';
 import { samePath } from './path-identity.mjs';
 import { markScriptOnly } from './codemode-request.ts';
 import { syncScriptJobCommand, withBackgroundCodemode } from './codemode-background.ts';
@@ -221,6 +222,9 @@ export function discoveryExtensions(preference: CodeMode, directory: string, glo
     })({
       ...pi,
       setActiveTools: names => selection?.setMcpTools(names),
+      registerTool(tool) {
+        pi.registerTool({ ...tool, execute: (...args) => captureOutputLimit('pi-mcp', () => tool.execute(...args)) });
+      },
       on: new Proxy(pi.on, {
         apply(register, _, [name, handler]) {
           if (name !== 'session_start') return Reflect.apply(register, pi, [name, handler]);

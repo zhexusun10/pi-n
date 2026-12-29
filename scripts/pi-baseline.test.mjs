@@ -95,6 +95,58 @@ test('Pi runtime keeps upstream Read and Bash limits without extensions', async 
   assert.equal(readFileSync(fullOutputPath, 'utf8'), bashOutput);
 });
 
+test('MCP reports text clipping even if the spill fails, without confusing files or sibling calls', async t => {
+  installPiRuntimeResolver();
+  const { captureOutputLimit, writeOutputFile } = await import('../engine/pi-output-compat.ts');
+  const { convertMcpResult } = await import('../pi/packages/coding-agent/src/extensions/mcp/tools.ts');
+  const run = text => captureOutputLimit('pi-mcp', () =>
+    convertMcpResult('test', 'output', { content: [{ type: 'text', text }] }));
+  const explicit = await captureOutputLimit('pi-mcp', async () => ({
+    details: { truncation: { truncated: true, totalBytes: 500 } },
+  }));
+  assert.deepEqual(explicit.details.truncation, { truncated: true, totalBytes: 500 });
+  const large = '字'.repeat(10000);
+  const warning = 'Warning: truncated output (original token count: 9000)\nTotal output lines: 5';
+  const [short, clipped, parent] = await Promise.all([
+    run(warning), run(large), captureOutputLimit('pi-codemode', async () => {
+      const child = await run(large);
+      t.after(() => rmSync(child.details.fullOutputPath, { force: true }));
+      assert.equal(child.details.truncation.truncated, true);
+      const file = await writeOutputFile('pi-codemode', '.png', new Uint8Array([1]));
+      t.after(() => rmSync(file, { force: true }));
+      return { details: {} };
+    }),
+  ]);
+  t.after(() => rmSync(clipped.details.fullOutputPath, { force: true }));
+  assert.equal(short.details.truncation.truncated, false);
+  assert.equal(parent.details.truncation.truncated, false);
+  assert.equal(clipped.details.truncation.truncated, true);
+  assert.equal(readFileSync(clipped.details.fullOutputPath, 'utf8'), large);
+  // Pin all temp-directory sources to a regular file for this call only.
+  const env = ['TMPDIR', 'TEMP', 'TMP'].map(key => [key, process.env[key]]);
+  try {
+    for (const [key] of env) process.env[key] = clipped.details.fullOutputPath;
+    const failed = await run(large);
+    assert.equal(failed.details.fullOutputPath, undefined);
+    assert.equal(failed.details.truncation.truncated, true);
+    const binary = await captureOutputLimit('pi-mcp', async () => {
+      await assert.rejects(writeOutputFile('pi-mcp', '.txt', new Uint8Array([1])));
+      return { details: {} };
+    });
+    assert.equal(binary.details.truncation.truncated, false);
+    const script = await captureOutputLimit('pi-codemode', async () => {
+      await assert.rejects(writeOutputFile('pi-codemode', '.txt', large));
+      return { details: {} };
+    });
+    assert.equal(script.details.truncation.truncated, true);
+  } finally {
+    for (const [key, original] of env) {
+      if (original === undefined) delete process.env[key];
+      else process.env[key] = original;
+    }
+  }
+});
+
 test('a prepared Pi runtime routes only Bash and Code Mode text logs after the session is bound', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'pi-n-bound-logs-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));

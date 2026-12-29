@@ -316,12 +316,11 @@ export class RunSnapshotStore {
       shard.phase = summary.phase;
       shard.summarySequence = summary.lastSequence ?? -1;
       shard.writer = summaryHasWriter(summary);
-      shard.live = shard.writer || runHasLiveWork(summary.phase);
+      shard.live = summary.live === true;
       shard.suspended = false;
       // An index read cannot retire the first full read or acknowledge a push.
       if (shard.failedPolls || shard.busyPolls) continue;
-      if (shard.live ||
-          (summary.phase === "followup" && summary.planType === "graph")) this.push(summary.runId);
+      if (shard.live) this.push(summary.runId);
     }
     this.indicators.seed(accepted);
   }

@@ -51,39 +51,11 @@ pub(in crate::server) fn live_planner(
 }
 
 impl Input {
-    /// The request ID is unique across Planner attempts in a Run, not across
-    /// roles. Replay the original submission and all its existing status events.
-    fn planner_recorded(&self, state: &Snapshot, plan: &str) -> ApiResult<bool> {
-        let mut recorded = false;
-        for event in &state.events {
-            let EventKind::PlannerSteerSubmitted {
-                planning_id,
-                request_id,
-                instruction,
-                images,
-                ..
-            } = &event.kind
-            else {
-                continue;
-            };
-            if request_id != &self.request_id {
-                continue;
-            }
-            if recorded || planning_id != plan || !self.matches(instruction, images.as_deref()) {
-                return Err(ApiError::conflict(
-                    "Planner steer request ID was already used for another attempt or message",
-                ));
-            }
-            recorded = true;
-        }
-        Ok(recorded)
-    }
-
     pub(super) fn send_planner(self, service: &Arc<Service>, plan: String) -> ApiResult<CapturedSnapshot> {
         let deadline = Instant::now() + Duration::from_secs(8);
         let bound = loop {
             let runtime = self.runtime(service)?;
-            if self.planner_recorded(&runtime.state, &plan)? {
+            if self.recorded(&runtime.state, &plan)? {
                 return Ok(runtime.capture_snapshot());
             }
             if let Some(rpc) = live_planner(service, &runtime, &plan)? {
@@ -117,7 +89,7 @@ impl Input {
             Ok(claim())
         };
         let mut runtime = self.runtime(service)?;
-        if self.planner_recorded(&runtime.state, &plan)? {
+        if self.recorded(&runtime.state, &plan)? {
             return Ok(runtime.capture_snapshot());
         }
         let current = live_planner(service, &runtime, &plan)?.ok_or_else(changed)?;
@@ -132,6 +104,7 @@ impl Input {
             Err(error) => Err(error),
         };
         events.push(EventKind::PlannerSteerSubmitted {
+            identity: self.identity,
             receipt_in_metadata: true,
             planning_id: plan,
             request_id: self.request_id,
@@ -148,7 +121,7 @@ impl Input {
         slot: InputSlot,
         events: &mut Vec<EventKind>,
     ) -> ApiResult<Reservation> {
-        let command = self.instruction.starts_with('/') && !self.literal_slash;
+        let command = self.instruction.starts_with('/') && !self.identity.literal_slash;
         let note = if command { None } else {
             pending_rework_note(&runtime.state, bound.revision_run_id.as_deref())
         };

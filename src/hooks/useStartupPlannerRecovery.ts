@@ -31,19 +31,19 @@ export function useStartupPlannerRecovery(options: Options) {
   const [recovered, setRecovered] = useState<PlanningSummary | null>(null);
   const [detached, setDetached] = useState(false);
   const running = state.planning?.status === "running";
-  const discover = ready && !detached && !busy && !isPlanning && !!repository &&
+  const discover = state.planType !== "serial" && ready && !detached && !busy && !isPlanning && !!repository &&
     (!hasCurrentPlanningRun(state, repository) || running || state.phase === "planning");
   const runId = state.runId;
   useEffect(() => {
     if (!discover) { setRecovered(null); return; }
     const scope = recovery.capture(repository);
     const abort = new AbortController();
-    const current = () => !abort.signal.aborted && recovery.current(scope);
+    const current = () => !abort.signal.aborted && recovery.current(scope) && snapshots.getView().planType !== "serial";
     const belongs = (summary: PlanningSummary) => !!summary.runId && !snapshots.isDeleted(summary.runId) &&
       workspaceKey(summary.repository || "") === workspaceKey(repository) && (!runId || summary.runId === runId);
     const select = (snapshot: Snapshot, since: number) => {
       const switched = snapshot.runId !== snapshots.getView().runId;
-      if (!current() || !snapshotBelongsToWorkspace(snapshot, repository) || (runId && snapshot.runId !== runId) ||
+      if (!current() || snapshot.planType !== "graph" || !snapshotBelongsToWorkspace(snapshot, repository) || (runId && snapshot.runId !== runId) ||
         !snapshots.commit(snapshot, { since, view: "select" })) return false;
       const selected = snapshots.getView();
       if (!current() || !snapshots.connected(since) || selected.runId !== snapshot.runId) return false;
@@ -106,11 +106,12 @@ export function useStartupPlannerRecovery(options: Options) {
   // A persisted turn can reattach immediately after a stream drop. Do not erase
   // a discovered turn just because its snapshot has no planning summary yet.
   useEffect(() => {
+    if (state.planType === "serial") return;
     const next = recoveredPlanningForDisplay(state.planning, recovered, isPlanning, busy);
     if (next === undefined || (next?.planningId === recovered?.planningId && next?.status === recovered?.status)) return;
     setRecovered(next);
     if (next) onAttach(next);
-  }, [state.planning, recovered, isPlanning, busy, onAttach]);
+  }, [state.planType, state.planning, recovered, isPlanning, busy, onAttach]);
   const detach = () => { setDetached(true); setRecovered(null); };
-  return { recoveredPlanning: recovered, detachPlanningRecovery: detach };
+  return { recoveredPlanning: state.planType === "serial" ? null : recovered, detachPlanningRecovery: detach };
 }

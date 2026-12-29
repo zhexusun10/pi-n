@@ -11,11 +11,12 @@ test('persisted graph route cannot auto-approve a single task node as serial', (
   assert.equal(deduceRouteType({ graph: { ...graph, nodes: [] } }), 'undecided');
 });
 
-test('incomplete recovery uses committed route evidence without graph-shape inference', () => {
+test('incomplete recovery requires the entry projection and never infers authority from history', () => {
   const graph = { nodes: [{ id: 'task', task: 'Review' }], edges: [] };
-  assert.equal(deduceRouteType({ graph, events: [{ type: 'routed', plan_type: 'graph' }] }), 'graph');
-  assert.equal(deduceRouteType({ graph, planType: 'undecided', events: [{ type: 'routed', plan_type: 'graph' }] }), 'graph');
-  assert.equal(deduceRouteType({ graph, planning: { planType: 'graph' } }), 'graph');
+  assert.equal(deduceRouteType({ graph, events: [{ type: 'routed', plan_type: 'graph' }] }), 'undecided');
+  assert.equal(deduceRouteType({ graph, planType: 'undecided', events: [{ type: 'routed', plan_type: 'graph' }] }), 'undecided');
+  assert.equal(deduceRouteType({ graph, planning: { planType: 'graph' } }), 'undecided');
+  assert.equal(deduceRouteType({ graph, events: [{ type: 'direct_opened' }] }), 'undecided');
   assert.equal(deduceRouteType({ graph: { ...graph, nodes: [{ id: 'a' }, { id: 'b' }] }, planType: 'undecided' }), 'undecided');
   assert.equal(deduceRouteType({ graph, planType: 'serial', events: [{ type: 'routed', plan_type: 'graph' }] }), 'serial',
     'the persisted route remains authoritative');

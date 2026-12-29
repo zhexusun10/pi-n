@@ -17,40 +17,33 @@ fn ambient_listener_observes_history_and_message_content_across_restarts() {
     });
     // This writer has no Hook outbox producer. Only the SQLite rows are visible.
     let store = crate::store::Store::open_writer(&root.join("events.sqlite")).unwrap();
-    let mut source = Snapshot {
-        run_id: Uuid::new_v4().to_string(),
-        ..Default::default()
-    };
     let message = |text: &str| EventKind::NodeMessaged {
+        identity: None,
         node: "task".into(),
         instruction: text.into(),
         literal_slash: false,
         images: None,
-        queued: false,
+        queued: true,
         request_id: None,
     };
-    store
-        .append(
-            &mut source,
-            EventKind::Created {
-                goal: "work".into(),
-                graph: Graph {
-                    nodes: vec![Node {
-                        isolated_workspace: None,
-                        id: "task".into(),
-                        task: "work".into(),
-                    }],
-                    edges: vec![],
-                },
-                config: serde_json::from_value(
-                    json!({"repository":project.path(), "model":"test/model"}),
-                )
-                .unwrap(),
-                planning_id: None,
-                planning: None,
-            },
-        )
-        .unwrap();
+    let waiting = || {
+        let mut state = Snapshot {
+            run_id: Uuid::new_v4().to_string(),
+            ..Default::default()
+        };
+        store.append(&mut state, EventKind::DirectOpened {
+            goal: "work".into(),
+            config: serde_json::from_value(
+                json!({"repository":project.path(), "model":"test/model"}),
+            ).unwrap(),
+            origin: crate::model::DirectOrigin::Standalone,
+            literal_slash: false,
+            images: None,
+        }).unwrap();
+        store.append(&mut state, EventKind::Paused { paused: true }).unwrap();
+        state
+    };
+    let mut source = waiting();
     store.append(&mut source, message("旧消息：交接")).unwrap();
     let draft = draft(
         &json!({"repository":project.path(),"sourceRunId":source.run_id}),
@@ -123,10 +116,7 @@ if (type === 'local.hit') console.log('{"finished":true}');
         }
     };
     wait(&|| dir.join("localData/cursor").exists());
-    let mut other = Snapshot {
-        run_id: Uuid::new_v4().to_string(),
-        ..Default::default()
-    };
+    let mut other = waiting();
     store.append(&mut other, message("其他对话：交接")).unwrap();
     store
         .append(
@@ -142,6 +132,11 @@ if (type === 'local.hit') console.log('{"finished":true}');
         .unwrap();
     store.append(&mut source, message("准备交接")).unwrap();
     let hit = source.events.last().unwrap().sequence;
+    let replay = store.load(&source.run_id).unwrap();
+    assert!(replay.paused && replay.executions.is_empty());
+    assert_eq!(replay.nodes["task"].pending_messages.iter()
+        .map(|message| message.instruction.as_str()).collect::<Vec<_>>(),
+        ["旧消息：交接", "ordinary message", "准备交接"]);
     let db = database(&root).unwrap();
     wait(&|| completion::finished(&db, id).unwrap());
     assert_eq!(

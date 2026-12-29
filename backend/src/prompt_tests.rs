@@ -197,6 +197,7 @@ fn get_merger_prompt_reads_written_disk_prompt_and_falls_back() {
         .lock()
         .unwrap()
         .emit(EventKind::Steered {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
             execution_id: "feat-qa-execution".into(),
             node: "feat_qa".into(),
             instruction: "Keep the public API compatible".into(),

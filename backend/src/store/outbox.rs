@@ -32,11 +32,14 @@ impl Message {
             )
             .map_err(|e| e.to_string())?;
         }
-        tx.execute(
+        let inserted = tx.execute(
             "INSERT INTO event_outbox(run_id,topic,sequence,payload) VALUES(?1,?2,?3,?4)",
             params![run, self.topic, seq, self.payload],
         )
         .map_err(|e| e.to_string())?;
+        if inserted != 1 {
+            return Err("Outbox message was not inserted".into());
+        }
         Ok(())
     }
 }

@@ -18,7 +18,7 @@ pub(super) fn execute(
     (callbacks.started)(&lifecycle.owner, &turn.running.planning_id);
     lifecycle.check_cancelled()?;
     let route = Route {
-        plan_type: turn.input.request.target.mode().into(),
+        plan_type: "graph".into(),
     };
     fs::write(
         turn.directory.join("route.json"),
@@ -31,20 +31,6 @@ pub(super) fn execute(
             plan_type: route.plan_type.clone(),
             images: None,
         })?;
-    }
-    if route.plan_type == "serial" {
-        let goal = &turn.input.request.goal;
-        return Ok(Candidate {
-            graph: Graph {
-                nodes: vec![Node {
-                    isolated_workspace: None,
-                    id: "task".into(),
-                    task: goal.clone(),
-                }],
-                edges: Vec::new(),
-            },
-            metrics: None,
-        });
     }
     turn.select_workspace(lifecycle)?;
     writer.track(&turn.input.root);

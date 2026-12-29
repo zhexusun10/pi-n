@@ -10,14 +10,16 @@ import type { HookDestination } from "../services/ambientHook";
 import { copyTextToClipboard } from "../services/externalLink";
 import { createUuid } from "../lib/uuid";
 import { commandSubtitle, defaultAction, isSpeedAction, registration, taskCandidate, unavailableCommand } from "../services/extensionActions";
-import { blockedCommands, canExpandWithoutCatalog, ComposerModels, extensionNotice, interactionKind, localAlias, mergeCommands, parseSlashCommand, slashQuery,
-  type CommandInvocation, type ComposerModelPatch, type ExtensionAnswer, type ExtensionUIRequest, type PiCommandCatalog, type PluginTextSource } from "../services/composerCommands";
+import { ComposerModels, type ComposerModelPatch } from "../features/conversation/composerModels";
+import { blockedCommands, canExpandWithoutCatalog, extensionNotice, interactionKind, localAlias, mergeCommands, parseSlashCommand, slashQuery,
+  type CommandInvocation, type ExtensionAnswer, type ExtensionUIRequest, type PiCommandCatalog, type PluginTextSource } from "../services/composerCommands";
 import type { QueueOwner } from "../services/composerDrafts";
 import type { CommandOpening, WorkbenchSessionRef } from "../services/apiContract.generated";
 import { ApiRequestError, DesktopBackendError } from "../services/apiErrors";
 import { WorkbenchSessionContext } from "./useWorkbenchSession";
+import { SubmissionViewContext } from "../components/ui/prompt-input/shared";
 import { useBackendLifetime } from "./useBackendLifetime";
-import { sessionProblem } from "../features/conversation/application/workbenchRefs";
+import { isExpiredSession, sessionProblem } from "../features/conversation/application/workbenchRefs";
 import { validOpening } from "../features/conversation/application/submission";
 import { rememberModelThinkingLevel, resolveRememberedThinkingLevel } from "../services/modelThinkingMemory";
 
@@ -87,6 +89,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
   setText: (text: string, caret?: number) => void;
 }) {
   const context = useContext(ComposerModels);
+  const captureView = useContext(SubmissionViewContext);
   const backend = useBackendLifetime();
   const commandMode = planMode ?? context?.snapshot.planType;
   const role = isMerger || node || commandMode === "serial" ? "nodeAgent" : "planner";
@@ -220,6 +223,12 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
       return result;
     }, error => {
       if (!current()) return null;
+      if (home && isExpiredSession(error)) {
+        // A lost catalog is neither an empty catalog nor permission to send
+        // a command as plain text. Leave the draft for explicit revalidation.
+        setCommandCatalog({ key: catalogKey, loading: false, error: "" });
+        return null;
+      }
       setCommandCatalog({ key: catalogKey, loading: false, error: catalogErrorMessage(error) });
       throw error;
     }).finally(() => { if (catalogRequest.current?.task === task) catalogRequest.current = null; });
@@ -317,6 +326,9 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
       try { return await Promise.race([work, left]); }
       finally { view.detach = undefined; }
     };
+    // Until the menu is explicitly refreshed, a lost extension's arguments
+    // must not fall through to the literal-message path.
+    if (home?.expired) return "menu";
     const toggle = options?.fromFastToggle ? await waitInView(loadCommandCatalog()) : undefined;
     if (options?.fromFastToggle) {
       if (!toggle || !isCatalogCurrent()) return "menu";
@@ -326,6 +338,10 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
     }
     const parsed = parseSlashCommand(text);
     const alias = parsed && localAlias(parsed);
+    // An inline Hook targets the branch displayed at submission. Both the
+    // catalog lookup and the draft request may outlive an edit in this Run.
+    const inlineDirect = alias?.name === "ambienthook" && !!runId && commandMode === "serial";
+    const directCursor = inlineDirect ? captureView?.("observe").cursor : undefined;
     const lookup = alias ? await waitInView(loadCommandCatalog()) : toggle;
     if (alias && (!lookup || !isCatalogCurrent())) return "menu";
     const local = alias && !lookup?.catalog.commands.some(item => item.name === parsed?.name);
@@ -355,6 +371,9 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
       if (!authorHook) throw new Error(t("请在首页或主对话中创建 Ambient Hook。"));
       if (runId?.startsWith("pending-")) throw new Error(t("Direct 会话正在启动，请稍后再提交 Hook。"));
       if (!command.args) { setText(`${text} `); return "menu"; }
+      if (inlineDirect && (!directCursor?.source || directCursor.runId !== runId)) {
+        throw new CommandCatalogError(t("会话已切换，请重试。"));
+      }
       // Only a submitted description allocates a Hook. Keep the command prefix
       // in the editable draft, never in the request sent to the writer.
       const draft = hookRetry.current?.text === text ? hookRetry.current.draft
@@ -364,7 +383,7 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
       if ((draft.currentRunId ?? "") !== (runId ?? "")) throw new Error(t("会话已切换，请重试。"));
       hookRetry.current = { text, draft };
       const accepted = await authorHook(ambientHookPrompt(draft, { description: command.args }), runId,
-        { separateWriter: false, preserveLandingDraft: !!runId });
+        { separateWriter: false, preserveLandingDraft: !!runId, directCursor });
       if (!accepted) throw new Error(t("未能创建 Hook，请检查项目和模型设置。"));
       if (isCurrent()) hookRetry.current = null;
       // A separate writer may already own the view. Both local spellings
@@ -593,7 +612,10 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
       return editorChanged || !isDraftCurrent() ? "menu" : "handled";
     } catch (error) {
       if (!isActive()) return "menu";
-      if (resolved.ref) home?.report(error, resolved.ref);
+      if (resolved.ref && home && isExpiredSession(error)) {
+        home.report(error, resolved.ref);
+        return "menu";
+      }
       throw error;
     } finally {
       if (active.current === session) closeSession();

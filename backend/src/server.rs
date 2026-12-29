@@ -38,6 +38,8 @@ pub(crate) mod commands;
 mod composer;
 mod conversation_fork;
 mod controls;
+mod direct;
+mod opening;
 mod driver;
 mod graph_config;
 mod http;
@@ -84,7 +86,8 @@ use planner_context::*;
 use planner_rpc::*;
 use planning_history::*;
 use planning_metrics::*;
-use planning_preflight::*;
+#[cfg(all(test, not(feature = "fixture")))]
+use planning_preflight::{validate_planning_models_preflight, validate_role_model_preflight};
 use planning_turn::*;
 use run_cleanup::*;
 use run_lifecycle::RunLifecycle;
@@ -313,7 +316,7 @@ fn bootstrap_projection(
         let snapshot = if metadata {
             run_queries::versioned_metadata(&runtime)?
         } else {
-            snapshot_wire(&runtime.state, false)?
+            runtime.browser_wire()?
         };
         (
             runtime.root.clone(),
@@ -322,7 +325,7 @@ fn bootstrap_projection(
                 .map(|path| crate::native::host_path(path).to_string_lossy().into_owned()),
             snapshot,
             runtime.store.runs()?,
-            runtime.state.config.clone(),
+            runtime.state.settings_seed(),
             runtime.store.settings()?,
             active_id,
         )
@@ -464,6 +467,7 @@ fn snapshot(service: &Arc<Service>) -> Result<Snapshot, String> {
     scoped_snapshot(service, None).map_err(Into::into)
 }
 
+#[cfg(test)]
 fn scoped_snapshot(service: &Arc<Service>, requested: Option<&str>) -> ApiResult<Snapshot> {
     let runtime = service.runtime.lock()?;
     if requested.is_some_and(|id| runtime.state.run_id != id) {
@@ -839,7 +843,7 @@ fn watch_stdin_for_shutdown<R: BufRead>(mut reader: R) {
 /// and large snapshot serialization are not prerequisites for warming engines.
 #[cfg(any(not(feature = "fixture"), test))]
 fn configured_prewarm_config(runtime: &Runtime) -> Option<Config> {
-    let settings = crate::runtime::startup_settings(runtime.store.settings().ok()?, || runtime.state.config.clone())?;
+    let settings = crate::runtime::startup_settings(runtime.store.settings().ok()?, || runtime.state.settings_seed())?;
     let config = settings.config;
     let has_model = !config.model.is_empty()
         || config.role_models.get("planner").is_some_and(|s| !s.model.is_empty());
@@ -1089,7 +1093,7 @@ pub fn run_with_options(options: ServerOptions) -> Result<(), String> {
                                         error: "Backend stopped during publication; inspect and retry publication."
                                             .into(),
                                     });
-                                } else if runtime.state.approved
+                                } else if runtime.state.execution_admitted()
                                     && (runtime.active() || runtime.state.scheduling_in_progress())
                                 {
                                     let _ = runtime.interrupt_scheduling();

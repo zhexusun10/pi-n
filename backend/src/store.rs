@@ -10,7 +10,7 @@ use std::{
 };
 
 mod append;
-pub(crate) use append::CommitOptions;
+pub(crate) use append::{CommitError, CommitOptions};
 mod checkpoint;
 mod readers;
 mod receipts;
@@ -41,13 +41,13 @@ pub(crate) const FORMAT_VERSION: i64 = 1;
 pub(crate) const APPLICATION_ID: i32 = i32::from_be_bytes(*b"PINR");
 const CHECKPOINT_INTERVAL: usize = 128;
 
-// Sidebar and search need the same lightweight transitions. Invalidated uses
-// the presence of images to distinguish a queued user turn from invalidation;
+// Sidebar and search need the same lightweight transitions. A Direct opening
+// or intervention can be image-only. Preserve evidence of nonempty input:
 // keep one empty attachment rather than dropping that signal or reading a blob.
 pub(crate) const REDUCED_EVENTS_SQL: &str =
     "SELECT sequence, timestamp, planning_id, nested_planning_id,
         CASE WHEN NOT json_valid(payload) THEN NULL
-             WHEN kind='invalidated' AND json_array_length(payload,'$.images')>0 THEN
+             WHEN kind IN ('direct_opened','invalidated') AND json_array_length(payload,'$.images')>0 THEN
                 json_set(payload,'$.images',json_array(json_set(json_extract(payload,'$.images[0]'),'$.data','')))
              ELSE json_remove(payload, '$.images','$.output','$.execution.output','$.execution.metrics','$.metrics')
         END
@@ -79,10 +79,54 @@ fn store_write_guard() -> Result<MutexGuard<'static, ()>, String> {
         .map_err(|error| error.to_string())
 }
 
+/// Entry validation is independent of the reducer. A checkpoint can cover the
+/// opening event, so replay reads the journal's identity before trusting it.
+#[derive(Default)]
+pub(crate) struct EntryCheck {
+    occupied: bool,
+    direct: Option<crate::model::DirectOrigin>,
+}
+
+impl EntryCheck {
+    fn from_state(state: &Snapshot) -> Self {
+        Self {
+            occupied: !state.events.is_empty() || state.entry != crate::model::RunEntry::Empty,
+            direct: state.direct_origin(),
+        }
+    }
+
+    pub(crate) fn observe(&mut self, kind: &EventKind) -> Result<(), String> {
+        if let EventKind::DirectOpened { origin, .. } = kind {
+            if self.occupied {
+                return Err("Direct opening must be the first Run event".into());
+            }
+            self.direct = Some(*origin);
+        } else if self.direct.is_some() {
+            if kind.compile_only() {
+                return Err(format!("Invalid Compile event on Direct Run: {}", event_kind_name(kind)));
+            }
+            if let EventKind::ConversationModelsUpdated { settings, .. } = kind {
+                validate_direct_models(settings)?;
+            }
+        }
+        self.occupied = true;
+        Ok(())
+    }
+}
+
+/// A conversation-scoped model save cannot add a Planner to a Direct Run.
+fn validate_direct_models(settings: &crate::model::RunModelConfig) -> Result<(), String> {
+    if settings.role_models.keys().any(|role| role != "nodeAgent") {
+        return Err("Unsupported model role in Direct conversation".into());
+    }
+    Ok(())
+}
+
 /// Serde tag of an event, stored as a column so maintenance and compaction can
 /// filter without parsing the payload it is stored next to.
 fn event_kind_name(kind: &EventKind) -> &'static str {
     match kind {
+        EventKind::DirectOpened { .. } => "direct_opened",
         EventKind::PlanningStarted { .. } => "planning_started",
         EventKind::PlanningFailed { .. } => "planning_failed",
         EventKind::PlannerReviewStarted { .. } => "planner_review_started",
@@ -470,7 +514,7 @@ impl Store {
         Some((
             last.sequence,
             repository,
-            state.plan_type.as_deref(),
+            state.plan_type(),
             state.phase.as_str(),
             i64::from(undelivered),
         ))
@@ -623,19 +667,33 @@ impl Store {
             .map_err(|error| error.to_string())
     }
 
+    /// Reject a cold cross-mode command before opening a Runtime, which may
+    /// otherwise commit recovery events for a Run that lost its prior writer.
+    pub(crate) fn direct_entry(&self, run: &str) -> Result<bool, String> {
+        self.connection
+            .prepare_cached(
+                "SELECT kind='direct_opened' FROM events WHERE run_id=?1
+                 AND NOT EXISTS(SELECT 1 FROM deleted_runs WHERE run_id=?1)
+                 ORDER BY sequence LIMIT 1",
+            )
+            .and_then(|mut stmt| stmt.query_row([run], |row| row.get(0)).optional())
+            .map(|value| value.unwrap_or(false))
+            .map_err(|error| error.to_string())
+    }
+
     /// Sparse index includes historical first turns and later Direct messages.
     /// No session/log reads and no per-Run history replay on sidebar refresh.
     pub(crate) fn hook_author_inputs(&self) -> Result<Vec<(String, String, String)>, String> {
         let mut query = self.connection.prepare(
             "SELECT e.run_id,
                 (SELECT CASE WHEN json_valid(c.payload) THEN json_extract(c.payload,'$.config.repository') END
-                 FROM events c WHERE c.run_id=e.run_id AND c.kind IN ('created','planning_started')
+                 FROM events c WHERE c.run_id=e.run_id AND c.kind IN ('created','planning_started','direct_opened')
                  ORDER BY c.sequence LIMIT 1),
                 CASE WHEN json_valid(e.payload) THEN CASE
-                    WHEN e.kind IN ('created','planning_started') THEN json_extract(e.payload,'$.goal')
+                    WHEN e.kind IN ('created','planning_started','direct_opened') THEN json_extract(e.payload,'$.goal')
                     ELSE json_extract(e.payload,'$.instruction') END END
              FROM events e
-             WHERE kind IN ('created','planning_started','steered','merger_continued','node_messaged','invalidated','conversation_edited')
+             WHERE kind IN ('created','planning_started','direct_opened','steered','merger_continued','node_messaged','invalidated','conversation_edited')
                AND instr(payload,'ambient-hooks')>0 AND instr(payload,'hook.json')>0
                AND NOT EXISTS (SELECT 1 FROM deleted_runs WHERE run_id=e.run_id)",
         ).map_err(|e| e.to_string())?;
@@ -718,6 +776,7 @@ impl Store {
             )
             .map_err(|error| error.to_string())?;
         let mut rows = statement.query(params![run_id, sequence]).map_err(|e| e.to_string())?;
+        let mut entry = EntryCheck::from_state(&state);
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
             let payload = row.get_ref(2).map_err(|e| e.to_string())?
                 .as_str().map_err(|e| e.to_string())?;
@@ -726,6 +785,7 @@ impl Store {
                 timestamp: row.get(1).map_err(|e| e.to_string())?,
                 kind: reduced_event(payload)?,
             };
+            entry.observe(&event.kind)?;
             crate::model::project_event(&mut state, &event);
         }
         let repository = state
@@ -742,7 +802,7 @@ impl Store {
             run_id: run_id.to_owned(),
             repository,
             phase: state.phase.to_string(),
-            plan_type: state.plan_type,
+            plan_type: state.plan_type().map(str::to_owned),
             undelivered_result,
         })
     }
@@ -948,6 +1008,11 @@ impl Store {
                 )
             });
             state.events.clear();
+            let mut entry = if restore_details {
+                EntryCheck::default()
+            } else {
+                EntryCheck::from_state(&state)
+            };
             for execution in state.executions.iter_mut().chain(state.mergers.iter_mut()) {
                 execution.output.clear();
             }
@@ -996,6 +1061,12 @@ impl Store {
                 // Proxy for retained heap: payload plus a second copy for
                 // reducer-owned fields. No serialization pass on cold reads.
                 let (kind, bytes) = images::decode(payload, restore_details.then_some((&self.connection, run_id)))?;
+                if restore_details || event_sequence > sequence {
+                    entry.observe(&kind)?;
+                }
+                if restore_details && event_sequence == sequence && entry.direct != state.direct_origin() {
+                    return Err(format!("Checkpoint entry does not match Run {run_id}"));
+                }
                 replay_bytes = replay_bytes.saturating_add(bytes.saturating_mul(2));
                 let event = Event {
                     sequence: event_sequence,
@@ -1349,10 +1420,22 @@ mod load_snapshot_tests {
         child.store.select_run(None).unwrap();
     }
 
+    fn opened(store: &Store, run: &str) -> Snapshot {
+        let mut state = Snapshot { run_id: run.into(), ..Default::default() };
+        store.append(&mut state, EventKind::DirectOpened {
+            goal: "question".into(),
+            config: crate::model::DirectConfig::default(),
+            images: None,
+            literal_slash: false,
+            origin: crate::model::DirectOrigin::Standalone,
+        }).unwrap();
+        state
+    }
+
     #[test]
     fn history_replay_rejects_inline_output_on_both_sides_of_a_checkpoint() {
         let store = Store::open(Path::new(":memory:")).unwrap();
-        let mut state = Snapshot { run_id: "inline".into(), ..Default::default() };
+        let mut state = opened(&store, "inline");
         // Current writers use execution_logs. Exercise a database containing
         // an inline log record between two genuine business events.
         let output = serde_json::to_string(&EventKind::Output {
@@ -1377,7 +1460,7 @@ mod load_snapshot_tests {
     #[test]
     fn history_replay_outbox_ignores_a_checkpoint_written_after_startup() {
         let store = Store::open(Path::new(":memory:")).unwrap();
-        let mut state = Snapshot { run_id: "run".into(), ..Default::default() };
+        let mut state = opened(&store, "run");
         store.append(&mut state, EventKind::Paused { paused: true }).unwrap();
         let through = store.head_stamp().unwrap().sequence;
         store.append(&mut state, EventKind::Paused { paused: false }).unwrap();
@@ -1431,7 +1514,7 @@ mod load_snapshot_tests {
             graph: Graph::default(), config, planning_id: None, planning: None,
         }).unwrap();
         store.append(&mut state, EventKind::Paused { paused: true }).unwrap();
-        store.append(&mut state, EventKind::Routed { plan_type: "serial".into(), images: None }).unwrap();
+        store.append(&mut state, EventKind::Routed { plan_type: "graph".into(), images: None }).unwrap();
         store.save_checkpoint(&state, true);
         assert!(store.load_valid_checkpoint("repaired").unwrap().is_some());
 

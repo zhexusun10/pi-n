@@ -36,11 +36,14 @@ impl RevisionPlan {
 
     pub(crate) fn gate(&self, runtime: &Runtime) -> Result<RevisionGate, String> {
         let state = &runtime.state;
+        if !matches!(state.entry, RunEntry::Compile { .. }) {
+            return Err("A revision requires a Compile Run".into());
+        }
         let config = state.config.as_ref().ok_or("Missing config")?;
         if self.run != state.run_id || self.private_enabled != config.isolated_workspaces_enabled {
             return Err("Run or workspace policy changed during graph revision".into());
         }
-        if state.approved && state.phase.owns_publication() {
+        if state.approved() && state.phase.owns_publication() {
             return Ok(if state.phase.publishing() {
                 RevisionGate::WaitForPublication
             } else {
@@ -50,7 +53,7 @@ impl RevisionPlan {
         runtime.validate_feedback_revision(&self.graph)?;
         runtime.validate_published_nodes(&self.graph)?;
         let delta = RevisionDelta::between(&state.graph, &self.graph);
-        if state.approved {
+        if state.approved() {
             let mut writers = runtime.revision_writers(&delta.affected).peekable();
             let lost = &runtime.unconfirmed_writers;
             if writers.peek().is_some() {
@@ -71,12 +74,9 @@ impl RevisionPlan {
         planning: PlanningSummary,
         policy: RevisionPolicy,
     ) -> Result<(), String> {
-        let approved = runtime.state.approved;
+        let approved = runtime.state.approved();
         if approved && runtime.result_writer_active() {
             return Err("Wait for the published result to finish before revising the graph".into());
-        }
-        if approved && runtime.is_serial() {
-            return Err("Wait for active executions/publication before revising the approved graph".into());
         }
         let delta = match self.gate(runtime)? {
             RevisionGate::Ready(delta) => delta,
@@ -120,7 +120,7 @@ impl RevisionPlan {
         }];
         events.extend(review);
         runtime.emit_outputs(events)?;
-        if approved && runtime.state.approved && !runtime.active() {
+        if approved && runtime.state.approved() && !runtime.active() {
             let _ = runtime.retire_idle_workspace_slots();
         }
         Ok(())
@@ -149,7 +149,7 @@ impl Runtime {
     }
 
     pub fn revise_graph(&mut self, graph: Graph, planning: PlanningSummary) -> Result<(), String> {
-        if !self.state.approved {
+        if !self.state.approved() {
             return Err("Wait for active executions/publication before revising the approved graph".into());
         }
         self.plan_revision(graph)?.commit(self, planning, RevisionPolicy::Edit)

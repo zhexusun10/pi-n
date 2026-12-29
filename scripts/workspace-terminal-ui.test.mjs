@@ -31,11 +31,10 @@ const emptySnapshot = homeFixture();
 
 const runA1 = {
   ...emptySnapshot,
-  ...settledFixture("run-alpha-1", 1),
+  ...settledFixture("run-alpha-1", 2),
   config: baseConfig(repoA),
   planType: "serial",
   phase: "completed",
-  approved: true,
   originalGoal: "Alpha conversation one",
   graph: {
     nodes: [{ id: "task", task: "Do work" }],
@@ -46,11 +45,10 @@ const runA1 = {
 
 const runA2 = {
   ...emptySnapshot,
-  ...settledFixture("run-alpha-2", 1),
+  ...settledFixture("run-alpha-2", 2),
   config: baseConfig(repoA),
   planType: "serial",
   phase: "completed",
-  approved: true,
   originalGoal: "Alpha conversation two",
   graph: {
     nodes: [{ id: "task", task: "Do more work" }],

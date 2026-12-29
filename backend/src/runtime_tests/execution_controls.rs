@@ -367,9 +367,7 @@ fn scheduling_only_pause_does_not_reclassify_provider_failure() {
 
 #[test]
 fn only_an_explicit_stop_hides_pis_forced_exit_code() {
-    let (_temp, _source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let (_temp, _source, mut runtime) = setup_direct(true);
     let job = runtime.jobs().unwrap().remove(0);
     runtime.pause(true).unwrap();
     runtime.emit(EventKind::StopRequested).unwrap();

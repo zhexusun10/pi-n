@@ -39,14 +39,15 @@ export type GraphOutcome = GraphResult["status"];
 
 function allowed(view: Snapshot, action: GraphCommand["action"], node?: string) {
   const permissions = runCapabilities(view);
-  if (!permissions) return false;
+  if (!permissions || (view.planType === "serial" && action !== "resume_node")) return false;
   switch (action) {
     case "approve":
     case "reject":
     case "pause":
     case "resume": return permissions[action].allowed;
     case "retry_publication": return permissions.retryPublication.allowed;
-    case "resume_node": return !!node && Object.hasOwn(view.nodes, node) && view.nodes[node]?.canResume === true;
+    case "resume_node": return !!node && Object.hasOwn(view.nodes, node) && (view.planType === "serial"
+      ? view.workbench?.directRecovery?.action === "resume" : view.nodes[node]?.canResume === true);
     case "save_graph": return !!editableGraphDraft(view);
     case "create_graph": return permissions.editGraph.allowed;
     case "add_manual_node": return permissions.addManualNode.allowed;
@@ -99,7 +100,6 @@ export function captureGraphCommands(view: Snapshot, route: PlanRouteType, selec
   return {
     owner, prepare,
     review: route === "graph" && view.planType === "graph" ? approval : undefined,
-    direct: route === "serial" && view.planType === "serial" ? approval : undefined,
   };
 }
 

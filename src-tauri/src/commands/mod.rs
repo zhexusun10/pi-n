@@ -18,7 +18,7 @@ use tauri::Manager;
 pub(crate) async fn backend_url(
     state: tauri::State<'_, BackendState>,
     restart: Option<bool>,
-) -> Result<String, String> {
+) -> Result<String, crate::sidecar::BackendError> {
     let backend = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || backend.resolve(restart == Some(true)))
         .await

@@ -1,5 +1,13 @@
 use super::*;
 
+fn opening(route: &str) -> (TempDir, PathBuf, Runtime) {
+    match route {
+        "serial" => setup_direct(true),
+        "graph" => setup(true, single()),
+        _ => unreachable!(),
+    }
+}
+
 fn replacement(config: &Config) -> Config {
     let mut config = config.clone();
     config.model = "legacy/unused".into();
@@ -18,9 +26,7 @@ fn replacement(config: &Config) -> Config {
 fn failed_node_model_change_is_durable_and_continue_keeps_the_session_and_workspace() {
     for route in ["graph", "serial"] {
         for paused in [false, true] {
-            let (_temp, source, mut runtime) = setup(true, single());
-            runtime.set_route(route).unwrap();
-            runtime.approve().unwrap();
+            let (_temp, source, mut runtime) = setup_admitted(route, single());
             let mut failed = runtime.jobs().unwrap().remove(0);
             assert_admitted_source(&mut runtime, &mut failed);
             record_session(&runtime, &failed.execution);
@@ -122,9 +128,7 @@ fn model_saved_during_execution_is_applied_after_failure_or_pause() {
     for route in ["graph", "serial"] {
         for stopped in [false, true] {
             for followup in [false, true] {
-                let (_temp, source, mut runtime) = setup(true, single());
-                runtime.set_route(route).unwrap();
-                runtime.approve().unwrap();
+                let (_temp, source, mut runtime) = setup_admitted(route, single());
                 let mut job = runtime.jobs().unwrap().remove(0);
                 assert_admitted_source(&mut runtime, &mut job);
                 record_session(&runtime, &job.execution);
@@ -251,8 +255,7 @@ fn successful_node_followups_use_the_latest_selection_without_rewriting_history(
             (true, false, true),
             (true, true, false),
         ] {
-            let (_temp, _source, mut runtime) = setup(true, single());
-            runtime.set_route(route).unwrap();
+            let (_temp, _source, mut runtime) = opening(route);
             let previous = if prior_override {
                 let config = replacement(runtime.state.config.as_ref().unwrap());
                 runtime.update_node_models(&config).unwrap();
@@ -260,7 +263,7 @@ fn successful_node_followups_use_the_latest_selection_without_rewriting_history(
             } else {
                 runtime.state.config.clone().unwrap()
             };
-            runtime.approve().unwrap();
+            if route == "graph" { runtime.approve().unwrap(); }
             let mut first = runtime.jobs().unwrap().remove(0);
             prepare_edit_job(&mut runtime, &mut first);
             record_session(&runtime, &first.execution);
@@ -334,9 +337,7 @@ fn successful_node_followups_use_the_latest_selection_without_rewriting_history(
 #[test]
 fn failure_committed_before_model_reconciliation_preserves_the_saved_selection() {
     for recovery in ["continue", "followup", "save"] {
-        let (_temp, _source, mut runtime) = setup(true, single());
-        runtime.set_route("serial").unwrap();
-        runtime.approve().unwrap();
+        let (_temp, _source, mut runtime) = setup_direct(true);
         let job = runtime.jobs().unwrap().remove(0);
         record_session(&runtime, &job.execution);
         let settings = replacement(runtime.state.config.as_ref().unwrap());
@@ -386,9 +387,7 @@ fn failure_committed_before_model_reconciliation_preserves_the_saved_selection()
 #[test]
 fn restart_reconciles_stale_retry_selection_without_rewriting_attempts() {
     for open_run in [false, true] {
-        let (_temp, _source, mut runtime) = setup(true, single());
-        runtime.set_route("serial").unwrap();
-        runtime.approve().unwrap();
+        let (_temp, _source, mut runtime) = setup_direct(true);
         let first = runtime.jobs().unwrap().remove(0);
         record_session(&runtime, &first.execution);
         let previous = replacement(runtime.state.config.as_ref().unwrap());
@@ -448,9 +447,7 @@ fn restart_reconciles_stale_retry_selection_without_rewriting_attempts() {
 
 #[test]
 fn serial_followup_after_a_failure_uses_the_updated_model() {
-    let (_temp, _source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let (_temp, _source, mut runtime) = setup_direct(true);
     let failed = runtime.jobs().unwrap().remove(0);
     record_session(&runtime, &failed.execution);
     runtime
@@ -832,16 +829,18 @@ fn node_model_change_updates_waiting_and_blocked_nodes_but_not_active_or_complet
 #[test]
 fn unstarted_node_models_follow_settings_in_drafts_and_before_dispatch() {
     for route in ["graph", "serial"] {
-        for approved in [false, true] {
-            let (_temp, _source, mut runtime) = setup(true, single());
-            runtime.set_route(route).unwrap();
+        for pause_before_dispatch in [false, true] {
+            let (_temp, _source, mut runtime) = opening(route);
+            let approved = pause_before_dispatch && route == "graph";
             if approved {
                 runtime.approve().unwrap();
+            }
+            if pause_before_dispatch {
                 runtime.pause(true).unwrap();
             }
             // Direct can continue a paused opening before its first dispatch.
             // Saving model settings must neither create nor remove that option.
-            let paused_direct = approved && route == "serial";
+            let paused_direct = pause_before_dispatch && route == "serial";
             assert_eq!(runtime.state.can_resume(), paused_direct);
             let original = runtime.state.config.clone().unwrap();
             let before = serde_json::to_value(&runtime.state).unwrap();
@@ -853,7 +852,7 @@ fn unstarted_node_models_follow_settings_in_drafts_and_before_dispatch() {
             );
             assert_eq!(runtime.state.nodes["task"].status, "waiting");
             assert_eq!(runtime.state.phase, before["phase"].as_str().unwrap());
-            assert_eq!(runtime.state.approved, approved);
+            assert_eq!(runtime.state.approved(), approved);
             assert!(
                 runtime.state.executions.is_empty(),
                 "saving never dispatches work"
@@ -890,7 +889,10 @@ fn unstarted_node_models_follow_settings_in_drafts_and_before_dispatch() {
                 runtime.state.nodes["task"].model_config,
                 Some(config.node_agent_settings())
             );
-            if approved {
+            assert_eq!(runtime.state.approved(), approved);
+            if route == "serial" || approved {
+                // Unstarted Direct work also pauses on restart.
+                assert!(runtime.state.paused && runtime.state.execution_admitted());
                 runtime.pause(false).unwrap();
             } else {
                 runtime.approve().unwrap();

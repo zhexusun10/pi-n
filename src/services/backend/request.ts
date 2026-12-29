@@ -54,6 +54,12 @@ function projectionPolicy(contract: ApiContract, body: Record<string, unknown>) 
   const { view } = contract;
   const direct = view === "Run" || view === "Draft" || view === "Created" || view === "Fork";
   const requested = body.runId;
+  const opening = contract.input === "DirectRequest";
+  function checkOpening(snapshot: WireSnapshot) {
+    if (opening && snapshot.planType !== "serial") throw new Error("Unexpected Direct receipt");
+    if (contract.input === "PlanOpening" && snapshot.planType !== "graph") throw new Error("Unexpected Compile receipt");
+    return snapshot;
+  }
   const queue = view === "Queue" || view === "StoppedQueue";
   const settings = view === "Settings";
   let original: WireSnapshot | null | undefined;
@@ -93,7 +99,7 @@ function projectionPolicy(contract: ApiContract, body: Record<string, unknown>) 
     } else if (view === "Home") {
       if (!isHomeSnapshot(validateSnapshot(result))) throw new Error(t("执行记录与请求不匹配"));
     } else if (direct || (view === "History" && body.view === undefined)) {
-      original = validateRunSnapshot(result);
+      original = checkOpening(validateRunSnapshot(result));
       checkOwner(view, requested, original.runId);
     }
     return result;
@@ -107,20 +113,22 @@ function projectionPolicy(contract: ApiContract, body: Record<string, unknown>) 
       return runId ? { ...preferences, snapshot: await readSnapshot(runId, signal, original) } : preferences;
     }
     if (!runId || (!direct && !queue)) throw new Error("Invalid operation projection");
-    try { return await readSnapshot(runId, signal, original); }
+    let projection: unknown;
+    try { projection = await readSnapshot(runId, signal, original); }
     catch (error) {
       signal?.throwIfAborted();
       // Only creation can pin a new Run when the subsequent read fails.
-      if (view === "Draft" && requested === undefined) throw new CompletedWithoutResultError(error, runId);
+      if ((view === "Draft" || view === "Created") && requested === undefined) throw new CompletedWithoutResultError(error, runId);
       throw error;
     }
+    return checkOpening(validateRunSnapshot(projection, runId));
   }
 
   return {
     validate,
     recoverProjection(outcome: OperationOutcome, signal?: AbortSignal) {
       // The transport already matched the permitted compact projection.
-      if (outcome.planningId != null && !wireId(outcome.planningId)) throw new Error("Invalid compact receipt");
+      if (outcome.planningId != null && (opening || !wireId(outcome.planningId))) throw new Error("Invalid compact receipt");
       return refresh(outcome.runId, signal);
     },
     async revalidateReplay(result: unknown, signal?: AbortSignal) {

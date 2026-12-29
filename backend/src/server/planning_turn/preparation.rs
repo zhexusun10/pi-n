@@ -23,24 +23,10 @@ pub(super) fn prepare_turn(
     lifecycle.check_cancelled()?;
     let request = &input.request;
     let owner = &lifecycle.owner;
-    // Reserve the new project binding before writing any recoverable files.
-    // Once PlanningStarted commits, deletion checks the live Run instead.
-    let gate = if input.kind == TurnKind::New {
-        let app = lifecycle.service.runtime.lock()?.app.clone();
-        Some(
-            app.binding_gate(&request.config.repository)
-                .map_err(ApiError::internal)?,
-        )
-    } else {
-        None
-    };
-    let _binding = gate
-        .as_ref()
-        .map(|gate| {
-            gate.try_read()
-                .map_err(|_| ApiError::conflict("Project removal in progress; retry the operation"))
-        })
+    let gates = (input.kind == TurnKind::New)
+        .then(|| opening::Gates::new(&lifecycle.service, &request.config.repository))
         .transpose()?;
+    let _opening = gates.as_ref().map(opening::Gates::enter).transpose()?;
     let planning_id = input.replacement_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
     let directory = input.root.join("planning").join(&planning_id);
     reserve_files(lifecycle, &input, &planning_id)?;
@@ -58,7 +44,7 @@ pub(super) fn prepare_turn(
         "goal": request.goal,
         "literalSlash": request.literal_slash,
         "config": request.config,
-        "mode": request.target.mode(),
+        "mode": "graph",
         "revisionRunId": request.target.run_id(),
         "runId": owner,
         "backgroundReview": input.kind == TurnKind::Review,
@@ -78,7 +64,7 @@ pub(super) fn prepare_turn(
         status: Some("running".into()),
         created_at: Some(input.created_at),
         repository: Some(request.config.repository.clone()),
-        plan_type: Some(request.target.mode().to_string()),
+        plan_type: Some("graph".into()),
         goal: Some(if input.kind == TurnKind::Review {
             input.original_goal.clone()
         } else {
@@ -88,16 +74,12 @@ pub(super) fn prepare_turn(
         continued_from: request.target.continuation().map(str::to_owned),
         ..Default::default()
     };
-    if request.target.mode() == "graph" {
-        running.worktree = Some(
-            crate::native::host_path(&input.repository)
-                .to_string_lossy()
-                .into_owned(),
-        );
-        running
-            .roles
-            .insert("planner".into(), PlanningRoleMetrics::default());
-    }
+    running.worktree = Some(
+        crate::native::host_path(&input.repository)
+            .to_string_lossy()
+            .into_owned(),
+    );
+    running.roles.insert("planner".into(), PlanningRoleMetrics::default());
     if input.kind == TurnKind::Review {
         let runtime = lifecycle.service.runtime.lock()?;
         let execution = runtime.state.planner_projection().delivery_id()

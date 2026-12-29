@@ -18,7 +18,7 @@ const expression = probeExpression();
 
 async function fixture(noEpoch = false) {
   const calls = [];
-  const snapshot = { ...homeFixture(), ...runFixture(runId, 1), phase: 'draft',
+  const snapshot = { ...homeFixture(), ...runFixture(runId, 1), planType: 'graph', phase: 'draft', approved: false,
     events: [{ type: 'created', sequence: 1, timestamp: 1 }], config: fixtureConfig({ repository: project }) };
   // Parse both fetched and reconstructed receipt JSON in the client realm,
   // just as the WebView does, rather than importing foreign object prototypes.

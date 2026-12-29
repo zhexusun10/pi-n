@@ -112,7 +112,7 @@ for (const reducedMotion of ["no-preference"]) {
     });
     const snapshots = {
       a: makeSnapshot("a", ["shared", "alpha"]), b: makeSnapshot("b", ["shared", "beta", "gamma"]),
-      c: makeSnapshot("c", []), d: { ...makeSnapshot("d", ["task"]), planType: "serial", planningId: undefined,
+      c: makeSnapshot("c", []), d: { ...makeSnapshot("d", ["task"]), planType: "serial", planningId: undefined, approved: undefined,
         config: { ...config, model: "openai/model" },
         executions: [{ id: "exec-d", node: "task", status: "completed", output: "", revision: 1, attempt: 1,
           startedAt: 1, completedAt: 2, sessionId: "session-d", worktree: repository, before: "", after: "" }] },
@@ -940,7 +940,7 @@ test("history Markdown images settle before first reveal and returning home stay
     `Gallery:\n\n![One](one.png)\n![Two](two.png)\n![Tall](tall.png)\n\nClosing notes.`;
   const content = JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n";
   const snapshot = {
-    ...runFixture("img-run", 1), config, planType: "serial", phase: "completed", approved: true, paused: false,
+    ...runFixture("img-run", 1), config, planType: "serial", phase: "completed", paused: false,
     originalGoal: "Render chart", graph: { nodes: [{ id: "task", task: "Render chart" }], edges: [] },
     nodes: { task: { status: "completed" } },
     plan: null,

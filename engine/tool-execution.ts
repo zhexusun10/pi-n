@@ -1,3 +1,4 @@
+import { toolTruncation } from './contracts/tool-truncation.ts';
 import type { AgentSession, AgentSessionEvent } from './pi-compat.ts';
 import type { PiNestedTools } from './pi-session-compat.ts';
 import { sharedStartup } from './session-startup.ts';
@@ -20,7 +21,8 @@ function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => bool
   nestedTools: SessionHooks['nestedTools']) {
   const runner = session.extensionRunner;
   const registry = runner.getModelRegistry();
-  const results = bindToolResults(session, applies);
+  const binding = ids.binding.bind(ids);
+  const results = bindToolResults(session, applies, id => nestedBinding(registry) ?? binding(id));
   let nested: ReturnType<typeof bindNestedExecution>;
   try { nested = bindNestedExecution(nestedTools(), ids, results, applies); }
   catch (error) {
@@ -43,6 +45,10 @@ function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => bool
     if (event.type === 'message_start' || event.type === 'message_update') {
       const stream = ids.stream(event, false);
       if (stream !== event) return forward({ ...event, ...stream });
+    }
+    if (event.type === 'tool_execution_update' && event.toolName === 'bash'
+        && toolTruncation(event.partialResult?.details) === true) {
+      results.bashLimited(event.toolCallId);
     }
     if (event.type === 'tool_execution_end') {
       results.finish(event);
@@ -72,13 +78,12 @@ function bindRunner(session: AgentSession, ids: ToolCallIds, applies: () => bool
   };
   runner.emit = observe;
   runner.emitMessageEnd = dispatch;
-  const binding = ids.binding.bind(ids);
   const channel: ToolChannel = { active: { binding, uis: new WeakMap() } };
   return {
     runner, registry, channel,
     promote: results.promote,
     lookup: {
-      binding, snapshot: nested.snapshot, dispatch: () => modelDispatch(registry, channel),
+      binding, snapshot: nested.snapshot, bashLimited: results.bashLimited, dispatch: () => modelDispatch(registry, channel),
       claimNestedBash: (id: string) => loopApplies(registry, channel) ? nested.claimBash(id) : undefined,
     },
     project(event: AgentSessionEvent) {

@@ -10,6 +10,7 @@ import { useStableCallback } from "./useStableCallback";
 import { useBackendLifetime } from "./useBackendLifetime";
 import type { WorkbenchSession } from "./useWorkbenchSession";
 import { sessionProblem } from "../features/conversation/application/workbenchRefs";
+import type { ConversationCursor } from "../features/conversation/domain/composerTarget";
 import { validOpening } from "../features/conversation/application/submission";
 
 // Observe Pi's held input independently of slash commands. Only reads are
@@ -17,10 +18,12 @@ import { validOpening } from "../features/conversation/application/submission";
 export function useSessionOpenings(
   home: WorkbenchSession, saved: { sessionRunId: string; sessionId?: string } | undefined,
   repository: string | undefined, mode: PlanMode | undefined, enabled: boolean, readKey: unknown,
-  receive: (turn: CommandOpening, ref?: WorkbenchSessionRef) => Promise<boolean>, warn: (message: string) => void,
+  receive: (turn: CommandOpening, ref?: WorkbenchSessionRef, observed?: ConversationCursor) => Promise<boolean>,
+  warn: (message: string) => void, observe: () => ConversationCursor | undefined,
 ) {
   const backend = useBackendLifetime();
   const submit = useStableCallback(receive);
+  const capture = useStableCallback(observe);
   const warning = useStableCallback(warn);
   const scope = home?.scope, ref = home?.ref, refused = home?.refused;
   useEffect(() => {
@@ -30,6 +33,9 @@ export function useSessionOpenings(
     const current = () => !retired && !backend.aborted && (!scope || !!ref && scope.current(ref));
     const poll = startVisibilityPolling(async () => {
       if (!current()) return null;
+      // A pending saved command can cross an edit without changing the
+      // Pi session ID. Never refresh its destination after the async read.
+      const observed = saved && mode === "serial" ? capture() : undefined;
       let turn: CommandOpening | null;
       try {
         turn = await conversationApi.extensionCommand(ref
@@ -49,7 +55,7 @@ export function useSessionOpenings(
         warning(t("扩展返回的消息无效，未发送。"));
         return null;
       }
-      const accepted = await submit(turn, ref);
+      const accepted = await submit(turn, ref, observed);
       if (!accepted && saved && !backend.aborted) await conversationApi.extensionCommand({
         ...saved, operation: "cancel", commandId: turn.ticket, repository, instance: turn.instance,
       });
@@ -60,5 +66,5 @@ export function useSessionOpenings(
     const offOpening = subscribeCommandOpenings(poll.wake);
     const offTransport = subscribeRuntimeEventsStatus(poll.wake);
     return () => { retired = true; offOpening(); offTransport(); poll(); };
-  }, [backend, enabled, mode, repository, saved, scope, ref, refused, readKey, submit, warning]);
+  }, [backend, enabled, mode, repository, saved, scope, ref, refused, readKey, submit, warning, capture]);
 }

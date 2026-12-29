@@ -70,7 +70,7 @@ export interface MainConversationViewProps extends EditActions {
   serialRetryModelInfo: { model: string; thinkingLevel: string } | null;
   deferOlderSerialExecutions: boolean;
   isSerialExecution: boolean;
-  retryDirectApproval?: () => Promise<boolean>;
+  onNewDirect?: (runId: string, copy: boolean) => void;
   isMainViewWorking: boolean;
   isMainViewCompacting: boolean;
   compactingAttempts: Record<string, boolean>;
@@ -169,7 +169,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   serialRetryModelInfo,
   deferOlderSerialExecutions,
   isSerialExecution,
-  retryDirectApproval,
+  onNewDirect,
   isMainViewWorking,
   isMainViewCompacting,
   compactingAttempts,
@@ -252,8 +252,10 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   const plannerEditTime = React.useMemo(() => plannerTranscript.edits.length
     ? openingEdit(state.events, "planner_conversation_edited")?.timestamp : undefined, [plannerTranscript, state.events]);
   const openingTime = inherited?.opening_timestamp ?? firstEvent?.planning?.createdAt ??
-    (firstEvent && ["planning_started", "created", "routed"].includes(firstEvent.type)
+    (firstEvent && ["planning_started", "created", "direct_opened"].includes(firstEvent.type)
       ? firstEvent.timestamp : plannerTurnHistory[0]?.createdAt);
+  const recovery = state.workbench?.directRecovery;
+  const missingHost = recovery?.action === "reinvoke" || recovery?.action === "new";
   const latestSerialTurn = serialTurns.at(-1);
   const latestFollowUp = latestSerialTurn && !latestSerialTurn.isInitial && latestSerialTurn.userMessage.delivery !== "steered"
     ? latestSerialTurn : undefined;
@@ -588,6 +590,25 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
           )}
         </div>
       )}
+      {recovery && ["wait", "new", "reinvoke"].includes(recovery.action) && (
+        <div className="followup-queue-banner" role="status">
+          <span className="queue-info">
+            {recovery.action === "reinvoke" ? t("原会话进程已退出，请在新对话中重新调用插件。")
+              : recovery.action === "new" ? t("原会话进程已退出，请新建对话并重新确认输入和附件。")
+              : recovery.reason === "exiting" ? t("正在等待执行进程退出…") : t("正在核验会话，请稍后刷新。")}
+          </span>
+          {missingHost && onNewDirect && <>
+            {recovery.action === "new" && state.originalGoal && (
+              <button type="button" className="queue-cancel-btn" disabled={locked} onClick={() => onNewDirect(state.runId, true)}>
+                {t("复制文字到新草稿")}
+              </button>
+            )}
+            <button type="button" className="queue-cancel-btn" disabled={locked} onClick={() => onNewDirect(state.runId, false)}>
+              {t("新建 Direct")}
+            </button>
+          </>}
+        </div>
+      )}
       <PromptBox
         key={composerDraftKey}
         defaultValue={composerDrafts?.get(composerDraftKey) ?? ""}
@@ -601,18 +622,19 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
         planMode={effectiveRouteType === "serial" ? "serial" : effectiveRouteType === "graph" ? "graph" : undefined}
         draftStore={composerDrafts}
         draftKey={composerDraftKey}
-        destination={destination}
+        destination={missingHost ? null : destination}
         onSubmit={submitComposerMessage}
         isBusy={selectingHome}
-        isWorking={!selectingHome && isMainViewWorking}
+        isWorking={(!selectingHome || !!onInterrupt) && isMainViewWorking}
         onInterrupt={onInterrupt}
         onWithdraw={withdrawMessages}
         onSendQueued={sendQueuedMessage}
-        onContinue={retryDirectApproval ?? (isSerialExecution && serialNode && canContinueNode(serialNodeState) ? () => continueNode(serialNode.id)
+        onContinue={isSerialExecution && serialNode && canContinueNode(serialNodeState) ? () => continueNode(serialNode.id)
           : routeType === "graph" && canRetryPublication ? retryPublication
             : routeType === "graph" && !isMainViewWorking && plannerContinuation(state)
-            ? onContinuePlanner : undefined)}
+            ? onContinuePlanner : undefined}
         disabled={mainComposerDisabled}
+        draftOnly={missingHost}
       />
     </motion.div>
   </div>;

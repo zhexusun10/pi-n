@@ -573,8 +573,8 @@ export function buildConversationTurns<T extends ConversationTurnShape>(options:
   const executionById = new Map(executions.map(execution => [execution.id, execution]));
   const order = new Map(executions.map((execution, index) => [execution.id, index]));
   const assigned = new Set(rootTurn.executions.map(execution => execution.id));
-  // Passive node messages are opening input, not in-flight Steers. A claimed
-  // batch owns its response only after the last user bubble in that batch.
+  // One Started event can claim multiple queued inputs. Place its response
+  // after the last user bubble in that batch.
   const lastMessageByExecution = new Map(
     messages
       .filter(message => message.delivery !== "steered" && message.executionId)

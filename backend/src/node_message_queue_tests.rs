@@ -47,9 +47,12 @@ fn existing_input_runtime(mode: &str) -> (TempDir, PathBuf, Runtime) {
     let mut graph = single();
     graph.nodes[0].isolated_workspace = Some(mode == "private");
     let (temp, source, mut runtime, config) = runtime_fixture(true, &graph);
-    runtime.create(graph, config).unwrap();
-    runtime.set_route(if mode == "serial" { "serial" } else { "graph" }).unwrap();
-    runtime.approve().unwrap();
+    if mode == "serial" {
+        runtime.open_direct_fixture(graph.nodes[0].task.clone(), config, None).unwrap();
+    } else {
+        runtime.create(graph, config).unwrap();
+        runtime.approve().unwrap();
+    }
     (temp, source, runtime)
 }
 
@@ -705,19 +708,13 @@ fn node_message_queue_blocked_input_does_not_retry_failed_dependencies() {
 
 #[test]
 fn literal_slash_follows_the_exact_direct_input_across_restart_and_retry() {
-    let (_temp, _source, mut runtime) = setup(true, single());
+    let (_temp, _source, mut runtime, config) = runtime_fixture(true, &single());
     let text = "/goal explain this";
-    let mut graph = single();
-    graph.nodes[0].task = text.into();
-    let planning = PlanningSummary {
-        plan_type: Some("serial".into()),
-        literal_slash: true,
-        ..Default::default()
-    };
-    let config = runtime.state.config.clone().unwrap();
-    runtime.create_with_planning(text.into(), graph, config, None, Some(planning)).unwrap();
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    runtime.state.run_id = Uuid::new_v4().to_string();
+    let opening = runtime.prepare_direct(
+        &runtime.state.run_id, text.into(), config.into(), None, true, DirectOrigin::Standalone,
+    ).unwrap();
+    opening.commit(&mut runtime, None, Box::new(|| {})).unwrap();
     let first = runtime.jobs().unwrap().remove(0);
     assert!(first.literal_slash);
     assert_eq!(first.task, text);
@@ -729,7 +726,11 @@ fn literal_slash_follows_the_exact_direct_input_across_restart_and_retry() {
     consume_input(&mut runtime, &retry);
     runtime.finish(&retry.execution, Ok((String::new(), "done".into()))).unwrap();
     for literal in [false, true] {
-        runtime.intervene_with_request_id("task", text, None, None, literal).unwrap();
+        runtime.intervene_with_request_id("task", text, None, Some((Uuid::new_v4().to_string(), InputIdentity {
+            literal_slash: literal,
+            branch_sequence: Some(runtime.state.event_cursor()),
+            ..InputIdentity::fixture(InputAction::Intervene)
+        }))).unwrap();
         runtime = reopen_input_runtime(runtime);
         let next = runtime.jobs().unwrap().remove(0);
         assert_eq!(next.task, text);
@@ -742,9 +743,7 @@ fn literal_slash_follows_the_exact_direct_input_across_restart_and_retry() {
 #[test]
 fn graph_opening_edit_cannot_replace_a_task_with_only_images() {
     for route in ["graph", "serial"] {
-        let (_temp, _, mut runtime) = setup(true, single());
-        runtime.set_route(route).unwrap();
-        runtime.approve().unwrap();
+        let (_temp, _, mut runtime) = setup_admitted(route, single());
         let first = runtime.jobs().unwrap().remove(0);
         prepare_edit_job(&mut runtime, &first);
         finish_retained_turn(&mut runtime, &first);
@@ -789,24 +788,13 @@ fn graph_opening_edit_refreshes_plan_on_commit_and_replay() {
 
 #[test]
 fn image_only_direct_opening_does_not_require_a_graph_task_description() {
-    let (_temp, _source, mut runtime) = setup(true, single());
     let mut graph = single();
     graph.nodes[0].task.clear();
     assert!(compile(&graph, true).is_err());
-    let config = runtime.state.config.clone().unwrap();
-    let planning = PlanningSummary {
-        plan_type: Some("serial".into()),
-        ..Default::default()
-    };
-    runtime
-        .create_with_planning(String::new(), graph, config, None, Some(planning))
-        .unwrap();
+    let (_temp, _source, mut runtime, config) = runtime_fixture(true, &graph);
     let images = vec![image("opening")];
-    runtime
-        .set_route_with_images("serial", Some(images.clone()))
-        .unwrap();
+    runtime.open_direct_fixture(String::new(), config, Some(images.clone())).unwrap();
     assert!(runtime.state.plan.is_some());
-    runtime.approve().unwrap();
     let job = runtime.jobs().unwrap().remove(0);
     assert_eq!(job.task, "");
     assert_eq!(job.images, Some(images));
@@ -878,9 +866,7 @@ fn pending_followup_edit_after_stop_replays_and_dispatches_only_the_replacement(
 #[test]
 fn node_message_queue_batches_fifo_text_images_and_identical_turns() {
     for route in ["serial", "graph"] {
-        let (_temp, _source, mut runtime) = setup(true, single());
-        runtime.set_route(route).unwrap();
-        runtime.approve().unwrap();
+        let (_temp, _source, mut runtime) = setup_admitted(route, single());
         let mut opening = runtime.jobs().unwrap().remove(0);
         prepare_edit_job(&mut runtime, &mut opening);
         let head = finish_retained_turn(&mut runtime, &opening);

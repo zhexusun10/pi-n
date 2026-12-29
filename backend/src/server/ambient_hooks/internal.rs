@@ -599,7 +599,7 @@ console.log(JSON.stringify({wake:event.payload.status==='completed',data:{summar
         let uuid = || Uuid::new_v4().to_string();
         let mut state = Snapshot {
             run_id: uuid(),
-            plan_type: Some("graph".into()),
+            lifecycle: crate::model::RunState::fixture("completed", true),
             ..Default::default()
         };
         state.graph.nodes.push(Node {
@@ -626,7 +626,7 @@ console.log(JSON.stringify({wake:event.payload.status==='completed',data:{summar
             fs::write(path, first).unwrap();
         }
         enqueue(&root, "repo", &state, 1, "completed", &[]).unwrap();
-        state.plan_type = Some("serial".into());
+        state.entry = crate::model::RunEntry::Direct { origin: crate::model::DirectOrigin::Standalone };
         enqueue(&root, "repo", &state, 2, "completed", &[]).unwrap();
         for (seq, path) in [(1, &planner), (2, &direct)] {
             fs::write(path, format!("{first}{first}")).unwrap();
@@ -666,7 +666,7 @@ console.log(JSON.stringify({wake:event.payload.status==='completed',data:{summar
         let db = initialize_database(&root).unwrap();
         let state = Snapshot {
             run_id: Uuid::new_v4().to_string(),
-            plan_type: Some("graph".into()),
+            lifecycle: crate::model::RunState::fixture("completed", true),
             ..Default::default()
         };
         let log = root

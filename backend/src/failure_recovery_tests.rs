@@ -24,9 +24,7 @@ fn user_pause_resume_keeps_attempt_number_across_restarts() {
     for route in ["graph", "serial"] {
         for has_session in [false, true] {
             for run_wide in [false, true] {
-                let (_temp, _source, mut runtime) = setup(true, single());
-                runtime.set_route(route).unwrap();
-                runtime.approve().unwrap();
+                let (_temp, _source, mut runtime) = setup_admitted(route, single());
                 let first = runtime.jobs().unwrap().remove(0);
                 if has_session {
                     record_session(&runtime, &first.execution);
@@ -231,9 +229,7 @@ fn targeted_continue_retries_only_the_selected_failure_even_with_another_writer(
 fn direct_run(images: Option<Vec<ImageAttachment>>) -> (TempDir, Runtime) {
     let graph = single();
     let (temp, _, mut runtime, config) = runtime_fixture(false, &graph);
-    runtime.create(graph, config).unwrap();
-    runtime.set_route_with_images("serial", images).unwrap();
-    runtime.approve().unwrap();
+    runtime.open_direct_fixture(graph.nodes[0].task.clone(), config, images).unwrap();
     (temp, runtime)
 }
 
@@ -353,9 +349,7 @@ fn direct_restart_after_finished_settles_without_another_execution() {
 
 #[test]
 fn targeted_continue_can_unpause_a_single_serial_node_without_adding_a_message() {
-    let (_temp, _source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let (_temp, _source, mut runtime) = setup_direct(true);
     let failed = runtime.jobs().unwrap().remove(0);
     record_session(&runtime, &failed.execution);
     runtime
@@ -405,9 +399,7 @@ fn targeted_continue_does_not_bypass_a_global_graph_pause() {
 #[test]
 fn unknown_failure_continue_replays_and_retains_session_and_partial_work() {
     for route in ["graph", "serial"] {
-        let (_temp, source, mut runtime) = setup(true, single());
-        runtime.set_route(route).unwrap();
-        runtime.approve().unwrap();
+        let (_temp, source, mut runtime) = setup_admitted(route, single());
         let failed = prepared_jobs(&mut runtime).remove(0);
         if route == "graph" {
             workspace::prepare(
@@ -563,9 +555,7 @@ fn unknown_failure_unblocks_dependents_without_disturbing_completed_work() {
 #[test]
 fn unknown_startup_failure_without_a_session_restarts_the_initial_task() {
     for route in ["graph", "serial"] {
-        let (_temp, source, mut runtime) = setup(true, single());
-        runtime.set_route(route).unwrap();
-        runtime.approve().unwrap();
+        let (_temp, source, mut runtime) = setup_admitted(route, single());
         let failed = prepared_jobs(&mut runtime).remove(0);
         if route == "graph" {
             workspace::prepare(
@@ -609,9 +599,7 @@ fn unknown_startup_failure_without_a_session_restarts_the_initial_task() {
 
 #[test]
 fn missing_session_after_a_completed_turn_is_not_silently_restarted() {
-    let (_temp, _source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let (_temp, _source, mut runtime) = setup_direct(true);
     let first = runtime.jobs().unwrap().remove(0);
     runtime
         .finish(&first.execution, Ok((String::new(), "done".into())))
@@ -721,9 +709,7 @@ fn unstarted_private_followup_preserves_session_and_instruction() {
 #[test]
 fn unstarted_followup_in_an_existing_session_replays_only_its_original_instruction() {
     for route in ["graph", "serial"] {
-        let (_temp, source, mut runtime) = setup(true, single());
-        runtime.set_route(route).unwrap();
-        runtime.approve().unwrap();
+        let (_temp, source, mut runtime) = setup_admitted(route, single());
         let first = prepared_jobs(&mut runtime).remove(0);
         if route == "graph" {
             workspace::prepare(
@@ -806,6 +792,7 @@ fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
     fs::remove_dir_all(&owner.worktree).unwrap();
     runtime
         .emit(EventKind::Invalidated {
+            identity: None,
             replaces_sequence: None,
             prepared_session: None,
             nodes: vec!["owner".into()],
@@ -868,9 +855,7 @@ fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
 #[test]
 fn missing_session_after_observed_activity_never_restarts_the_original_task() {
     for route in ["graph", "serial"] {
-        let (_temp, _source, mut runtime) = setup(true, single());
-        runtime.set_route(route).unwrap();
-        runtime.approve().unwrap();
+        let (_temp, _source, mut runtime) = setup_admitted(route, single());
         let mut failed = prepared_jobs(&mut runtime).remove(0);
         prepare_edit_job(&mut runtime, &mut failed);
         runtime.emit_outputs(vec![EventKind::Output {
@@ -899,9 +884,7 @@ fn missing_session_after_observed_activity_never_restarts_the_original_task() {
 #[cfg(not(feature = "fixture"))]
 #[test]
 fn production_continue_fails_closed_when_an_active_session_is_missing() {
-    let (_temp, _source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let (_temp, _source, mut runtime) = setup_direct(true);
     let failed = runtime.jobs().unwrap().remove(0);
     runtime.emit_outputs(vec![EventKind::Output {
         execution_id: failed.execution.id.clone(),
@@ -942,9 +925,7 @@ fn pause_before_session_persisted_recovers_initial_task_despite_startup_output()
     };
     for &route in routes {
         for run_wide in [false, true] {
-            let (_temp, _source, mut runtime) = setup(true, single());
-            runtime.set_route(route).unwrap();
-            runtime.approve().unwrap();
+            let (_temp, _source, mut runtime) = setup_admitted(route, single());
             let first = runtime.jobs().unwrap().remove(0);
             runtime
                 .emit_outputs(vec![EventKind::Output {

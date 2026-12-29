@@ -1,3 +1,4 @@
+import { directConfig } from "../src/services/configFields.ts";
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { defaultConfig, emptySnapshot, type PlanStreamEvent } from '../src/types.ts';
@@ -8,16 +9,15 @@ import { currentDecision, decisionVersion, graphDraft, recoveryTarget } from '..
 import { CAPABILITY_REASONS, FAILURE_KINDS, RUN_ACTION_KEYS } from '../engine/contracts/run-vocabulary.generated.ts';
 import { runCapabilities, runPermissions } from '../src/lib/runCapabilities.ts';
 import { plannerContinuation } from '../src/services/planningRecovery.ts';
-import { failedReviewSnapshot, wireExecution, wireSnapshot } from './fixtures/wire-snapshot.ts';
+import { directSnapshot, failedReviewSnapshot, wireExecution, wireSnapshot } from './fixtures/wire-snapshot.ts';
 import { runFixture } from './fixtures/run-snapshot.ts';
 import { runCapabilitiesFixture } from './fixtures/run-capabilities.ts';
 import { RUN_PHASES, isRunPhase } from '../src/lib/runPhases.generated.ts';
 import { conversationCursor } from '../src/features/conversation/domain/composerTarget.ts';
 import { captureGraphCommands, createGraphExecutor, type GraphCommand } from '../src/features/planner/application/graphCommands.ts';
 import { createRunPublication } from '../src/features/conversation/application/runPublication.ts';
-import { createDirectApprovals } from '../src/features/planner/application/directApprovals.ts';
 import { RunSnapshotStore } from '../src/services/runSnapshotStore.ts';
-import { applySnapshotDelta, validateSnapshot } from '../src/services/snapshotDelta.ts';
+import { applySnapshotDelta, validateHistoryTrace, validateSnapshot } from '../src/services/snapshotDelta.ts';
 import { isReadRequest, sendApiJson as jsonRequest, recoverOperationResponse, requestPolicy } from '../src/services/apiClient.ts';
 import {
   ApiRequestError, CompletedWithoutResultError, hasUnknownOutcome, isTransientReadError,
@@ -62,6 +62,14 @@ export type ContractInvariants = [
   Assert<Equal<Extract<ApiRequest<'provider_auth'>, { operation: 'unknown' }>, never>>,
   Assert<Equal<ApiResult<'workbench_session', { operation: 'open' }>, { workbenchSessionId: string; sessionBinding: string }>>,
   Assert<Equal<ApiResult<'workbench_session', { operation: 'release' }>, null>>,
+  Assert<Equal<'mode' extends keyof ApiRequest<'start_direct'> ? true : false, false>>,
+  Assert<Equal<'revisionRunId' extends keyof ApiRequest<'start_direct'> ? true : false, false>>,
+  Assert<Equal<{ goal: string; config: never; openingTicket: string } extends ApiRequest<'start_direct'> ? true : false, false>>,
+  Assert<Equal<{ goal: string; config: never; workbenchSessionId: string } extends ApiRequest<'start_direct'> ? true : false, false>>,
+  Assert<Equal<{ goal: string; config: never; mode: 'serial' } extends ApiRequest<'plan_goal'> ? true : false, false>>,
+  Assert<Equal<{ goal: string; config: never; mode: 'serial' } extends ApiRequest<'plan_goal_stream'> ? true : false, false>>,
+  Assert<Equal<{ action: 'intervene'; runId: string; node: string; requestId: string; instruction: string;
+    branchSequence: number; executionId: string } extends ApiRequest<'control'> ? true : false, false>>,
   Assert<Equal<{ goal: string; config: never; openingTicket: string } extends ApiRequest<'plan_goal_stream'> ? true : false, false>>,
   Assert<Equal<{ goal: string; config: never; mode: 'graph'; revisionRunId: string;
     workbenchSessionId: string; sessionBinding: string } extends ApiRequest<'plan_goal_stream'> ? true : false, false>>,
@@ -81,6 +89,41 @@ function observation() {
       notification: { sequence: 9, source: { kind: 'execution' as const, executionId: 'answer' } } } };
 }
 const unchanged: SnapshotDelta = { baseVersion: 'a', version: 'b', afterSequence: 9, events: [], removed: [], set: {} };
+
+test('only queued node input may enter a snapshot, trace or appended delta', () => {
+  const direct = directSnapshot('direct', 2);
+  const graph: WireSnapshot = { ...wireSnapshot('compile', 2), planType: 'graph', config: defaultConfig,
+    approved: true, phase: 'running', graph: direct.graph, nodes: direct.nodes, events: [
+      { type: 'created', sequence: 1, timestamp: 1 }, { type: 'approved', sequence: 2, timestamp: 2 },
+    ] };
+  for (const base of [direct, graph]) {
+    const { runId, eventCursor } = base;
+    const { eventCursor: _cursor, capabilities, workbench, activityFacts, approvalSequence, canResume,
+      canContinuePlanner, turnOutcome, ...trace } = validateSnapshot(base);
+    const message = { type: 'node_messaged', node: 'task', sequence: eventCursor + 1, timestamp: 3, instruction: 'constraint' };
+    const accepted = { ...message, queued: true as const };
+    const { runId: _owner, ...observation } = runFixture(runId, message.sequence, { active: true, live: true,
+      ...(base.planType === 'serial' && { direct: 'none' }) });
+    const set = { ...observation, nodes: { task: { ...base.nodes.task,
+      pendingMessages: [{ sequence: message.sequence, instruction: message.instruction }] } } };
+    const delta: SnapshotDelta = { baseVersion: 'a', version: 'b', set, removed: [],
+      afterSequence: base.events.at(-1)!.sequence, events: [accepted] };
+    const updated = validateSnapshot({ ...base, ...set, events: [...base.events, accepted] });
+    assert.deepEqual(applySnapshotDelta(base, 'a', 'b', delta), updated);
+    assert.deepEqual(validateHistoryTrace({ ...trace, events: updated.events }, runId).events, updated.events);
+    const image = { type: 'image', mimeType: 'image/png', data: 'AQ==' };
+    const imageOnly = { ...accepted, instruction: '', images: [image] };
+    assert.deepEqual(validateSnapshot({ ...updated, events: [...base.events, imageOnly] }).events.at(-1)?.images, [image]);
+    for (const invalid of [message, ...[false, null, 1, 'true'].map(queued => ({ ...message, queued })),
+      { ...accepted, node: '' }, { ...accepted, instruction: '' }]) {
+      const events = [...base.events, invalid];
+      assert.throws(() => validateSnapshot({ ...updated, events }), /Invalid queued node input/);
+      assert.throws(() => validateHistoryTrace({ ...trace, events }, runId), /Invalid queued node input/);
+      assert.throws(() => applySnapshotDelta(base, 'a', 'b', { ...delta, events: [invalid] } as SnapshotDelta),
+        /Invalid queued node input/);
+    }
+  }
+});
 
 test('v1 wire requires one complete decision even with an already trusted event prefix', () => {
   const base = validateSnapshot(observation());
@@ -413,12 +456,23 @@ test('v1 wire treats same-cursor array replacement as output, not a new attempt 
     ...unchanged, afterSequence: 0, set: JSON.parse(JSON.stringify({ executions: [{ ...active, ...changes }] })),
   });
   assert.equal(patch({ outputBytes: 7 }).executions[0].outputBytes, 7);
-  for (const changes of [{ outputBytes: 1 }, { id: 'other' }, { node: 'elsewhere' }, { failureKind: 'user_stopped' }]) {
+  for (const changes of [{ outputBytes: 1 }, { id: 'other' }, { node: 'elsewhere' }, { failureKind: 'user_stopped' }, { composer: 'steer' }]) {
     assert.throws(() => patch(changes));
   }
   const sparse = { id: active.id, merger: false, outputBytes: 3, index: 0, pid: 1 };
   assert.throws(() => applySnapshotDelta(base, 'a', 'b', {
     ...unchanged, afterSequence: 0, executionUpdates: [Object.assign(sparse, { status: 'completed' })],
+  }));
+});
+
+test('workbench cues are validated and cannot be replaced by output-only updates', () => {
+  const base = validateSnapshot(wireSnapshot('workbench'));
+  for (const workbench of [undefined, {}, { ...base.workbench, graphOverride: 'awaiting_integration' },
+    { ...base.workbench, publication: 'done' }, { ...base.workbench, blocksEdits: 1 }]) {
+    assert.throws(() => validateSnapshot({ ...base, workbench }));
+  }
+  assert.throws(() => applySnapshotDelta(base, 'a', 'b', {
+    ...unchanged, afterSequence: 0, set: { workbench: { ...base.workbench, graphOverride: 'running' } },
   }));
 });
 
@@ -428,8 +482,9 @@ test('first late output of a failed attempt can revoke recovery at the same curs
   const failed = { ...wireExecution('exec', 'task'), status: 'failed', outputBytes: 0 };
   const base = validateSnapshot({ ...wireSnapshot('owner'), phase: 'needs_attention', approved: true,
     graph: { nodes: [{ id: 'task', task: 'test' }], edges: [] }, nodes: { task: node },
+    workbench: { ...wireSnapshot('owner').workbench, graphOverride: 'paused' },
     executions: [failed], canResume: true, capabilities: runCapabilitiesFixture('owner', 1, { resume: { allowed: true } }) });
-  const revoke = { canResume: false, capabilities: runCapabilitiesFixture('owner', 1),
+  const revoke = { workbench: wireSnapshot('owner').workbench, canResume: false, capabilities: runCapabilitiesFixture('owner', 1),
     nodes: { task: { ...node, canResume: false } }, executions: [{ ...failed, outputBytes: 4 }] };
   const full = validateSnapshot({ ...base, ...revoke });
   const patch = (changes: object) => ({ ...unchanged, afterSequence: 0, set: JSON.parse(JSON.stringify(changes)) });
@@ -437,6 +492,7 @@ test('first late output of a failed attempt can revoke recovery at the same curs
   assert.deepEqual(applySnapshotDelta(base, 'a', 'b', delta), full);
   for (const changes of [
     { executions: [failed] },
+    { workbench: { ...revoke.workbench, blocksEdits: true } },
     { capabilities: { ...revoke.capabilities, pause: { allowed: true } } },
     { capabilities: base.capabilities },
     { nodes: { task: { ...revoke.nodes.task, revision: 2 } } },
@@ -889,7 +945,7 @@ test('read policy distinguishes stateful commands and provider/extension operati
   assert.equal(isReadRequest('provider_auth', { operation: 'logout' }), false);
   assert.equal(isReadRequest('provider_auth', { operation: 'set_model_visibility' }), false);
   assert.equal(isReadRequest('composer_command', { operation: 'poll' }), true);
-  for (const command of ['control', 'save_graph', 'load_run', 'plan_goal_stream', 'open_workspace_file', 'unknown']) {
+  for (const command of ['control', 'save_graph', 'load_run', 'start_direct', 'plan_goal_stream', 'open_workspace_file', 'unknown']) {
     assert.equal(isReadRequest(command), false);
   }
 });
@@ -909,7 +965,7 @@ test('browser v1 identifies each generated command and operation without treatin
     }
   }
   // All inherited variants are callable; operation-only commands have no unnamed entry.
-  assert.deepEqual(counts, { read: 57, connectionToken: 59, businessRequestId: 3 });
+  assert.deepEqual(counts, { read: 57, connectionToken: 60, businessRequestId: 3 });
   for (const operation of ['open', 'prepare', 'select', 'release', 'abandon'] as const) {
     assert.equal(requestPolicy('workbench_session', { operation }).identity, 'connectionToken');
     assert.equal(COMMAND_CONTRACTS.workbench_session[operation].retry, 'StatusOnly');
@@ -1121,7 +1177,7 @@ function graphCommandView(action = '') {
   });
   const task = { status: 'paused' as const, canResume: true, revision: 1, head: null, instruction: '', error: null };
   return {
-    ...wireSnapshot('owner', 9), ...observed, planType: action === 'direct' ? 'serial' as const : 'graph' as const,
+    ...wireSnapshot('owner', 9), ...observed, planType: 'graph' as const,
     phase: publication ? 'publication_failed' as const : 'awaiting_approval' as const,
     nodes: { node: task, worker: task, ' worker ': task },
     events: [{ type: 'created', timestamp: 1, sequence: 4 }, { type: 'renamed', timestamp: 2, sequence: 6 },
@@ -1168,9 +1224,9 @@ test('Run capabilities bind an explicit decision version across approval, recove
     }));
   }
   assert.equal(conversationCursor(enabled, null).recoverySequence, version);
-  assert.deepEqual(directStopTarget({ ...enabled, planType: 'serial' }), { directStartIndex: 0, directStartSequence: version });
+  assert.deepEqual(directStopTarget(directSnapshot('owner', version)), { directStartIndex: 0, directStartSequence: version });
   assert.equal(conversationCursor({ ...enabled, runId: 'replacement' }, null).recoverySequence, undefined);
-  assert.equal(captureGraphCommands({ ...denied, planType: 'serial' }, 'serial', '', 1, '/').direct, undefined);
+  assert.equal(captureGraphCommands(directSnapshot('owner'), 'serial', '', 1, '/').review, undefined);
 });
 
 test('Run capability validation rejects stale, foreign, malformed and removed permissions without losing output-only deltas', () => {
@@ -1233,28 +1289,26 @@ test('Graph controls bind the reviewed proposal or clicked recovery target befor
 });
 
 test('Graph controls cannot substitute a different Run, a missing review or an unspecified node', async () => {
-  const view = { ...graphCommandView(), planType: 'serial' as const, approvalSequence: undefined };
-  assert.equal(captureGraphCommands(view, 'serial', '', 1, '/direct').direct, undefined);
-  const display = captureGraphCommands({ ...view, approvalSequence: 9,
-    events: [{ type: 'created', timestamp: 1, sequence: 9 }] }, 'serial', '', 1, '/direct');
+  const view = directSnapshot('owner', 9);
+  const display = captureGraphCommands(view, 'serial', '', 1, '/direct');
   assert.equal(display.review, undefined);
   assert.equal(captureGraphCommands(view, 'graph', '', 1, '/').review, undefined);
   assert.equal(display.prepare('resolve'), undefined);
   assert.equal(display.prepare('resume_node', ''), undefined);
   assert.equal(captureGraphCommands({ ...view, runId: '' }, 'graph', '', 1, '/').prepare('resume'), undefined);
-  assert.equal(captureGraphCommands({ ...view, approved: true }, 'serial', '', 1, '/').direct, undefined);
-  assert.equal(captureGraphCommands({ ...view, planType: 'graph' }, 'serial', '', 1, '/').direct, undefined);
-  assert.ok(display.direct);
-  await display.direct.send(createRunControl(async body => {
-    assert.deepEqual(body, { action: 'approve', runId: 'owner', draftSequence: 9 });
-    return emptySnapshot;
-  }));
+  assert.equal('direct' in display, false);
+  assert.equal(display.prepare('reject'), undefined);
+  assert.equal(captureGraphCommands(graphCommandView(), 'serial', '', 1, '/').review, undefined);
+  const forged = { ...view, ...runFixture('owner', 9, { allow: ['approve', 'reject'], approvalSequence: 9 }) };
+  for (const mode of ['graph', 'serial'] as const) {
+    assert.equal(captureGraphCommands(forged, mode, '', 1, '/').review, undefined);
+    assert.equal(captureGraphCommands(forged, mode, '', 1, '/').prepare('reject'), undefined);
+  }
 });
 
 function commandFixture(action = '') {
   const view = graphCommandView(action);
   const decisions = captureGraphCommands(view, 'graph', 'node', 1, '/bound');
-  const direct = captureGraphCommands({ ...view, planType: 'serial' }, 'serial', 'node', 1, '/bound').direct!;
   const foregroundGeneration = { current: 1 }, runNavigation = { pendingId: null as string | null };
   const events: string[] = [], bodies: unknown[] = [], tokens = new Set<symbol>();
   const state = { deleted: false, response: 'owner', preflight: () => {} };
@@ -1279,7 +1333,7 @@ function commandFixture(action = '') {
     recoverStopped() { events.push('recover'); },
   });
   const executor = { execute: async (command: GraphCommand) => (await execute(command)).status };
-  return { executor, decisions, direct, foregroundGeneration, runNavigation, view, state, events, bodies, tokens };
+  return { executor, decisions, foregroundGeneration, runNavigation, view, state, events, bodies, tokens };
 }
 
 test('Graph dispatch rejects stale and revoked views at capture and before a pending write', async () => {
@@ -1295,7 +1349,7 @@ test('Graph dispatch rejects stale and revoked views at capture and before a pen
     revoke(stale);
     const click = captureGraphCommands(stale, 'graph', 'worker', 1, '/bound');
     assert.equal(click.review, undefined);
-    assert.equal(captureGraphCommands({ ...stale, planType: 'serial' }, 'serial', '', 1, '/bound').direct, undefined);
+    assert.equal(captureGraphCommands({ ...directSnapshot('owner', 9), capabilities: stale.capabilities }, 'serial', '', 1, '/bound').review, undefined);
     for (const action of ['reject', 'pause', 'resume', 'resume_node', 'retry_publication', 'resolve'] as const) {
       assert.equal(click.prepare(action), undefined);
     }
@@ -1353,11 +1407,11 @@ test('Graph dispatch never uses a permission revoked while checking the reposito
 });
 
 test('Graph dispatch rechecks the original owner before and after preflight across all controls', async () => {
-  for (const action of ['approve', 'direct', 'pause', 'resume', 'resume_node', 'reject', 'retry_publication', 'resolve'] as const) {
+  for (const action of ['approve', 'pause', 'resume', 'resume_node', 'reject', 'retry_publication', 'resolve'] as const) {
     for (const change of ['pending', 'reopened', 'removed', 'different'] as const) {
       for (const when of ['before', 'during'] as const) {
         const fx = commandFixture(action);
-        const command = action === 'direct' ? fx.direct : action === 'approve' ? fx.decisions.review : fx.decisions.prepare(action);
+        const command = action === 'approve' ? fx.decisions.review : fx.decisions.prepare(action);
         assert.ok(command);
         const retire = () => {
           if (change === 'pending') fx.runNavigation.pendingId = 'other';
@@ -1377,19 +1431,17 @@ test('Graph dispatch rechecks the original owner before and after preflight acro
   }
 });
 
-test('Direct approval drops a detached repository failure without retiring the reopened draft', async () => {
-  const fx = commandFixture('direct');
-  const approvals = createDirectApprovals();
-  fx.state.preflight = () => { fx.foregroundGeneration.current++; throw new Error('failed after leaving'); };
-  await approvals.submit(fx.direct, false, () => fx.executor.execute(fx.direct), () => false);
-  assert.deepEqual(fx.bodies, []);
-  assert.equal(approvals.status(fx.direct), 'ready');
-  assert.equal(fx.tokens.size, 0);
-  const reopened = captureGraphCommands({ ...fx.view, planType: 'serial' }, 'serial', '', 2, '/bound').direct!;
-  fx.state.preflight = () => {};
-  assert.equal(await approvals.submit(reopened, false, () => fx.executor.execute(reopened), () => false), true);
-  assert.deepEqual(fx.bodies, [{ action: 'approve', runId: 'owner', draftSequence: 4 }]);
-  assert.equal(fx.tokens.size, 0);
+test('Direct navigation cannot acquire an approval on a detached or reopened Run', () => {
+  for (const generation of [1, 2]) {
+    const direct = directSnapshot('owner', 7);
+    for (const mode of ['serial', 'graph'] as const) {
+      const display = captureGraphCommands(direct, mode, 'task', generation, '/bound');
+      assert.equal(display.review, undefined);
+      assert.equal('direct' in display, false);
+      assert.equal(display.prepare('reject'), undefined);
+      assert.deepEqual(directStopTarget(direct), { directStartIndex: 0, directStartSequence: 7 });
+    }
+  }
 });
 
 test('Graph dispatch preserves the clicked cursor and only publishes matching write targets', async () => {
@@ -1416,36 +1468,26 @@ test('Graph dispatch preserves the clicked cursor and only publishes matching wr
   assert.equal(fx.events.at(-1), 'apply:new:1');
 });
 
-test('Direct approvals distinguish a cancelled preflight, refusal, retry and a replacement draft', async () => {
-  const { direct } = commandFixture();
-  const claims = createDirectApprovals();
-  const unsettled = () => false;
-  const first = Promise.withResolvers<'refused'>();
-  const attempt = claims.submit(direct, false, () => first.promise, unsettled);
-  assert.equal(claims.status(direct), 'pending');
-  assert.equal(await claims.submit(direct, false, async () => assert.fail(), unsettled), false);
-  first.resolve('refused');
-  await attempt;
-  assert.equal(claims.status(direct), 'manual');
-  assert.equal(await claims.submit(direct, false, async () => assert.fail(), unsettled), false);
-  await claims.submit(direct, true, async () => 'skipped', unsettled);
-  assert.equal(claims.status(direct), 'manual');
-  const later = { ...direct, draftSequence: 25 };
-  await claims.submit(later, false, async () => 'skipped', unsettled);
-  assert.equal(claims.status(later), 'ready');
-  const late = Promise.withResolvers<'refused'>();
-  const previous = claims.submit(later, false, () => late.promise, unsettled);
-  const latest = { ...later, draftSequence: 26 };
-  await claims.submit(latest, false, async () => 'refused', unsettled);
-  late.resolve('refused');
-  await previous;
-  assert.equal(claims.status(latest), 'manual');
-  assert.equal(await claims.submit(latest, true, async () => 'accepted', unsettled), true);
-  assert.equal(claims.status(latest), 'confirmed');
-  for (const retry of [false, true]) {
-    assert.equal(await claims.submit(latest, retry, async () => assert.fail("already approved"), unsettled), false);
+test('Direct opening, retry and replacement snapshots never grant approval via a delta', () => {
+  for (const cursor of [1, 7, 25, 26, 27]) {
+    const current = validateSnapshot(directSnapshot('owner', cursor));
+    assert.equal(current.approved, undefined);
+    assert.equal(current.approvalSequence, undefined);
+    assert.equal(current.workbench.directRecovery?.recoverySequence, cursor);
+    assert.deepEqual(current.events.map(event => event.type), ['direct_opened']);
+    const disguised = { ...wireSnapshot('owner', cursor), events: current.events };
+    assert.throws(() => validateSnapshot(disguised), /prefix/);
+    assert.equal(currentDecision(disguised), false);
+    const delta: SnapshotDelta = { baseVersion: 'a', version: 'b', set: {}, removed: [], afterSequence: 1, events: [] };
+    for (const set of [{ approved: false }, { approved: true }, { approvalSequence: 1 },
+      { phase: 'awaiting_approval' }, { planningId: 'phantom' }]) {
+      assert.throws(() => validateSnapshot({ ...current, ...set }));
+      assert.throws(() => applySnapshotDelta(current, 'a', 'b', { ...delta, set }));
+    }
+    for (const type of ['planning_started', 'routed', 'created', 'approved']) {
+      assert.throws(() => validateSnapshot({ ...current, events: [{ type, sequence: 1, timestamp: 1 }] }));
+    }
   }
-  assert.equal(claims.status({ ...latest, draftSequence: 27 }), 'ready');
 });
 
 test('Planner steer controls keep the exact attempt and UUID in the JSON and operation key, including old receipt replay', async t => {
@@ -1964,11 +2006,12 @@ for (const [failure, mode] of [['lost', 'graph'], ['stalled', 'graph'], ['lost',
     const calls: string[] = [], events: string[] = [];
     let operationId: string | null, signal: AbortSignal, checks = 0;
     const runId = 'confirmed';
+    const launch = mode === 'serial' ? 'start_direct' : 'plan_goal_stream';
     context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
       const cmd = url.split('/').at(-1)!;
       calls.push(cmd);
       if (calls.length === 1) return response(wireSnapshot(''), { 'x-pi-n-instance': 'eeeeeeee-3333-4333-8333-333333333333' });
-      if (cmd === 'plan_goal_stream') {
+      if (cmd === launch) {
         operationId = new Headers(init.headers).get('X-Pi-N-Operation');
         signal = init.signal!;
         if (failure === 'lost') throw new TypeError('disconnected');
@@ -1978,18 +2021,20 @@ for (const [failure, mode] of [['lost', 'graph'], ['stalled', 'graph'], ['lost',
         assert.ok(operationId);
         assert.equal(JSON.parse(String(init.body)).operationId, operationId);
         return response(++checks === 1 ? { operationId, state: 'pending', response: null,
-          ...(failure === 'lost' && { pendingRunId: runId, pendingPlanningId: 'turn' }) } : {
+          ...(mode === 'graph' && failure === 'lost' && { pendingRunId: runId, pendingPlanningId: 'turn' }) } : {
           operationId, state: 'completed', response: null,
-          outcome: { status: 200, runId, planningId: 'turn', projection: 'planner' },
+          outcome: mode === 'serial' ? { status: 200, runId, planningId: null, projection: 'snapshot' } :
+            { status: 200, runId, planningId: 'turn', projection: 'planner' },
         });
       }
       assert.equal(JSON.parse(String(init.body)).runId, runId);
       assert.equal(checks, 2, 'do not read a latest Run snapshot to guess the pending attempt');
-      return response({ ...wireSnapshot(runId, 2), phase: 'completed' });
+      return response(mode === 'serial' ? directSnapshot(runId, 2) : { ...wireSnapshot(runId, 2), phase: 'completed' });
     });
     try {
       await runQueries.snapshot();
-      const work = plannerApi.planGoalStream({ goal: 'hello', config: {} as never, mode }, event => events.push(event.type));
+      const work = mode === 'serial' ? conversationApi.startDirect({ goal: 'hello', config: directConfig(defaultConfig) }) :
+        plannerApi.planGoalStream({ goal: 'hello', config: {} as never, mode }, event => events.push(event.type));
       await tick();
       if (failure === 'stalled') {
         context.mock.timers.tick(44_999);
@@ -2003,8 +2048,8 @@ for (const [failure, mode] of [['lost', 'graph'], ['stalled', 'graph'], ['lost',
       context.mock.timers.tick(1500);
       assert.equal((await work).runId, runId);
       const followsPlanner = failure === 'lost' && mode === 'graph';
-      assert.deepEqual(events, [...(failure === 'lost' ? ['run_started'] : []), ...(followsPlanner ? ['planning_recovery'] : []), 'complete']);
-      assert.deepEqual(calls, ['snapshot', 'plan_goal_stream', 'operation_status', 'operation_status', 'snapshot']);
+      assert.deepEqual(events, mode === 'serial' ? [] : [...(failure === 'lost' ? ['run_started'] : []), ...(followsPlanner ? ['planning_recovery'] : []), 'complete']);
+      assert.deepEqual(calls, ['snapshot', launch, 'operation_status', 'operation_status', 'snapshot']);
     } finally { resetApiBaseForTest(); }
   });
 }
@@ -2128,17 +2173,16 @@ test('a matching terminal SSE failure keeps its diagnostic and summary; Direct n
   const errorInfo = { code: 'CONFLICT', status: 409, message: failed.error, requestId: 'original' };
   let wire = started + plannerFrame('error', { ...failed, errorInfo });
   t.mock.method(globalThis, 'fetch', async () => new Response(wire));
-  const send = (mode: 'graph' | 'serial') => plannerApi.planGoalStream({ goal: 'goal', config: {} as never, mode }, event => events.push(event));
+  const send = (mode: 'graph') => plannerApi.planGoalStream({ goal: 'goal', config: {} as never, mode }, event => events.push(event));
   await assert.rejects(send('graph'), error => {
     assert.ok(error instanceof ApiRequestError && error.status === 409 && error.requestId === 'original');
     assert.deepEqual('summary' in error && error.summary, admitted);
     return true;
   });
   assert.deepEqual(events.splice(0), [{ type: 'run_started', ...admitted }, { type: 'error', ...failed }]);
-  wire = started + plannerFrame('complete', { snapshot: { ...wireSnapshot(admitted.runId), ...admitted, planType: 'serial' } });
-  await send('serial');
-  assert.deepEqual(events[0], { type: 'run_started', runId: admitted.runId });
-  assert.ok(events[1].type === 'complete' && !events[1].completedPlanningId);
+  wire = started + plannerFrame('complete', { snapshot: { ...directSnapshot(admitted.runId), ...admitted } });
+  await assert.rejects(send('graph'));
+  assert.equal(events.some(event => event.type === 'complete'), false);
 });
 
 for (const exit of ['abort', 'throw'] as const) test(`Planner ${exit} during dispatch discards buffered frames and releases the reader once`, async t => {
@@ -2296,7 +2340,7 @@ test('a lost stream confirms admission exactly once before the receipt projectio
     });
   });
   await runQueries.snapshot();
-  const work = plannerApi.planGoalStream({ goal: 'first', mode: 'serial', config: {} as never },
+  const work = plannerApi.planGoalStream({ goal: 'first', mode: 'graph', config: {} as never },
     event => events.push(event), controller.signal, undefined, () => { accepted++; });
   await reading.promise;
   assert.equal(accepted, 1);
@@ -2401,13 +2445,14 @@ test('an interrupted Planner response recovers its completed receipt without sta
 test('a confirmed Planner receipt survives a failed snapshot read but cannot revive a deleted Run', async context => {
   resetApiBaseForTest();
   const runId = 'confirmed';
-  let deleted = false;
+  let deleted = false, direct = false;
   context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
     const command = url.split('/').at(-1);
     const body = JSON.parse(String(init.body));
-    if (command === 'plan_goal_stream') throw new TypeError('lost headers');
+    if (command === (direct ? 'start_direct' : 'plan_goal_stream')) throw new TypeError('lost headers');
     if (command === 'operation_status') return response({ state: 'completed', operationId: body.operationId,
-      outcome: { status: 200, runId, planningId: 'turn', projection: 'planner' } });
+      outcome: direct ? { status: 200, runId, planningId: null, projection: 'snapshot' } :
+        { status: 200, runId, planningId: 'turn', projection: 'planner' } });
     assert.equal(command, 'snapshot');
     if (!body.runId) return response(wireSnapshot(''), { 'x-pi-n-instance': '55555555-5555-4555-8555-555555555555' });
     assert.equal(body.runId, runId);
@@ -2417,13 +2462,15 @@ test('a confirmed Planner receipt survives a failed snapshot read but cannot rev
   try {
     await runQueries.snapshot();
     const events: unknown[] = [];
-    const send = (mode: 'graph' | 'serial') => plannerApi.planGoalStream({ goal: 'goal', config: {} as never, mode }, event => events.push(event));
+    const send = (mode: 'graph') => plannerApi.planGoalStream({ goal: 'goal', config: {} as never, mode }, event => events.push(event));
     const confirmed = (error: unknown) => error instanceof CompletedWithoutResultError && error.cause instanceof ReadTransportError &&
       'outcomeUnknown' in error && error.outcomeUnknown === false;
     await assert.rejects(send('graph'), confirmed);
     assert.deepEqual(events.splice(0), [{ type: 'run_started', runId, planningId: 'turn' }, { type: 'planning_recovery', runId, planningId: 'turn' }]);
-    await assert.rejects(send('serial'), confirmed);
-    assert.deepEqual(events.splice(0), [{ type: 'run_started', runId }], 'Direct has no Planner log to replay');
+    direct = true;
+    await assert.rejects(conversationApi.startDirect({ goal: 'goal', config: directConfig(defaultConfig) }), confirmed);
+    assert.deepEqual(events.splice(0), [], 'Direct has no Planner log to replay');
+    direct = false;
     deleted = true;
     await assert.rejects(send('graph'), RunNotFoundError);
     assert.deepEqual(events, []);

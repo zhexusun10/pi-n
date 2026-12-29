@@ -55,7 +55,19 @@ mutations, check the target and relevant versions under the Run lock.
 - For `control`, send `runId`, `action` and one matching form from `controls`.
   With `action: "stop"`, send `executionId` for Direct, add `node` for a
   graph node, or use `directStartIndex` and `directStartSequence` for Direct
-  startup. No extra fields means a graph-wide stop, not a Direct stop.
+  startup. No extra fields means a graph-wide stop. The initial provisional
+  slot is (0, 0). Malformed combinations return 400. A valid selector for
+  the wrong mode or an obsolete startup returns 409 without changing the Run.
+- For `intervene` on idle Direct, send the positive `eventCursor` seen at
+  submission as `branchSequence`. For live input send only `executionId`.
+  An edit invalidates the old branch even when the text is later restored.
+  Keep the original selector when repeating an accepted business `requestId`.
+  Changing the selector, body, ordered images, effective literal slash,
+  command instance, queue or action gives a conflict. A receipt proves
+  acceptance independently of whether Pi consumed the input.
+- The workbench uses `intervene` for a follow-up on a completed node.
+  For a waiting node the same action queues input for its next dispatch.
+  Queueing input on a paused Run preserves the pause.
 
 ## Delivery and recovery
 
@@ -78,7 +90,28 @@ JSON success is HTTP 200 with exactly `{"result": ...}`. JSON errors include
 `error` and `errorInfo`; use `errorInfo.code`, not message text. Image reads
 return bytes. Resume `terminal_stream` from each session's consumed cursor.
 
-For a new Run, the first `PlanningStarted`, Run selection and stream's
+For Direct, call `start_direct` with `goal`, `config` and optional ordered
+`images` and `literalSlash`. A pure image can use an empty goal.
+`DirectConfig` carries only `repository`, `model`, `thinkingLevel` and
+optional `roleModels.nodeAgent`. The opening, Run snapshot and checkpoint
+omit Planner models and Compile preferences. A managed environment is invalid
+for this source-only route. Global settings and Compile continue to use `Config`.
+
+A successful
+JSON response contains the committed Run snapshot in `result`. The first
+transaction commits `direct_opened`, all input storage, applicable outbox,
+workspace selection and the operation receipt. The worker starts separately.
+A dropped response must be resolved through the original token. A compact
+`snapshot` receipt points to that exact Run. `DIRECT_NOT_ADMITTED` indicates
+a failed admission. An unknown outcome does not authorize another send.
+
+Only Compile exposes `approved` and a proposal's `approvalSequence`.
+Direct exposes `planType: "serial"` and `workbench.directRecovery`. Its
+`action` is `resume`, `wait`, `new`, `reinvoke` or `none`. Use the matching
+`recoverySequence` when continuing. A lost prepared call requires explicit
+reinvocation. Its display text is never a prompt.
+
+For a new Compile Run, the first `PlanningStarted`, Run selection and stream's
 admission receipt commit together. The `plan_goal_stream` event `run_started`
 reports that `runId` and `planningId`, not Pi input delivery or completion. `complete` carries
 `{"snapshot": ...}`; JSON replay wraps that object in `result`. An `error`
@@ -179,12 +212,14 @@ token nor the `sessionId` of a saved Pi transcript. The display reads
 both roles without changing selection. `pi_extensions.fast_status` takes
 both reference fields instead of a Run/session target for a selected Home.
 
-For a first message use `plan_goal_stream` with the selected pair, explicit
-`mode`, `goal`, `config` and optional input fields. No catalog read is required.
+For a Direct first message send `start_direct` with the selected pair and
+omit `mode`. For Compile send `plan_goal_stream` with the pair and
+`mode: "graph"`. Both commands take `goal`, `config` and optional input fields.
+No catalog read is required.
 Only a prepared Home call adds `openingTicket` (a separate canonical UUID).
 A new Run without a workbench omits all three owner/ticket fields. Never
 combine them with a revision, continuation, edit or resident command.
-`plan_goal` accepts only a new Run without a workbench.
+`plan_goal` accepts only a new Compile Run without a workbench.
 
 `SESSION_NOT_FOUND` (404) identifies an absent logical owner.
 `SESSION_BINDING_STALE`, `SESSION_IN_USE`, `SESSION_CONTINUITY_LOST` and
@@ -245,9 +280,9 @@ to a replacement host.
 
 | Owner | Submission |
 | --- | --- |
-| Home | `plan_goal_stream` in the same project and mode with both reference fields and the returned `ticket` as `openingTicket`. |
+| Home | Use `start_direct` for Direct or `plan_goal_stream` for Compile in the selected project. Send both reference fields and the returned `ticket` as `openingTicket`. |
 | Planner | `plan_goal_stream` with `mode: "graph"` and the Run ID as `revisionRunId`. |
-| Direct or graph node | `control` with `action: "intervene"`, `runId`, `node` and the goal as `instruction`. |
+| Direct or graph node | `control` with `action: "intervene"`, `runId`, `node` and the goal as `instruction`. Idle Direct also requires the original `branchSequence`. |
 
 ## Session UI
 

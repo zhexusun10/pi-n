@@ -721,8 +721,12 @@ export default function piNPlanner(pi: ExtensionAPI) {
       throwIfAborted();
       const snapshot = await plannerToolSnapshot(id, "revisionContext", signal);
       const revision = snapshot?.revisionContext;
-      // Running source writers and newly delivered results can become protected mid-turn.
-      const unremovableNodes = snapshot?.unremovableNodes ?? initialUnremovableNodes;
+      // A live snapshot supersedes the launch list, even when empty. Never
+      // authorize a revision from stale protection if the handoff is incomplete.
+      if (snapshot && !Object.hasOwn(snapshot, "unremovableNodes")) {
+        return rejection(tool, [{ code: "revision-context", message: "Missing node-removal protection in the runtime snapshot. Retry the call." }]);
+      }
+      const unremovableNodes = snapshot ? snapshot.unremovableNodes : initialUnremovableNodes;
       throwIfAborted();
       const previousGraph = readCandidate();
       const graph = structuredClone(previousGraph);

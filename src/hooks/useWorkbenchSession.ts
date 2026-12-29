@@ -30,7 +30,7 @@ export function useWorkbenchRefs() {
 type View = {
   id?: string;
   ref?: WorkbenchSessionRef;
-  problem?: "expired" | { message: string; retryable: boolean };
+  problem?: { message: string; retryable: boolean };
 };
 
 // A scope is one visible selection, not just a project or mode string.
@@ -49,6 +49,7 @@ export function useWorkbenchSession(refs: WorkbenchRefs, config: Config, env: Re
     if (!visible) return;
     let active = false;
     let pending: Promise<WorkbenchSessionRef> | undefined;
+    let expired: unknown;
     const view: View = {};
     const update = (patch: View) => {
       Object.assign(view, patch);
@@ -56,23 +57,41 @@ export function useWorkbenchSession(refs: WorkbenchRefs, config: Config, env: Re
     };
     const current = (ref: WorkbenchSessionRef) =>
       active && view.ref === ref && refs.owns(repository, ref);
-    const report = (error: unknown, ref: WorkbenchSessionRef) => {
-      if (current(ref) && isExpiredSession(error)) update({ problem: "expired" });
+    const expire = (error: unknown) => {
+      expired = error;
+      pending = undefined;
+      update({ id: undefined, ref: undefined, problem: undefined });
     };
-    const start = (intent: SelectionIntent) => {
+    const report = (error: unknown, ref: WorkbenchSessionRef) => {
+      if (current(ref) && isExpiredSession(error)) expire(error);
+    };
+    const start = (intent: SelectionIntent | "newConversation") => {
       if (!active || refs.lifetime.aborted) return Promise.reject(new Error(t("会话已切换，请重试。")));
+      if (expired) {
+        // Never replay an opening or restart plugins on a background read.
+        // Only a new user submission or explicit catalog refresh can start fresh.
+        if ((intent !== "newConversation" && intent !== "refresh") || refs.refused(repository)) {
+          return Promise.reject(expired);
+        }
+        refs.forget(repository);
+        expired = undefined;
+        intent = "select";
+      }
       if (pending && intent !== "refresh") return pending;
       if (intent === "refresh") update({ ref: undefined });
       const display = (id: string) => { if (id !== view.id) update({ id }); };
-      const task = refs.select(repository, { mode, model, thinkingLevel }, revision, display, intent, () => active)
+      const selection = intent === "newConversation" ? "select" : intent;
+      const task = refs.select(repository, { mode, model, thinkingLevel }, revision, display, selection, () => active)
         .then(ref => {
           if (!active || !ref || task !== pending) throw new Error(t("会话已切换，请重试。"));
           update({ ref, problem: undefined });
           return ref;
         }, error => {
-          if (task === pending) update({
+          if (task !== pending) throw error;
+          if (isExpiredSession(error)) expire(error);
+          else update({
             ref: undefined,
-            problem: isExpiredSession(error) ? "expired" : {
+            problem: {
               message: sessionProblem(error) ?? t("无法打开会话，输入已保留。"),
               retryable: !!view.id && error instanceof ApiRequestError && error.code === "SESSION_IN_USE",
             },
@@ -85,6 +104,8 @@ export function useWorkbenchSession(refs: WorkbenchRefs, config: Config, env: Re
     const ready = (refresh = false) => start(refresh ? "refresh" : "select");
     const scope = {
       owner, repository, mode, ready, current, report,
+      get expired() { return !!expired; },
+      readyForNewConversation: () => start("newConversation"),
       hold(ref: WorkbenchSessionRef, opening: WorkbenchOpening) {
         if (!current(ref)) return;
         refs.hold(repository, ref, mode, opening);
@@ -114,7 +135,7 @@ export function useWorkbenchSession(refs: WorkbenchRefs, config: Config, env: Re
         };
       },
       retry() {
-        if (!active || view.problem === "expired" || !view.problem?.retryable) return;
+        if (!active || !view.problem?.retryable) return;
         // Only a definitive busy response may be retried in place. Do
         // not reload Pi resources or let an observer retry it implicitly.
         pending = undefined;

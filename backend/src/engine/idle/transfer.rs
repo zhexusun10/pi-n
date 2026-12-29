@@ -313,6 +313,13 @@ impl SavedLaunch {
         (*writer.host, writer.checkout)
     }
 
+    /// A parked instance can be retired or revoked while the Run is paused.
+    pub(crate) fn owns_launch(&self) -> bool {
+        self.writer().checkout.current()
+            && self.host().resource_generation == current_resource_generation()
+            && !self.host().tree().is_stopping()
+    }
+
     pub(crate) fn matches(&self, session: &str, ticket: &str) -> bool {
         self.writer().checkout.key.session_id == session && self.host().commands.opening()
             .is_ok_and(|input| input.is_some_and(|turn| turn.ticket == ticket))

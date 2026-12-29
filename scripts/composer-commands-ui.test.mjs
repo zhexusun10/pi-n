@@ -1779,7 +1779,7 @@ test("Home shares one identity across modes and keeps each project separate", as
   } finally { await page.close(); }
 });
 
-test("Home listener retries reads and requires explicit replacement of a missing session without touching the draft", { timeout: 20000 }, async () => {
+test("Home listener handles expiry silently and starts a fresh session only on the next send", { timeout: 20000 }, async () => {
   const page = await browser.newPage({ locale: "zh-CN" });
   const first = Promise.withResolvers(), release = Promise.withResolvers();
   const catalogs = [], probes = [];
@@ -1807,21 +1807,29 @@ test("Home listener retries reads and requires explicit replacement of a missing
     const input = page.locator("textarea").first();
     await first.promise;
     await input.fill("保留草稿");
+    await input.evaluate(el => el.setSelectionRange(1, 3));
+    const send = page.getByRole("button", { name: "发送消息", exact: true });
+    const original = await send.elementHandle();
+    const missing = page.waitForResponse(r => r.url().endsWith("/extension_command") && r.status() === 404);
     release.resolve();
-    const restart = page.getByRole("button", { name: "重新开始会话，保留草稿" });
-    await expect(restart).toBeVisible();
+    await (await missing).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await expect(send).toBeEnabled();
+    assert.ok(await send.evaluate((el, original) => el === original, original));
+    await expect(send.locator(".lucide-arrow-up")).toBeVisible();
+    await expect(input).toBeFocused();
+    assert.deepEqual(await input.evaluate(el => [el.selectionStart, el.selectionEnd]), [1, 3]);
     await expect(page.locator(".landing-delivery-warning")).toHaveCount(0);
     await expect(page.getByText("当前会话已失效", { exact: false })).toHaveCount(0);
     assert.equal(catalogs.length, 0);
     assert.deepEqual(probes[0], probes[1]);
-    await restart.click();
-    await expect.poll(() => probes.length).toBeGreaterThanOrEqual(3);
-    assert.equal(catalogs.length, 0);
-    assert.notEqual(probes[1].workbenchSessionId, probes[2].workbenchSessionId);
+    assert.equal(probes.length, 2);
     await expect(input).toHaveValue("保留草稿");
     await expect(page.locator(".prompt-command-notice")).toHaveCount(0);
     await expect(page.locator("output")).toContainText('"calls":[]');
-    await input.press("Enter");
+    await send.click();
+    await expect.poll(() => probes.length).toBeGreaterThanOrEqual(3);
+    assert.notEqual(probes[1].workbenchSessionId, probes[2].workbenchSessionId);
     await expect.poll(async () => JSON.parse(await page.locator("output").textContent()).calls)
       .toEqual([{ prompt: "保留草稿", ...probes[2] }]);
   } finally { release.resolve(); await page.close(); }
@@ -1861,11 +1869,16 @@ test("Home listener leaves used plugin state for explicit revalidation and never
     await expect.poll(() => expirations).toBeGreaterThan(0);
     await expect(page.locator(".prompt-command-notice")).toHaveCount(0);
     await input.fill("/");
-    await expect(page.locator(".prompt-box-suggestions-list [role=status]")).toContainText("当前会话已失效");
+    await expect(page.getByRole("button", { name: "刷新指令", exact: true })).toBeEnabled();
+    await expect(page.getByText("当前会话已失效", { exact: false })).toHaveCount(0);
+    await input.fill("/sample private");
+    await input.press("Escape");
+    await input.press("Enter");
+    await expect(input).toHaveValue("/sample private");
     assert.equal(executions, 1);
     assert.ok(starts.startsWith("home:"));
     await expect(page.locator(".landing-delivery-warning")).toHaveCount(0);
-    await expect(page.getByRole("button", { name: "重新开始会话，保留草稿" })).toBeVisible();
+    await expect(page.locator(".prompt-box-send-btn .lucide-arrow-up")).toBeVisible();
     await expect(page.locator("output")).toContainText('"calls":[]');
   } finally { await page.close(); }
 });

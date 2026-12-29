@@ -10,7 +10,6 @@ fn headless_compile_uses_the_browser_turn_outcome() {
     let state = Snapshot {
         run_id: "run".into(),
         lifecycle: RunState::fixture("completed", true),
-        plan_type: Some("graph".into()),
         original_goal: "Check the result".into(),
         config: Some(
             serde_json::from_value(json!({"repository":"project","model":"test"})).unwrap(),
@@ -52,7 +51,17 @@ fn headless_compile_uses_the_browser_turn_outcome() {
 }
 
 fn opening(mode: &str, review: bool) -> Vec<E> {
-    let planner = (mode == "graph").then(|| PlanningSummary {
+    let config: crate::model::Config = serde_json::from_value(json!({
+        "repository":"project","model":"test/model",
+        "autoApprove":false,"postTaskReview":review
+    })).unwrap();
+    if mode == "serial" {
+        return vec![E::DirectOpened {
+            goal: "Check the result".into(), config: config.into(), images: None,
+            literal_slash: false, origin: crate::model::DirectOrigin::Standalone,
+        }];
+    }
+    let planner = Some(PlanningSummary {
         planning_id: "proposal".into(),
         run_id: Some("run".into()),
         status: Some("success".into()),
@@ -65,11 +74,7 @@ fn opening(mode: &str, review: bool) -> Vec<E> {
                 "nodes":[{"id":"task","task":"Check the result"}],"edges":[]
             }))
             .unwrap(),
-            config: serde_json::from_value(json!({
-                "repository":"project","model":"test/model",
-                "autoApprove":false,"postTaskReview":review
-            }))
-            .unwrap(),
+            config,
             planning_id: planner.as_ref().map(|p| p.planning_id.clone()),
             planning: planner,
         },
@@ -82,20 +87,18 @@ fn opening(mode: &str, review: bool) -> Vec<E> {
 
 fn start(mode: &str, review: bool) -> Vec<E> {
     let mut events = opening(mode, review);
-    events.extend([
-        E::Approved {
-            base: "base".into(),
-        },
-        E::Started {
-            execution: serde_json::from_value(json!({
-                "id":"worker","node":"task","sessionId":"worker","attempt":1,"revision":1,
-                "worktree":"project","before":"base","status":"running","startedAt":1
-            }))
-            .unwrap(),
-            message_sequences: None,
-            fresh_restart: false,
-        },
-    ]);
+    if mode == "graph" {
+        events.push(E::Approved { base: "base".into() });
+    }
+    events.push(E::Started {
+        execution: serde_json::from_value(json!({
+            "id":"worker","node":"task","sessionId":"worker","attempt":1,"revision":1,
+            "worktree":"project","before":"base","status":"running","startedAt":1
+        }))
+        .unwrap(),
+        message_sequences: None,
+        fresh_restart: false,
+    });
     events
 }
 
@@ -274,6 +277,7 @@ fn entry_matrix_direct_and_graph_share_typed_execution_evidence() {
             let mut direct = events.clone();
             direct.extend([finish(), E::Settled]);
             let state = check("direct", &direct);
+            assert!(state.execution_admitted() && !state.approved());
             assert!(state.review_target().is_none());
         }
         // The Run-wide command commits a hold and both intents. Neither
@@ -386,10 +390,7 @@ fn compile_checks_owner_and_role_before_admission() {
     assert_eq!(rt.state.event_cursor(), current);
     let direct = tempfile::tempdir().unwrap();
     let mut serial = Runtime::open(direct.path()).unwrap();
-    serial
-        .create(rt.state.graph.clone(), config.clone())
-        .unwrap();
-    serial.set_route("serial").unwrap();
+    serial.open_direct_fixture("Check the result".into(), config.clone(), None).unwrap();
     let cursor = serial.state.event_cursor();
     config.model = "test/other".into();
     assert!(bind_turn(&mut serial, &mut config, None).is_err());

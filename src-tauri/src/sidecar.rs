@@ -5,7 +5,7 @@
 //! timeout and early-exit diagnostics, and shuts down cleanly by closing stdin
 //! before falling back to bounded force-termination.
 use crate::paths::{build_fallback_path, path_env_key};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
     ffi::OsString,
@@ -69,6 +69,59 @@ impl SidecarConfig {
         }
     }
 }
+
+/// IPC failure identity is assigned by the process owner, before appending
+/// arbitrary diagnostics from the child's stderr.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendErrorKind {
+    NotReady,
+    ReadinessTimeout,
+    Closed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BackendError {
+    pub kind: BackendErrorKind,
+    pub message: String,
+}
+
+impl BackendError {
+    pub(crate) fn closed(message: impl Into<String>) -> Self {
+        Self {
+            kind: BackendErrorKind::Closed,
+            message: message.into(),
+        }
+    }
+
+    pub(crate) fn shutdown() -> Self {
+        Self::closed("Pi^n backend has already shut down.")
+    }
+}
+
+// Preparation and OS errors do not prove the process has exited.
+impl From<String> for BackendError {
+    fn from(message: String) -> Self {
+        Self {
+            kind: BackendErrorKind::NotReady,
+            message,
+        }
+    }
+}
+
+impl From<&str> for BackendError {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
+
+impl std::fmt::Display for BackendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for BackendError {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadyInfo {
@@ -136,6 +189,7 @@ impl StderrBuffer {
 enum StdoutEvent {
     Ready(ReadyInfo),
     InvalidLine(String),
+    ReadFailed(io::Error),
     Closed,
 }
 
@@ -256,17 +310,17 @@ pub struct BackendSidecar {
 }
 
 impl BackendSidecar {
-    pub fn start(config: SidecarConfig) -> Result<Self, String> {
+    pub fn start(config: SidecarConfig) -> Result<Self, BackendError> {
         Self::start_cancellable(config, &AtomicBool::new(false))
     }
 
     pub(crate) fn start_cancellable(
         config: SidecarConfig,
         stopping: &AtomicBool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, BackendError> {
         let mut command = build_sidecar_command(&config)?;
         if stopping.load(Ordering::Acquire) {
-            return Err("Pi^n backend has already shut down.".into());
+            return Err(BackendError::shutdown());
         }
         let child = command.spawn().map_err(|error| {
             format!(
@@ -287,7 +341,7 @@ impl BackendSidecar {
         child: Child,
         startup: Duration,
         shutdown: Duration,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, BackendError> {
         Self::start_child_cancellable(child, startup, shutdown, &AtomicBool::new(false))
     }
 
@@ -296,7 +350,7 @@ impl BackendSidecar {
         startup_timeout: Duration,
         shutdown_timeout: Duration,
         stopping: &AtomicBool,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, BackendError> {
         let mut process = OwnedChild::new(child);
         #[cfg(windows)]
         process.attach_and_resume(SidecarJobObject::assign_child)?;
@@ -316,6 +370,7 @@ impl BackendSidecar {
             .map_err(|error| format!("Cannot start Pi^n backend stderr reader: {error}"))?;
         let ready = spawn_stdout_reader(stdout)
             .map_err(|error| format!("Cannot start Pi^n backend stdout reader: {error}"))
+            .map_err(BackendError::from)
             .and_then(|rx| wait_for_readiness(child, &rx, startup_timeout, stopping));
         match ready {
             Ok(info) => Ok(Self {
@@ -323,9 +378,10 @@ impl BackendSidecar {
                 running: Mutex::new(Some((process, stderr))),
                 shutdown_timeout,
             }),
-            Err(error) => {
+            Err(mut error) => {
                 drop(process);
-                Err(stderr.with_tail(&error))
+                error.message = stderr.with_tail(&error.message);
+                Err(error)
             }
         }
     }
@@ -335,13 +391,13 @@ impl BackendSidecar {
     }
 
     /// Return the backend loopback base URL if the owned backend is still alive.
-    pub fn backend_url(&self) -> Result<String, String> {
+    pub fn backend_url(&self) -> Result<String, BackendError> {
         let mut guard = self
             .running
             .lock()
             .map_err(|_| "Pi^n backend supervisor state was poisoned".to_string())?;
         let Some((process, _)) = guard.as_mut() else {
-            return Err("Pi^n backend has already shut down.".into());
+            return Err(BackendError::shutdown());
         };
         match process.child().try_wait() {
             Ok(None) => Ok(self.info.base_url.clone()),
@@ -349,13 +405,11 @@ impl BackendSidecar {
                 let (process, stderr) = guard.take().unwrap();
                 drop(process);
                 drop(guard);
-                Err(stderr.with_tail(&format!(
+                Err(BackendError::closed(stderr.with_tail(&format!(
                     "Pi^n backend exited unexpectedly after startup ({status})."
-                )))
+                ))))
             }
-            Err(error) => Err(format!(
-                "Cannot inspect Pi^n backend process state: {error}"
-            )),
+            Err(error) => Err(format!("Cannot inspect Pi^n backend process state: {error}").into()),
         }
     }
 
@@ -616,9 +670,9 @@ fn spawn_stdout_reader(
                         Ok([]) => break,
                         Ok(buf) => buf,
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => {
-                            raw.clear();
-                            break;
+                        Err(error) => {
+                            let _ = tx.send(StdoutEvent::ReadFailed(error));
+                            return;
                         }
                     };
                     if let Some(pos) = available.iter().position(|&b| b == b'\n') {
@@ -696,55 +750,61 @@ fn wait_for_readiness(
     rx: &mpsc::Receiver<StdoutEvent>,
     timeout: Duration,
     stopping: &AtomicBool,
-) -> Result<ReadyInfo, String> {
+) -> Result<ReadyInfo, BackendError> {
     let deadline = Instant::now() + timeout;
     loop {
         if stopping.load(Ordering::Acquire) {
-            return Err("Pi^n backend has already shut down.".into());
+            return Err(BackendError::shutdown());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err(format!(
-                "Timed out after {}ms waiting for Pi^n backend readiness signal.",
-                timeout.as_millis()
-            ));
+            return Err(BackendError {
+                kind: BackendErrorKind::ReadinessTimeout,
+                message: format!(
+                    "Timed out after {}ms waiting for Pi^n backend readiness signal.",
+                    timeout.as_millis()
+                ),
+            });
         }
 
         let step = remaining.min(Duration::from_millis(25));
         match rx.recv_timeout(step) {
             Ok(StdoutEvent::Ready(info)) => return Ok(info),
             Ok(StdoutEvent::InvalidLine(detail)) => {
-                return Err(format!(
-                    "Pi^n backend violated readiness protocol: {detail}"
-                ));
+                return Err(format!("Pi^n backend violated readiness protocol: {detail}").into());
+            }
+            Ok(StdoutEvent::ReadFailed(error)) => {
+                return Err(format!("Cannot read Pi^n backend readiness signal: {error}").into());
             }
             event @ (Ok(StdoutEvent::Closed) | Err(mpsc::RecvTimeoutError::Disconnected)) => {
                 // Pipe close can arrive before the process's exit status is available.
                 if let Some(status) = wait_briefly_for_exit(child, Duration::from_millis(300)) {
                     return Err(early_exit_message(status));
                 }
-                let detail = if matches!(event, Ok(StdoutEvent::Closed)) {
-                    "Pi^n backend closed stdout before emitting a readiness signal."
+                // Losing our reader is not the same as EOF from the child.
+                return Err(if matches!(event, Ok(StdoutEvent::Closed)) {
+                    BackendError::closed("Pi^n backend closed stdout before emitting a readiness signal.")
                 } else {
-                    "Pi^n backend readiness channel closed unexpectedly."
-                };
-                return Err(detail.into());
+                    "Pi^n backend readiness channel closed unexpectedly.".into()
+                });
             }
             Err(mpsc::RecvTimeoutError::Timeout) => match child.try_wait() {
                 Ok(Some(status)) => return Err(early_exit_message(status)),
                 Ok(None) => {}
                 Err(error) => {
-                    return Err(format!(
-                        "Cannot inspect Pi^n backend process state: {error}"
-                    ));
+                    return Err(
+                        format!("Cannot inspect Pi^n backend process state: {error}").into(),
+                    );
                 }
             },
         }
     }
 }
 
-fn early_exit_message(status: ExitStatus) -> String {
-    format!("Pi^n backend exited before becoming ready ({status}).")
+fn early_exit_message(status: ExitStatus) -> BackendError {
+    BackendError::closed(format!(
+        "Pi^n backend exited before becoming ready ({status})."
+    ))
 }
 
 fn wait_briefly_for_exit(child: &mut Child, max_wait: Duration) -> Option<ExitStatus> {
@@ -845,6 +905,56 @@ mod tests {
     }
 
     #[test]
+    fn readiness_reader_failure_is_not_a_closed_process() {
+        struct FailedRead;
+        impl io::Read for FailedRead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("stderr: exited unexpectedly"))
+            }
+        }
+        let rx = spawn_stdout_reader(FailedRead).unwrap();
+        let node = std::env::var_os("npm_node_execpath").unwrap_or_else(|| "node".into());
+        let mut child = Command::new(node)
+            .env_remove("NODE_OPTIONS")
+            .args(["-e", "process.stdin.resume()"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let result = wait_for_readiness(
+            &mut child,
+            &rx,
+            Duration::from_secs(5),
+            &AtomicBool::new(false),
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+        let error = result.unwrap_err();
+        assert_eq!(error.kind, BackendErrorKind::NotReady);
+        assert!(error.message.contains("exited unexpectedly"));
+    }
+
+    #[test]
+    fn ipc_failure_kind_is_independent_of_diagnostics() {
+        let message = "stderr: exited unexpectedly";
+        for (error, kind) in [
+            (BackendError::from(message), "not_ready"),
+            (BackendError::closed(message), "closed"),
+            (
+                BackendError {
+                    kind: BackendErrorKind::ReadinessTimeout,
+                    message: message.into(),
+                },
+                "readiness_timeout",
+            ),
+        ] {
+            assert_eq!(
+                serde_json::to_value(error).unwrap(),
+                serde_json::json!({ "kind": kind, "message": message })
+            );
+        }
+    }
+
+    #[test]
     fn parse_ready_line_accepts_valid_payload_and_rejects_invalid_ones() {
         let info =
             parse_ready_line(r#"{"type":"pi_n_ready","port":54321,"dataDir":"/tmp/pi-n/data"}"#)
@@ -928,7 +1038,10 @@ exit 0"#,
 
         assert_eq!(sidecar.shutdown(), ShutdownKind::Graceful);
         assert_eq!(sidecar.shutdown(), ShutdownKind::AlreadyStopped);
-        assert!(sidecar.backend_url().is_err());
+        assert_eq!(
+            sidecar.backend_url().unwrap_err().kind,
+            BackendErrorKind::Closed
+        );
     }
 
     #[cfg(unix)]
@@ -951,8 +1064,15 @@ exit 0"#,
         config.startup_timeout = Duration::from_secs(3);
 
         let err = BackendSidecar::start(config).err().unwrap();
-        assert!(err.contains("exited before becoming ready"), "{err}");
-        assert!(err.contains("fatal startup failure: lock busy"), "{err}");
+        assert_eq!(err.kind, BackendErrorKind::Closed);
+        assert!(
+            err.message.contains("exited before becoming ready"),
+            "{err}"
+        );
+        assert!(
+            err.message.contains("fatal startup failure: lock busy"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1065,9 +1185,16 @@ exit 0"#,
             BackendSidecar::start_child(child, Duration::from_secs(10), DEFAULT_SHUTDOWN_TIMEOUT)
                 .err()
                 .unwrap();
-        assert!(err.contains("exited before becoming ready"), "{err}");
-        assert!(err.contains("23"), "{err}");
-        assert!(err.ends_with("fixture trailing diagnostic"), "{err}");
+        assert_eq!(err.kind, BackendErrorKind::Closed);
+        assert!(
+            err.message.contains("exited before becoming ready"),
+            "{err}"
+        );
+        assert!(err.message.contains("23"), "{err}");
+        assert!(
+            err.message.ends_with("fixture trailing diagnostic"),
+            "{err}"
+        );
     }
 
     #[cfg(windows)]
@@ -1159,8 +1286,9 @@ exit 0"#,
         config.startup_timeout = Duration::from_millis(1500);
 
         let err = BackendSidecar::start(config).err().unwrap();
-        assert!(err.contains("Timed out"), "{err}");
-        assert!(err.contains("still initializing..."), "{err}");
+        assert_eq!(err.kind, BackendErrorKind::ReadinessTimeout);
+        assert!(err.message.contains("Timed out"), "{err}");
+        assert!(err.message.contains("still initializing..."), "{err}");
     }
 
     #[cfg(unix)]

@@ -26,7 +26,8 @@ struct Candidate {
 fn input(kind: &EventKind) -> bool {
     matches!(
         kind,
-        EventKind::PlanningStarted { .. }
+        EventKind::DirectOpened { .. }
+        | EventKind::PlanningStarted { .. }
         | EventKind::Created { .. }
         | EventKind::NodeMessaged { .. }
         | EventKind::Invalidated { human: true, .. }
@@ -41,6 +42,11 @@ fn input(kind: &EventKind) -> bool {
 
 impl Producer for Turns {
     fn prepare(&self, state: &Snapshot, kinds: &[EventKind]) -> Result<Vec<Message>, String> {
+        // A fork's Started/Finished pair seals imported history. No new
+        // input, completion notification or wake belongs to that batch.
+        if kinds.iter().any(|event| matches!(event, EventKind::ConversationBranched { .. })) {
+            return Ok(Vec::new());
+        }
         let mut messages = Vec::new();
         DISPATCH.with(|slot| {
             if let Some((owner, path)) = slot.borrow().as_ref() {

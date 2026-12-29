@@ -1,14 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { defaultConfig, emptySnapshot, type Snapshot, type WireSnapshot } from "../src/types.ts";
+import { defaultConfig, emptySnapshot, type Config, type Snapshot, type WireSnapshot } from "../src/types.ts";
 import { jsonRequest } from "../src/services/apiClient.ts";
 import { graphApi } from "../src/services/backend/graph.ts";
 import { resetApiBaseForTest } from "../src/services/apiBase.ts";
 import { CompletedWithoutResultError } from "../src/services/apiErrors.ts";
 import { RunSnapshotStore } from "../src/services/runSnapshotStore.ts";
 import { createRunPublication } from "../src/features/conversation/application/runPublication.ts";
+import { createRunStarts } from "../src/features/conversation/application/runStarts.ts";
 import { createForeground } from "../src/features/conversation/application/foreground.ts";
 import { captureGraphCommands, createGraphExecutor, type GraphCommand } from "../src/features/planner/application/graphCommands.ts";
+import { directSnapshot } from "./fixtures/wire-snapshot.ts";
 import { runFixture, workerActivity } from "./fixtures/run-snapshot.ts";
 import { RUN_ACTION_KEYS } from "../engine/contracts/run-vocabulary.generated.ts";
 import { graphDraft, recoveryTarget } from "../engine/contracts/run-decision.ts";
@@ -18,9 +20,9 @@ import { executionFixture } from "./fixtures/execution.ts";
 
 const repository = "/repo";
 const allow = { allowed: true };
-function draft(runId: string): WireSnapshot {
+function draft(runId: string): WireSnapshot & { config: Config } {
   return {
-    ...emptySnapshot, config: { ...defaultConfig, repository }, phase: "awaiting_approval",
+    ...emptySnapshot, approved: false, config: { ...defaultConfig, repository }, phase: "awaiting_approval",
     planType: "graph", graph: { nodes: [{ id: "task", task: "work" }], edges: [] },
     nodes: { task: { status: "waiting", revision: 1, head: null, instruction: "", error: null, canResume: false } },
     events: [{ type: "created", sequence: 1, timestamp: 1 }],
@@ -184,12 +186,57 @@ test("cancel, Stop and recovery reject missing ownership or target before transp
   assert.deepEqual(bodies, [{ runId: "R", action: "cancel" }]);
 });
 
+test("a foreground Compile keeps its preview when a Hook requests a new Direct", async () => {
+  const starts = createRunStarts();
+  const compile = starts.beginRun("graph", "existing");
+  assert.equal(compile.blockedBy, undefined);
+  const stream = compile.attach();
+  const pending = starts.pendingStarts.get("existing")!;
+  assert.equal(starts.beginRun("serial").blockedBy, "graph");
+  assert.equal(starts.pendingStarts.size, 1);
+  assert.equal(starts.pendingStarts.get("existing"), pending);
+  assert.equal(stream.aborted, false);
+  compile.confirm("existing", "review");
+  assert.deepEqual(await pending.ready, { runId: "existing", planningId: "review" });
+  compile.finish();
+  const direct = starts.beginRun("serial");
+  assert.equal(direct.blockedBy, undefined);
+  direct.finish();
+});
+
+test("navigation releases the foreground without handing a detached Stop to the new opening", async () => {
+  const starts = createRunStarts();
+  const previous = starts.beginRun("graph");
+  assert.equal(previous.blockedBy, undefined);
+  const oldStop = starts.pendingStarts.get(previous.provisionalId!)!;
+  const stream = previous.attach();
+  starts.detach();
+  assert.equal(stream.aborted, false, "navigation must not cancel an admitted Planner");
+  assert.equal(previous.detached?.aborted, true);
+  const current = starts.beginRun("serial");
+  assert.equal(current.blockedBy, undefined);
+  const newStop = starts.pendingStarts.get(current.provisionalId!)!;
+  previous.confirm("compile", "turn");
+  previous.finish();
+  assert.equal(starts.beginRun("graph").blockedBy, "serial", "late release cannot steal the new view");
+  assert.deepEqual(openingStop(oldStop.mode, (await oldStop.ready)!),
+    { action: "stop_planner", fields: { runId: "compile", planningId: "turn" } });
+  current.confirm("direct");
+  assert.deepEqual(openingStop(newStop.mode, (await newStop.ready)!),
+    { action: "stop", fields: { runId: "direct", directStartIndex: 0, directStartSequence: 0 } });
+  current.finish();
+  assert.equal(starts.pendingStarts.size, 0);
+});
+
 test("Compile waits for review; Direct start cancellation never borrows the next attempt", () => {
   const graph = draft("R");
-  const direct = { ...graph, planType: "serial" as const };
-  assert.equal(captureGraphCommands(graph, "serial", "", 0, repository).direct, undefined);
+  const direct = directSnapshot("R", 2);
+  assert.equal(captureGraphCommands(graph, "serial", "", 0, repository).review, undefined);
   assert.equal(captureGraphCommands(direct, "graph", "", 0, repository).review, undefined);
-  assert.equal(captureGraphCommands(direct, "serial", "", 0, repository).direct?.draftSequence, 1);
+  const commands = captureGraphCommands(direct, "serial", "", 0, repository);
+  assert.equal(commands.review, undefined);
+  assert.equal("direct" in commands, false);
+  assert.equal(commands.prepare("reject"), undefined);
   assert.equal(directStopTarget(revokeDecisions(direct)), undefined);
   assert.equal(directStopTarget(graph), undefined);
   assert.equal(openingStop("serial", { runId: "pending-1" }), undefined);
@@ -198,10 +245,10 @@ test("Compile waits for review; Direct start cancellation never borrows the next
     { action: "stop", fields: { runId: "R", directStartIndex: 0, directStartSequence: 0 } });
   assert.deepEqual(openingStop("graph", { runId: "R", planningId: "P" }),
     { action: "stop_planner", fields: { runId: "R", planningId: "P" } });
-  const { approved, started } = running("R");
-  assert.deepEqual(directStopTarget({ ...approved, planType: "serial" }),
+  const { started } = running("R");
+  assert.deepEqual(directStopTarget(direct),
     { directStartIndex: 0, directStartSequence: 2 });
-  assert.deepEqual(directStopTarget({ ...started, planType: "serial" }), { executionId: started.executions[0].id });
+  assert.deepEqual(directStopTarget({ ...direct, executions: started.executions }), { executionId: started.executions[0].id });
 });
 
 for (const pollFirst of [false, true]) {
@@ -399,7 +446,7 @@ for (const scenario of ["active", "navigated", "deleted", "newer poll", "retired
       return Response.json({ result }, { headers: { "x-pi-n-instance": epoch } });
     }
     const result = await execute({ action: "create_graph", owner,
-      send: () => graphApi.saveGraph(created.graph, created.config!) });
+      send: () => graphApi.saveGraph(created.graph, created.config) });
     assert.deepEqual(requests, ["operation_epoch", "save_graph", "operation_status", "snapshot"]);
     assert.equal(connection.aborted, true);
     assert.equal(result.status, "accepted");
@@ -444,7 +491,7 @@ test("only validated new graph receipts identify a Run after a failed projection
   const template = draft("source");
   for (let i = 0; i < 5; i++) {
     const target = i === 4 ? { runId: "source", draftSequence: 1 } : undefined;
-    await assert.rejects(graphApi.saveGraph(template.graph, template.config!, target),
+    await assert.rejects(graphApi.saveGraph(template.graph, template.config, target),
       error => error instanceof CompletedWithoutResultError && error.confirmedRunId === (i < 2 ? "new" : undefined));
   }
   assert.deepEqual(reads, ["new", "new"]);

@@ -65,6 +65,57 @@ fn pending(db: &Connection) -> Vec<(String, String)> {
 }
 
 #[test]
+fn direct_hook_opening_rolls_back_with_its_cause_and_only_completion_notifies() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let repo = project.path().to_str().unwrap();
+    let mut runtime = Runtime::open_lazy(&root).unwrap();
+    runtime.store.producer = Some(Box::new(Turns(root.clone())));
+    let run = Uuid::new_v4().to_string();
+    runtime.unbound_state_mut().unwrap().run_id = run.clone();
+    runtime.store.select_run(Some("previous")).unwrap();
+    let db = initialize_database(&root).unwrap();
+    let _inbox = changes::Inbox::register(&root);
+    for id in ["a", "b"] {
+        let encoded = json!({"repository":repo,"definition":test_definition(json!({
+            "name":id,"on":"pi:conversation.turn.ended","prompt":"Review"
+        }))}).to_string();
+        db.execute("INSERT INTO file_hooks VALUES(?1,?2)", params![id, encoded]).unwrap();
+        changes::subscription(&root, id, Some((repo, &encoded, false)));
+    }
+    let source = Connection::open(root.join("events.sqlite")).unwrap();
+    source.execute_batch(
+        "CREATE TRIGGER reject_cause BEFORE INSERT ON event_outbox
+         WHEN NEW.topic='ambient.input' BEGIN SELECT RAISE(ABORT,'reject cause'); END;",
+    ).unwrap();
+    dispatch(&run, vec!["a".into()], || {
+        let config = serde_json::from_value::<crate::model::Config>(
+            json!({"repository":repo,"model":"test/model"})
+        ).unwrap();
+        let result = runtime.open_direct_fixture("work".into(), config.clone(), None);
+        assert!(result.unwrap_err().contains("reject cause"));
+        assert_eq!(runtime.store.selected_run().unwrap().as_deref(), Some("previous"));
+        assert!(runtime.state.events.is_empty());
+        assert!(!runtime.store.contains_run(&run).unwrap());
+        assert!(runtime.store.unsealed(CAUSE).unwrap().is_empty());
+        source.execute_batch("DROP TRIGGER reject_cause").unwrap();
+        runtime.open_direct_fixture("work".into(), config, None).unwrap();
+    });
+    assert_eq!(runtime.store.unsealed(CAUSE).unwrap(), [(run.clone(), runtime.state.event_cursor())]);
+    assert!(runtime.store.unsealed(TURN).unwrap().is_empty());
+    assert!(pending(&db).is_empty());
+    let first = runtime.jobs().unwrap().remove(0);
+    runtime.finish_test_turn(&first, "done");
+    assert!(runtime.jobs().unwrap().is_empty());
+    let (seq, _) = runtime.store.provisional(&run, TURN).unwrap().unwrap();
+    seal_turn(&runtime).unwrap();
+    forward(&runtime.store, &db, 32).unwrap();
+    forward(&runtime.store, &db, 32).unwrap();
+    assert_eq!(pending(&db), [(format!("pi:turn:{run}:{seq}"), "b".into())]);
+}
+
+#[test]
 fn ambient_outbox_rolls_back_with_mixed_batch_and_recovers_before_settlement() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

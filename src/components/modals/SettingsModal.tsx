@@ -87,6 +87,7 @@ interface SettingsModalProps {
   dataPath: string;
   envOverrides?: Record<string, string>;
   conversationScoped?: boolean;
+  directConversation?: boolean;
   focusUpdate?: boolean;
   onSaveConfig: (config: Config, hideCompileMode?: boolean) => void | Promise<boolean>;
 }
@@ -258,6 +259,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
   dataPath,
   envOverrides,
   conversationScoped = false,
+  directConversation = false,
   focusUpdate = false,
   onSaveConfig,
 }) => {
@@ -375,7 +377,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
     setMaxFeedbackInput(String(maxFeedback));
     try {
       const ok = await onSaveConfig({
-        ...normalizeModelThinkingLevels(draftConfig, catalog), autoApprove, postTaskReview, isolatedWorkspacesEnabled,
+        ...normalizeModelThinkingLevels(draftConfig, catalog, directConversation), autoApprove, postTaskReview, isolatedWorkspacesEnabled,
         maxParallel, maxFeedback, feedbackEnabled,
       }, hideCompileDraft);
       if (ok === false) {
@@ -707,7 +709,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
                   {conversationScoped ? t("当前对话") : t("全局默认")}
                 </span>
               </div>
-              <RoleModelSettings config={draftConfig} setConfig={updateDraftConfig} catalog={catalog} envOverrides={envOverrides} busy={catalogBusy || saving} />
+              <RoleModelSettings config={draftConfig} setConfig={updateDraftConfig} catalog={catalog}
+                directConversation={directConversation} envOverrides={envOverrides} busy={catalogBusy || saving} />
             </section>
 
             <ExtensionSettings disabled={saving} />

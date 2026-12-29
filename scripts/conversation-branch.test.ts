@@ -25,7 +25,7 @@ test('Direct and node projections share message claims and transcript identity w
   const attempt = { ...work, id: 'work', node: node.id, startedAt: 1 };
   const state: Snapshot = { ...emptySnapshot, runId: 'run', originalGoal: 'original', graph: { nodes: [node], edges: [] },
     executions: [attempt], mergers: [{ ...attempt, id: 'publish' }], events: [
-      { sequence: 1, timestamp: 1, type: 'node_messaged', instruction: 'follow-up', node: node.id },
+      { sequence: 1, timestamp: 1, type: 'node_messaged', queued: true, instruction: 'follow-up', node: node.id },
       { sequence: 2, timestamp: 2, type: 'started', execution: attempt, message_sequences: [1] },
       { sequence: 3, timestamp: 3, type: 'steered', execution_id: 'work', node: node.id, request_id: 'a', instruction: 'same' },
       { sequence: 4, timestamp: 4, type: 'steered', execution_id: 'work', node: node.id, request_id: 'b', instruction: 'same' },
@@ -66,7 +66,7 @@ test('Direct replay keeps image-only openings and follow-ups without using the s
   const image = { type: 'image' as const, mimeType: 'image/png', data: 'AAAA' };
   const second = { ...image, data: 'BBBB' };
   const state: Snapshot = { ...emptySnapshot, runId: 'run', originalGoal: '', graph: { nodes: [node], edges: [] }, events: [
-    { sequence: 1, timestamp: 1, type: 'routed', plan_type: 'serial', images: [image] },
+    { sequence: 1, timestamp: 1, type: 'direct_opened', images: [image] },
     { sequence: 2, timestamp: 2, type: 'invalidated', target: node.id, human: true, instruction: '', images: [second] },
   ] };
   const fallback: ChatMessage = { id: 'msg-initial-goal', role: 'user', text: 'Run title' };
@@ -76,11 +76,11 @@ test('Direct replay keeps image-only openings and follow-ups without using the s
   }
 });
 
-test('Direct keeps the routed image-only version when an edited opening is reloaded', () => {
+test('Direct keeps the original image-only version when an edited opening is reloaded', () => {
   const node = { id: 'task', task: 'replacement' };
   const image = { type: 'image' as const, mimeType: 'image/png', data: 'AAAA' };
   const state: Snapshot = { ...emptySnapshot, runId: 'run', originalGoal: node.task, graph: { nodes: [node], edges: [] }, events: [
-    { sequence: 1, timestamp: 1, type: 'routed', plan_type: 'serial', images: [image] },
+    { sequence: 1, timestamp: 1, type: 'direct_opened', images: [image] },
     { sequence: 2, timestamp: 2, type: 'started', execution: { node: node.id, id: 'first' } },
     { sequence: 3, timestamp: 3, type: 'conversation_edited', target: node.id, first_turn: true,
       from_event_sequence: 2, from_execution_id: 'first', old_instruction: '', instruction: node.task },
@@ -95,7 +95,7 @@ test('replaying a Direct opening retry never restores removed or replaced images
   const image = { type: 'image' as const, mimeType: 'image/png', data: 'AAAA' };
   for (const images of [undefined, [{ ...image, data: 'BBBB' }]]) {
     const state: Snapshot = { ...emptySnapshot, runId: 'run', originalGoal: 'same', graph: { nodes: [node], edges: [] }, events: [
-      { sequence: 1, timestamp: 1, type: 'routed', plan_type: 'serial', images: [image] },
+      { sequence: 1, timestamp: 1, type: 'direct_opened', images: [image] },
       { sequence: 2, timestamp: 2, type: 'conversation_edited', target: node.id, first_turn: true, instruction: 'same', images },
     ] };
     const input = { state, index: indexExecutionEvents(state.events), effectiveMessages: [] };
@@ -111,14 +111,14 @@ test('event index keeps claims scoped to a node and pending edits unbound across
     { sequence: 3, timestamp: 3, type: 'started', execution: { id: 'other', node: 'b' }, message_sequences: [1] },
     { sequence: 4, timestamp: 4, type: 'started', execution: { id: 'correct', node: 'a' }, message_sequences: [1] },
   ]);
-  assert.equal(index.executionId({}, { sequence: 1, timestamp: 1, type: 'node_messaged', node: 'a' }), 'correct');
+  assert.equal(index.executionId({}, { sequence: 1, timestamp: 1, type: 'node_messaged', queued: true, node: 'a', instruction: 'queued' }), 'correct');
   const node = { status: 'dirty' as const, revision: 1, instruction: '', head: null, error: null };
   assert.equal(index.executionId({ a: { ...node, pendingMessages: [{ sequence: 2, instruction: 'edit' }] } }, edit), undefined);
   assert.equal(index.executionId({ a: node }, edit), 'correct');
 });
 
 const started: GraphEvent = { type: 'started', sequence: 1, timestamp: 10, execution: work };
-const run: Snapshot = { ...emptySnapshot, runId: 'r', graph: { nodes: [task], edges: [] },
+const run: Snapshot = { ...emptySnapshot, runId: 'r', planType: 'graph', approved: true, graph: { nodes: [task], edges: [] },
   originalGoal: task.task, executions: [work] };
 const image = (data: string) => ({ type: 'image' as const, data, mimeType: 'image/png' });
 const pending = (id: string, i: number): ChatMessage => ({
@@ -424,7 +424,7 @@ test('editing a completed turn hides the abandoned node branch but preserves ear
 });
 
 test('upstream edits preserve descendant turns recorded before the anchor in the same millisecond', () => {
-  const earlier: GraphEvent = { sequence: 1, timestamp: 100, type: 'node_messaged', node: 'child', instruction: 'earlier' };
+  const earlier: GraphEvent = { sequence: 1, timestamp: 100, type: 'node_messaged', queued: true, node: 'child', instruction: 'earlier' };
   const later: GraphEvent = { ...earlier, sequence: 3, instruction: 'later' };
   const state: Snapshot = { ...emptySnapshot, events: [
     earlier,
@@ -557,7 +557,7 @@ test('one branch serves many nodes without revisiting the whole log or pinning l
 });
 
 test('a removed input cannot reappear from local copies if the node never started', () => {
-  const events = [{ type: 'node_messaged', sequence: 1, timestamp: 1, node: task.id, queued: true,
+  const events: GraphEvent[] = [{ type: 'node_messaged', sequence: 1, timestamp: 1, node: task.id, queued: true,
     instruction: 'retired', request_id: 'old' }];
   const state: Snapshot = { ...run, events, executions: [], executionHistory: {
     retiredIds: [], editSequences: [], removedInputSequences: [1], prefixes: [],
@@ -571,7 +571,7 @@ test('a removed input cannot reappear from local copies if the node never starte
 
 test('an event-bound copy follows the recorded edit through a replacement and a fresh restart', () => {
   const second = { ...work, id: 'second' }, third = { ...work, id: 'third' };
-  const send = { sequence: 1, timestamp: 1, type: 'node_messaged', node: task.id, request_id: 'source', instruction: 'old' };
+  const send: GraphEvent = { sequence: 1, timestamp: 1, type: 'node_messaged', queued: true, node: task.id, request_id: 'source', instruction: 'old' };
   const edit = { sequence: 3, timestamp: 3, type: 'conversation_edited', target: task.id, nodes: [task.id],
     from_execution_id: work.id, from_event_sequence: 1, instruction: 'updated' };
   const state: Snapshot = { ...run, events: [send, { ...started, sequence: 2, message_sequences: [1] },
@@ -747,9 +747,9 @@ test('pre-start queued messages remain visible after dispatch and replay without
   const state: Snapshot = { ...emptySnapshot,
     nodes: { task: { status: 'waiting', revision: 1, head: null, instruction: '', error: null,
       pendingMessages: messages.map(event => ({ sequence: event.sequence, instruction: event.instruction!, images: event.images })) } },
-    events: [{ type: 'node_messaged', sequence: 0, timestamp: 0, node: 'task', instruction: 'legacy note' }, ...messages],
+    graph: { nodes: [task], edges: [] }, events: [...messages],
   };
-  const visible = (snapshot: Snapshot) => activeEvents(snapshot, 'task').filter(event => event.queued);
+  const visible = (snapshot: Snapshot) => activeEvents(snapshot, 'task').filter(event => event.type === 'node_messaged');
   assert.deepEqual(visible(state), messages);
   state.nodes.task.pendingMessages = [];
   state.nodes.task.status = 'running';
@@ -758,7 +758,9 @@ test('pre-start queued messages remain visible after dispatch and replay without
   const replayed: Snapshot = JSON.parse(JSON.stringify(state));
   assert.deepEqual(visible(replayed), messages, 'claimed input cannot disappear at the first Started event');
   assert.deepEqual(visible(replayed).map(event => executionIdForMessage(replayed, event)), ['first', 'first']);
-  assert.ok(!activeEvents(replayed, 'task').some(event => event.instruction === 'legacy note'));
+  const rows = projectNodeMessages({ state: replayed, index: indexExecutionEvents(replayed), effectiveMessages: [] }, task.id, false);
+  assert.deepEqual(rows.map(row => [row.text, row.delivery, row.executionId, row.images]),
+    messages.map(message => [message.instruction, 'node_messaged', first.id, message.images]));
 
   const fresh = { ...first, id: 'fresh', sessionId: 'new', startedAt: 7 };
   const newMessage = { ...messages[0], sequence: 6, timestamp: 6, instruction: 'new constraint' };
@@ -783,7 +785,7 @@ test('editing a graph task keeps queued messages on the replacement execution', 
   assert.equal(executionIdForMessage(state, message), undefined);
   state.nodes.task.pendingMessages = [];
   state.events.push({ sequence: 4, timestamp: 4, type: 'started', execution: { id: 'new', node: 'task' }, message_sequences: [1] });
-  assert.deepEqual(activeEvents(state, 'task').filter(event => event.queued), [message]);
+  assert.deepEqual(activeEvents(state, 'task').filter(event => event.type === 'node_messaged'), [message]);
   assert.equal(executionIdForMessage(state, message), 'new');
 });
 
@@ -1097,7 +1099,7 @@ test('editing a follow-up preserves its local copy through an older opening edit
   const events: GraphEvent[] = [
     { sequence: 1, timestamp: 1, type: 'conversation_edited', target: 'task', nodes: ['task'],
       first_turn: true, old_instruction: 'old opening', instruction: 'new opening' },
-    { sequence: 2, timestamp: 2, type: 'node_messaged', node: 'task', instruction: 'follow-up', request_id: 'follow-up' },
+    { sequence: 2, timestamp: 2, type: 'node_messaged', queued: true, node: 'task', instruction: 'follow-up', request_id: 'follow-up' },
     { sequence: 3, timestamp: 3, type: 'conversation_edited', target: 'task', nodes: ['task'],
       from_event_sequence: 2, old_instruction: 'follow-up', instruction: 'replacement' },
   ];

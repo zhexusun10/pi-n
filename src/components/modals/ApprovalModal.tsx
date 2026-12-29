@@ -29,10 +29,10 @@ export const ApprovalModal: React.FC<ApprovalModalProps> = React.memo(({
   const reduceMotion = useReducedMotion();
   const titleId = useId();
   const dialogRef = useDialogFocus<HTMLElement>({ open: isOpen, onClose: busy ? null : onClose });
-  if (!isOpen) return null;
+  if (!isOpen || state.planType === "serial") return null;
 
   const permissions = runPermissions(state);
-  const run = state.config ?? config;
+  const run = state.config && "maxParallel" in state.config ? state.config : config;
   const maxParallel = normalizeMaxParallel(run.maxParallel);
   const count = state.graph.nodes.length;
   const privateNodes = state.graph.nodes.filter(node => node.isolatedWorkspace);

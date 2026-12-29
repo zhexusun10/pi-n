@@ -16,7 +16,7 @@ const goal = params.get("sameGoal") === "true" ? "REPEATED INSTRUCTION" : "ORIGI
 const config = { ...defaultConfig, repository: "/mock", model: "test/model" };
 const planning = { planningId: "recovery-plan", status: running ? "running" : "failed", roles: {}, totalPlanningDuration: 0, modelDuration: 0, createdAt: 1, runId: "recovery-run" };
 const state: Snapshot = { ...emptySnapshot, ...runFixture("recovery-run", running ? 5 : 6,
-  running ? planningActivity : { turnOutcome: { status: "failed", sequence: 6 } }), config, planType: "graph", phase: running ? "planning" : "planning_failed",
+  running ? planningActivity : { turnOutcome: { status: "failed", sequence: 6 } }), config, planType: "graph", approved: false, phase: running ? "planning" : "planning_failed",
   deliveryFacts: { rows: [{ submission: 2, receipt: 4, display: "consumed" },
     { submission: 3, receipt: 5, display: running ? "queued" : undefined }], withdrawnSequences: [], stoppedQueues: [] },
   planningId: "recovery-plan", planning, originalGoal: goal, graph: { nodes: [], edges: [] },
@@ -34,7 +34,7 @@ createRoot(document.getElementById("root")!).render(<div style={{ height: 800, d
     effectiveMessages={[{ id: "initial", role: "user", text: goal }]}
     isPlanning={running} recoveredPlanning={running ? planning : undefined}
     onSendMessage={() => false}
-    config={config} active={false}
-    locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
+    config={config}
+    locked={false} pendingRequest={false}
     nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
 </div>);

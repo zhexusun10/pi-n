@@ -27,9 +27,9 @@ impl Runtime {
         #[cfg(not(feature = "fixture"))]
         let live = match (claim, self.launches.get(node)) {
             (OpeningClaim::Home(kind), Some(engine::LaunchBinding::Home(first))) =>
-                first.run_id() == self.state.run_id && first.input() == kind,
+                first.owns_launch() && first.run_id() == self.state.run_id && first.input() == kind,
             (OpeningClaim::Saved { session, ticket }, Some(engine::LaunchBinding::Saved(call))) =>
-                call.matches(session, ticket),
+                call.owns_launch() && call.matches(session, ticket),
             _ => false,
         };
         #[cfg(feature = "fixture")]
@@ -40,15 +40,65 @@ impl Runtime {
         }
     }
 
-    /// Recovery reads the current writer. Admission below uses the receipt
-    /// reconciled by the same pass that builds the Started transaction.
+    /// A still-pending opening must own its original launch. The only thing
+    /// that can retire that requirement after a failure is the exact receipt
+    /// at its immutable writer boundary, including one that arrived late.
+    fn pending_launch_claim(&self, node: &str) -> Result<Option<OpeningClaim<'_>>, String> {
+        let Some((claim, previous)) = self.state.opening_claim(node) else { return Ok(None) };
+        if let Some(owner) = previous {
+            if !self.input_deferred(owner) {
+                return Err("The original Pi input does not have a delivery decision yet".into());
+            }
+            if !self.turn_pending_at_writer(owner)? { return Ok(None); }
+        }
+        Ok(Some(claim))
+    }
+
+    /// Called only on a live Runtime, never while listing historical Runs.
+    /// This read cannot consume a reservation or append delivery evidence.
+    pub(crate) fn direct_recovery(&self) -> Option<DirectRecovery> {
+        use DirectRecoveryAction as A;
+        let state = &self.state;
+        if !state.is_direct() { return None; }
+        let previous = state.latest_attempt("task");
+        let hint = |action, reason: &str| Some(DirectRecovery {
+            action,
+            reason: reason.to_owned(),
+            execution_id: previous.map(|attempt| attempt.id.clone()),
+            recovery_sequence: state.event_cursor(),
+        });
+        if previous.is_some_and(|e| e.status == "running"
+            && (state.stop_requested || state.paused || state.execution_stop_requests.contains(&e.id)))
+        {
+            return hint(A::Wait, "exiting");
+        }
+        if !state.can_resume_node("task") {
+            return hint(A::None, "unavailable");
+        }
+        match self.pending_launch_claim("task") {
+            Err(_) => hint(A::Wait, "verification_pending"),
+            Ok(Some(claim)) if self.require_live("task", claim).is_err() => {
+                let action = match claim {
+                    OpeningClaim::Home(WorkbenchInput::Prompt) => A::New,
+                    OpeningClaim::Home(WorkbenchInput::Prepared) | OpeningClaim::Saved { .. } => A::Reinvoke,
+                };
+                hint(action, "host_lost")
+            }
+            Ok(None) if state.opening_claim("task").is_some() => hint(A::Resume, "delivered"),
+            Ok(_) => match self.check_direct_delivery() {
+                Err(_) => hint(A::Wait, "verification_pending"),
+                Ok(true) => hint(A::Resume, "delivered"),
+                Ok(false) => hint(A::Resume, "ready"),
+            },
+        }
+    }
+
+    /// Recheck the current owner under the Run lock. A hint returned to a
+    /// different caller is never authority to retry an input.
     pub(crate) fn check_opening_recovery(&mut self, node: &str, adding_message: bool) -> Result<(), String> {
         #[cfg(not(feature = "fixture"))]
         self.check_launch_exit(node);
-        let Some((claim, previous)) = self.state.opening_claim(node) else { return Ok(()) };
-        if let Some(owner) = previous {
-            if self.input_deferred(owner) && !self.turn_pending_at_writer(owner)? { return Ok(()); }
-        }
+        let Some(claim) = self.pending_launch_claim(node)? else { return Ok(()) };
         self.require_live(node, claim)?;
         if adding_message && !matches!(claim, OpeningClaim::Home(WorkbenchInput::Prompt)) {
             return Err("Resume the prepared Pi input before adding another message".into());
@@ -112,6 +162,7 @@ impl Runtime {
     pub(super) fn adopt_launch(&mut self, node: &str, launch: engine::LaunchBinding) {
         debug_assert!(!self.launches.contains_key(node));
         self.launches.insert(node.to_owned(), launch);
+        if self.state.is_direct() { self.touch(); }
         if self.launches.len() == 1 {
             if let Some(binding) = &self.run_binding { binding.retain_launches(true); }
         }
@@ -126,6 +177,7 @@ impl Runtime {
     fn detach_launch(&mut self, node: &str) -> Option<engine::LaunchBinding> {
         let launch = self.launches.remove(node)?;
         self.release_launch_pin_if_empty();
+        if self.state.is_direct() { self.touch(); }
         Some(launch)
     }
 
@@ -139,8 +191,20 @@ impl Runtime {
 
     pub(crate) fn reap_exited_launches(&mut self) {
         if self.launches.is_empty() { return; }
+        // Revocation of the checkout can precede process exit. Remove it
+        // immediately without waiting for the process tree under the lock.
+        let revoked: Vec<_> = self.launches.iter().filter_map(|(node, launch)| {
+            let current = match launch {
+                engine::LaunchBinding::Home(first) => first.owns_launch(),
+                engine::LaunchBinding::Saved(call) => call.owns_launch(),
+            };
+            (!current).then(|| node.clone())
+        }).collect();
+        for node in revoked { self.retire_launch(&node); }
+        let before = self.launches.len();
         self.launches.retain(|_, binding| !binding.reap_exited());
         self.release_launch_pin_if_empty();
+        if self.launches.len() != before && self.state.is_direct() { self.touch(); }
     }
 
     fn retire_launch(&mut self, node: &str) {
@@ -159,8 +223,7 @@ impl Runtime {
         if self.launches.is_empty() { return; }
         let retired: Vec<_> = self.launches.iter().filter_map(|(node, binding)| {
             let keep = match binding {
-                engine::LaunchBinding::Home(_) => !matches!(self.state.phase,
-                    RunPhase::Rejected | RunPhase::Completed | RunPhase::PlanningFailed),
+                engine::LaunchBinding::Home(_) => self.state.is_direct() && self.state.phase != RunPhase::Completed,
                 engine::LaunchBinding::Saved(call) => self.state.phase != RunPhase::Rejected
                     && self.state.prepared_call(node).is_some_and(|(session, ticket, _)| call.matches(session, ticket)),
             };
@@ -182,12 +245,12 @@ impl Runtime {
         let worker = process_control::execution_owner(&job.run_id, &e.node, &e.id);
         let authorized = match (job.plan.launch, self.launches.get(&e.node)) {
             (LaunchRequirement::Home, Some(engine::LaunchBinding::Home(first))) => job.agent_kind() == engine::AgentKind::Serial
-                && self.state.planning.as_ref().and_then(|plan| plan.workbench_input) == Some(first.input())
-                && first.run_id() == job.run_id && first.run_id() == e.session_id && e.node == "task"
+                && self.state.direct_origin().and_then(DirectOrigin::workbench_input) == Some(first.input())
+                && first.owns_launch() && first.run_id() == job.run_id && first.run_id() == e.session_id && e.node == "task"
                 && first.first_execution() == Some(origin),
             (LaunchRequirement::Saved, Some(engine::LaunchBinding::Saved(call))) => self.state.prepared_call(&e.node)
                 .is_some_and(|(session, ticket, owner)| session == e.session_id
-                    && owner.is_some_and(|owner| owner.id == e.id) && call.matches(session, ticket)),
+                    && owner.is_some_and(|owner| owner.id == e.id) && call.owns_launch() && call.matches(session, ticket)),
             _ => false,
         };
         if !authorized || job.run_id != self.state.run_id

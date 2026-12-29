@@ -2,7 +2,6 @@ import { t } from "../../../i18n";
 import { executionIdForMessage, nodeConversationExecutions } from "../../../services/conversationBranch";
 import type { ChatMessage, Snapshot } from "../../../types";
 import { executionDestination } from "../domain/composerTarget";
-import { indexExecutionEvents } from "../../../services/executionIndex";
 import type { MessageEdit } from "./submission";
 
 const unavailable = () => new Error(t("无法定位这条消息对应的 Pi 会话。请重新加载对话后重试。"));
@@ -21,7 +20,7 @@ export function assertOpeningUnchanged(state: Snapshot, branchSequence: number, 
 export function mergerEditTarget(state: Snapshot, edit: MessageEdit, node: string, executionId: string) {
   const writer = state.mergers?.find(item => item.id === executionId && item.node === node);
   if (!writer) throw unavailable();
-  const current = executionDestination(state, indexExecutionEvents(state).stopped, "merger", writer.node, writer);
+  const current = executionDestination(state, "merger", writer.node, writer);
   if (current?.kind !== "continue" && current?.kind !== "steer") throw new Error(t("merger 已结束，只能查看执行记录"));
   // Only a version switch resolves the writer synchronously. Both the
   // editor opening and Save must refer to the same live writer and mode.

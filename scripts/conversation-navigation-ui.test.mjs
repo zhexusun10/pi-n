@@ -158,7 +158,7 @@ for (const mode of ["serial", "graph"]) {
       events.push({ type: "conversation_edited", retained_steer_sequences: [], sequence: 4, target: "task", nodes: ["task"],
         instruction: "Edited follow-up", old_instruction: "Original follow-up", from_execution_id: "original", from_event_sequence: 2 });
       const branch = { executions, events, runMetrics, supersededExecutionIds: ["original"] };
-      await update({ ...branch, nodes: { task: { status: "dirty", editExecutionId: "original", pendingMessages: [] } } }, false);
+      await update({ ...branch, nodes: { task: { status: "dirty", pendingWork: "dispatch", editExecutionId: "original", pendingMessages: [] } } }, false);
       await page.getByText("Edited follow-up", { exact: true }).waitFor();
       assert.equal(await status.getAttribute("aria-label"), "Working…", "do not flash the previous attempt's duration");
       const top = () => status.locator(".working-indicator-inner").evaluate(el => el.getBoundingClientRect().top);
@@ -246,34 +246,27 @@ for (const [mode, pinned] of [["serial", false], ["graph", false], ["serial", tr
   });
 }
 
-test("actual App: first Serial message keeps the footer still through approval and execution startup", { timeout: 30_000 }, async () => {
+test("actual App: first Direct message keeps the footer still through admission and execution startup", { timeout: 30_000 }, async () => {
   const config = { repository: "/mock/first-serial", model: "test/model", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const empty = homeFixture();
 
   const task = "First Serial task";
-  const draft = { ...empty, ...runFixture("first-serial", 1, { allow: ["approve"], approvalSequence: 1 }), config, planType: "serial", phase: "awaiting_approval",
-    events: [{ type: "created", sequence: 1, timestamp: 1 }],
+  const opened = { ...empty, ...runFixture("first-serial", 1, { active: true, live: true, direct: "none" }),
+    config, planType: "serial", phase: "running", events: [{ type: "direct_opened", sequence: 1, timestamp: 1 }],
     originalGoal: task, graph: { nodes: [{ id: "task", task }], edges: [] },
-    nodes: { task: { status: "waiting", revision: 1, instruction: "", error: null } },
+    nodes: { task: { status: "waiting", revision: 1, pendingWork: "dispatch", instruction: "", error: null } },
     plan: { rootNodes: ["task"], executionBatches: [["task"]], terminals: ["task"], warnings: [] } };
-  // Approval changes the phase, but the Runtime leaves the node waiting until
-  // its background driver starts preparing the first execution.
-  const approved = { ...draft, ...runFixture(draft.runId, 2, { live: true, active: true }), approved: true, phase: "running" };
   const header = line({ type: "pi_n_process_started", pid: 123 });
-  const running = { ...approved, ...runFixture(draft.runId, 3, workerActivity), nodes: { task: { ...draft.nodes.task, status: "running" } },
+  const running = { ...opened, ...runFixture(opened.runId, 3, { ...workerActivity, direct: "none" }),
+    nodes: { task: { ...opened.nodes.task, pendingWork: undefined, status: "running" } },
     executions: [{ id: "first-execution", node: "task", status: "running", output: "", outputBytes: Buffer.byteLength(header),
       revision: 1, attempt: 1, startedAt: 1, completedAt: null, sessionId: "first-session", worktree: config.repository, before: "", after: null }] };
-  let snapshot = empty, response, approveReceived = false, releaseApproval, providerAuthRequests = 0;
-  const approval = new Promise(resolve => { releaseApproval = resolve; });
-  stream.onPlanStream = (body, res) => {
-    assert.equal(body.mode, "serial");
-    response = stream.response = res;
-    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" });
-    res.write(": pending\n\n");
-  };
+  let snapshot = empty, submissions = 0, providerAuthRequests = 0;
+  const admission = Promise.withResolvers();
   const { context, page, errors } = await newPage(async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();
-    if (command === "plan_goal_stream") return route.continue();
+    assert.notEqual(command, "plan_goal_stream");
+    assert.notEqual(command, "plan_goal");
     let result;
     switch (command) {
       case "bootstrap": result = { config, snapshot: empty, runs: [], conversations: [], repositoryInfo: { path: config.repository, name: "First Serial", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
@@ -286,13 +279,14 @@ test("actual App: first Serial message keeps the footer still through approval a
       case "list_files": result = { files: [] }; break;
       case "list_skills": result = { skills: [] }; break;
       case "provider_auth": providerAuthRequests++; result = { providers: [{ id: "test", name: "Test", configured: true, methods: [] }], models: [], warning: null }; break;
-      case "control":
-        assert.equal(body.action, "approve");
-        assert.equal(body.draftSequence, 1);
-        approveReceived = true;
-        await approval;
-        snapshot = result = approved;
+      case "start_direct":
+        submissions++;
+        assert.equal(body.goal, task);
+        assert.equal(body.mode, undefined);
+        await admission.promise;
+        snapshot = result = opened;
         break;
+      case "control": assert.fail("Direct cannot request approval");
       case "get_execution_output": result = { runId: body.runId, executionId: body.executionId, content: body.offset ? "" : header,
         startOffset: body.offset ?? 0, nextOffset: Buffer.byteLength(header), totalBytes: Buffer.byteLength(header), complete: true, status: "running" }; break;
       default: throw new Error(`Unexpected API ${command}`);
@@ -327,18 +321,13 @@ test("actual App: first Serial message keeps the footer still through approval a
     const input = page.locator(".landing-screen textarea");
     await input.fill(task); await input.press("Enter");
     await page.waitForFunction(() => window.footerFrames.length >= 8);
-    for (let i = 0; !response && i < 100; i++) await page.waitForTimeout(20);
-    assert.ok(response, "Serial planning request started");
-    assert.equal(providerAuthRequests, 1, "Provider/Auth catalog is prefetched once in the background; the first Serial send starts independently");
-    response.write(`event: run_started\ndata: ${JSON.stringify({ runId: draft.runId })}\n\n`);
+    for (let i = 0; !submissions && i < 100; i++) await page.waitForTimeout(20);
+    assert.equal(submissions, 1, "one opening owns the draft");
+    assert.equal(providerAuthRequests, 1, "Provider/Auth catalog is prefetched independently");
     await page.waitForTimeout(80);
-    snapshot = draft;
-    response.end(`event: complete\ndata: ${completeFrame(draft)}\n\n`);
-    for (let i = 0; !approveReceived && i < 100; i++) await page.waitForTimeout(20);
-    assert.ok(approveReceived, "Serial automatically requests approval");
-    await page.waitForTimeout(100);
-    releaseApproval();
-    await page.waitForTimeout(150);
+    admission.resolve();
+    await page.waitForTimeout(250);
+    assert.equal(submissions, 1);
     snapshot = running;
     // A running transcript with only a process header has no renderable rows,
     // so its collapsed status line leaves it at zero height. Startup is the
@@ -356,7 +345,7 @@ test("actual App: first Serial message keeps the footer still through approval a
       `first Serial footer shifted: ${JSON.stringify(changes)}`);
     assert.deepEqual(errors, []);
   } finally {
-    releaseApproval(); stream.onPlanStream = undefined; response?.destroy(); stream.response = undefined; await context.close();
+    admission.resolve(); await context.close();
   }
 });
 
@@ -691,14 +680,14 @@ test("switching conversations on a large viewport stays anchored to the newest r
       ],
     },
     "serial-paged": {
-      ...empty, ...settledFixture("serial-paged", 1), config, planType: "serial", phase: "completed", approved: true,
+      ...empty, ...settledFixture("serial-paged", 2), config, planType: "serial", phase: "completed",
       originalGoal: "TOP_USER_GOAL_serial-paged", graph: { nodes: [{ id: "task", task: "TOP_USER_GOAL_serial-paged" }], edges: [] },
       nodes: { task: { status: "completed", revision: 1, instruction: "", error: null } },
       executions: [{ id: "exec-paged", node: "task", status: "completed", output: "", outputBytes: 100_000,
         revision: 1, attempt: 1, startedAt: 1, completedAt: 2, sessionId: "s-1", worktree: "/mock", before: "", after: "" }],
     },
     "serial-multiturn": {
-      ...empty, ...runFixture("serial-multiturn", 1), config, planType: "serial", phase: "completed", approved: true,
+      ...empty, ...runFixture("serial-multiturn", 3), config, planType: "serial", phase: "completed",
       originalGoal: "TOP_USER_GOAL_serial-multiturn", graph: { nodes: [{ id: "task", task: "TOP_USER_GOAL_serial-multiturn" }], edges: [] },
       nodes: { task: { status: "completed", revision: 2, instruction: "Follow-up instruction", error: null } },
       executions: [
@@ -708,7 +697,8 @@ test("switching conversations on a large viewport stays anchored to the newest r
           revision: 2, attempt: 2, startedAt: 3, completedAt: 4, sessionId: "s-2", worktree: "/mock", before: "", after: "" },
       ],
       events: [
-        { type: "invalidated", sequence: 1, target: "task", human: true, instruction: "Follow-up instruction", timestamp: 3 },
+        { type: "direct_opened", sequence: 1, timestamp: 1 },
+        { type: "invalidated", sequence: 2, target: "task", human: true, instruction: "Follow-up instruction", timestamp: 3 },
       ],
     },
   };

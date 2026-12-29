@@ -48,31 +48,10 @@ fn intervention_unpause_control_does_not_retry_unknown_failure() {
     fs::create_dir_all(&source).unwrap();
     let mut runtime = Runtime::open(&temp.path().join("runtime")).unwrap();
     runtime.state.run_id = Uuid::new_v4().to_string();
-    runtime
-        .emit(EventKind::Created {
-            goal: "test".into(),
-            graph: Graph {
-                nodes: vec![Node {
-                    isolated_workspace: None,
-                    id: "task".into(),
-                    task: "test".into(),
-                }],
-                edges: vec![],
-            },
-            config: serde_json::from_value(serde_json::json!({
-                "repository": source, "model": "test", "maxParallel": 1,
-            }))
-            .unwrap(),
-            planning_id: None,
-            planning: None,
-        })
-        .unwrap();
-    runtime.set_route("serial").unwrap();
-    runtime
-        .emit(EventKind::Approved {
-            base: String::new(),
-        })
-        .unwrap();
+    let config = serde_json::from_value(serde_json::json!({
+        "repository": source, "model": "test", "maxParallel": 1,
+    })).unwrap();
+    runtime.open_direct_fixture("test".into(), config, None).unwrap();
     let failed = runtime.jobs().unwrap().remove(0);
     runtime
         .finish(&failed.execution, Err("unrecognized failure".into()))
@@ -116,7 +95,7 @@ fn intervention_unpause_control_does_not_retry_unknown_failure() {
 }
 
 #[test]
-fn completed_node_message_control_does_not_wait_for_planner_or_start_driver() {
+fn removed_node_action_is_rejected_before_waiting_for_planner_or_starting_a_driver() {
     let temp = tempfile::TempDir::new().unwrap();
     let mut runtime = Runtime::open(temp.path()).unwrap();
     runtime.state.run_id = Uuid::new_v4().to_string();
@@ -153,42 +132,37 @@ fn completed_node_message_control_does_not_wait_for_planner_or_start_driver() {
         planning: AtomicBool::new(true),
         extension: temp.path().join("unused.ts"),
     });
-    let before = service.runtime.lock().unwrap().state.event_cursor();
-    for field in ["executionId", "planningId"] {
-        let body = serde_json::json!({
-            "action":"message_node", "runId":run_id, "node":"task",
-            "instruction":"wrong attempt", (field):Uuid::new_v4(),
-        });
-        let error = dispatch(&service, "control", body).unwrap_err();
-        assert_eq!(error.code, ErrorCode::InvalidRequest);
-        assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), before);
-    }
-    let snap = control(
-        "message_node".into(),
-        Some("task".into()),
-        Some("hi".into()),
-        Some(run_id.clone()),
-        None,
-        None,
-        &service,
-    )
-    .unwrap();
-    assert_eq!(snap.nodes["task"].status, "completed");
-    assert!(snap.executions.is_empty());
-    assert!(matches!(
-        snap.events.last().unwrap().kind,
-        EventKind::NodeMessaged { .. }
-    ));
-    assert!(control(
-        "message_node".into(),
-        Some("task".into()),
-        Some("wrong run".into()),
-        Some("old-run".into()),
-        None,
-        None,
-        &service
-    )
-    .is_err());
+    // A retired action must fail at decoding, even while a Planner owns
+    // Runtime. A dispatch that reaches the Run lock would block here.
+    let runtime = service.runtime.lock().unwrap();
+    let before = runtime.state.event_cursor();
+    let body = serde_json::json!({
+        "action":"message_node", "runId":run_id, "node":"task", "instruction":"hi",
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = service.clone();
+    let sender = thread::spawn(move || {
+        for field in [None, Some("executionId"), Some("planningId"), Some("runId")] {
+            let mut request = body.clone();
+            if let Some(key) = field {
+                request[key] = serde_json::json!(Uuid::new_v4());
+            }
+            let error = dispatch(&worker, "control", request).unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidRequest);
+        }
+        tx.send(()).unwrap();
+    });
+    let rejected = rx.recv_timeout(std::time::Duration::from_secs(5));
+    drop(runtime);
+    sender.join().unwrap();
+    rejected.expect("an unknown action waited for the Run lock");
+    let runtime = service.runtime.lock().unwrap();
+    assert_eq!(runtime.state.event_cursor(), before);
+    assert_eq!(runtime.store.load(&run_id).unwrap().event_cursor(), before);
+    assert!(runtime.state.approved() && runtime.state.executions.is_empty());
+    assert_eq!(runtime.state.nodes["task"].status, "completed");
+    assert!(runtime.state.nodes["task"].pending_messages.is_empty());
+    assert!(service.planning.load(Ordering::SeqCst));
     assert!(!service.driving.load(Ordering::SeqCst));
 }
 
@@ -660,26 +634,24 @@ fn failed_node_instruction_control_starts_a_new_running_execution() {
         let root = temp.path().join("runtime");
         let repository = crate::fixture::repository(temp.path()).unwrap();
         let mut runtime = Runtime::open(&root).unwrap();
-        runtime
-            .create_with_goal(
-                "test".into(),
-                Graph {
-                    nodes: vec![Node {
-                        isolated_workspace: None,
-                        id: "task".into(),
-                        task: "test".into(),
-                    }],
-                    edges: vec![],
-                },
-                serde_json::from_value(serde_json::json!({
-                    "repository": repository, "model": "mock/model", "engine": "fixture",
-                    "maxParallel": 1, "maxFeedback": 0,
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-        runtime.set_route(route).unwrap();
-        runtime.approve().unwrap();
+        let config = serde_json::from_value(serde_json::json!({
+            "repository": repository, "model": "mock/model", "engine": "fixture",
+            "maxParallel": 1, "maxFeedback": 0,
+        })).unwrap();
+        if route == "serial" {
+            runtime.open_direct_fixture("test".into(), config, None).unwrap();
+        } else {
+            runtime.create_with_goal("test".into(), Graph {
+                nodes: vec![Node {
+                    isolated_workspace: None,
+                    id: "task".into(),
+                    task: "test".into(),
+                }],
+                edges: vec![],
+            }, config).unwrap();
+            runtime.set_route("graph").unwrap();
+            runtime.approve().unwrap();
+        }
         let failed = runtime.jobs().unwrap().remove(0);
         runtime
             .finish(&failed.execution, Err("Provider failed".into()))
@@ -781,6 +753,7 @@ fn editing_a_transformed_planner_steer_keeps_only_the_consumed_prefix_after_rest
     ] {
         runtime
             .emit(EventKind::PlannerSteerSubmitted {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
                 receipt_in_metadata: true,
                 planning_id: plan.clone(),
                 request_id: id.clone(),
@@ -949,6 +922,7 @@ fn edit_planner_api_cuts_repeated_extension_users_at_their_own_raw_frame() {
     let mut submit = |text: &str| {
         let request_id = Uuid::new_v4().to_string();
         runtime.emit(EventKind::PlannerSteerSubmitted {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
             planning_id: plan.clone(), request_id: request_id.clone(), receipt_in_metadata: true,
             instruction: text.into(), images: None,
         }).unwrap();
@@ -1186,6 +1160,7 @@ fn edit_repeated_planner_turns(rewrite: bool, starts: [Option<u64>; 2]) {
         .unwrap();
         runtime
             .emit(EventKind::PlannerSteerSubmitted {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
                 planning_id: plan.clone(),
                 request_id: Uuid::new_v4().to_string(),
                 receipt_in_metadata: true,
@@ -1413,26 +1388,11 @@ fn edit_node_api_branches_the_pi_session_before_driving_a_new_turn() {
     let root = temp.path().join("runtime");
     let repository = crate::fixture::repository(temp.path()).unwrap();
     let mut runtime = Runtime::open(&root).unwrap();
-    runtime
-        .create_with_goal(
-            "original".into(),
-            Graph {
-                nodes: vec![Node {
-                    isolated_workspace: None,
-                    id: "task".into(),
-                    task: "original".into(),
-                }],
-                edges: vec![],
-            },
-            serde_json::from_value(serde_json::json!({
-                "repository": repository, "model": "mock/model", "engine": "fixture",
-                "maxParallel": 1, "maxFeedback": 0,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let config = serde_json::from_value(serde_json::json!({
+        "repository": repository, "model": "mock/model", "engine": "fixture",
+        "maxParallel": 1, "maxFeedback": 0,
+    })).unwrap();
+    runtime.open_direct_fixture("original".into(), config, None).unwrap();
     let job = runtime.jobs().unwrap().remove(0);
     runtime
         .finish(

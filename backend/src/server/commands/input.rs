@@ -7,7 +7,7 @@ use serde_json::json;
 #[derive(Clone, Copy, Serialize)]
 enum Kind {
     Text, Id, Node, Uuid, WorkbenchId, LeaseIds, NullableText, Bool, Uint, Cursor, Object, Array, Strings,
-    Version, Mode, Behavior, HistoryView, Projection, ReleaseScope, Settings,
+    Version, Mode, Compile, Behavior, HistoryView, Projection, ReleaseScope, Settings,
 }
 
 // A settings replacement is a user decision. Defaults for stored preferences
@@ -54,6 +54,7 @@ impl Kind {
             Array => value.is_array(),
             Strings => value.as_array().is_some_and(|items| items.iter().all(Value::is_string)),
             Version => value == 1,
+            Compile => value == "graph",
             Mode => matches!(value.as_str(), Some("serial" | "graph")),
             Behavior => matches!(value.as_str(), Some("steer" | "followUp")),
             HistoryView => matches!(value.as_str(), Some("sidebar" | "pi-session")),
@@ -74,6 +75,7 @@ impl Kind {
             Array => "readonly unknown[]",
             Strings | LeaseIds => "string[]",
             Version => "1",
+            Compile => "'graph'",
             Mode => "'serial' | 'graph'",
             Behavior => "StreamingBehavior",
             HistoryView => "'sidebar' | 'pi-session'",
@@ -125,7 +127,7 @@ inputs! {
     AddNode { runId: Id, request: Object; }
     SaveConfig { config: Settings; runId: Id, hideCompileMode: Bool }
     ControlRequest { runId: Id, action: Id; node: Node, executionId: Id, planningId: Id,
-        draftSequence: Cursor, recoverySequence: Cursor, directStartIndex: Uint, directStartSequence: Uint,
+        draftSequence: Cursor, recoverySequence: Cursor, branchSequence: Cursor, directStartIndex: Uint, directStartSequence: Uint,
         instruction: Text, images: Array, literalSlash: Bool, requestId: Uuid, streamingBehavior: Behavior, commandInstance: Id }
     PlannerEdit { runId: Id, branchSequence: Cursor, oldText: Text, instruction: Text; versionIndex: Uint,
         requestId: Uuid, images: Array, messageTimestamp: Uint, plannerSteerId: Id, hasImages: Bool,
@@ -133,11 +135,13 @@ inputs! {
     NodeEdit { runId: Id, branchSequence: Cursor, node: Node, oldText: Text, instruction: Text;
         executionId: Id, pendingSequence: Cursor, versionIndex: Uint, images: Array, userTurnOffset: Uint }
     Fork { runId: Id; checkpoint: Object, mode: Mode }
-    PlannerRequest { goal: Text, config: Object; mode: Mode, images: Array, literalSlash: Bool,
+    DirectRequest { goal: Text, config: Object; images: Array, literalSlash: Bool,
+        workbenchSessionId: WorkbenchId, sessionBinding: Uuid, openingTicket: Uuid }
+    PlannerRequest { goal: Text, config: Object; mode: Compile, images: Array, literalSlash: Bool,
         revisionRunId: Id, continuePlanningId: Id, editSequence: Cursor,
         workbenchSessionId: WorkbenchId, sessionBinding: Uuid, openingTicket: Uuid,
         commandInstance: Id, requestId: Uuid }
-    PlanOpening { goal: Text, config: Object; mode: Mode, images: Array, literalSlash: Bool }
+    PlanOpening { goal: Text, config: Object; mode: Compile, images: Array, literalSlash: Bool }
     PlanningId { planningId: Id; }
     PlanningSnapshot { planningId: Id, repository: Text; }
     Plannings { ; repository: Text, activeOnly: Bool }
@@ -271,6 +275,9 @@ impl Input {
         use Input::*;
         match self {
             ControlRequest => crate::api_contract::validate_control_fields(body)?,
+            DirectRequest if has("workbenchSessionId") != has("sessionBinding")
+                || has("openingTicket") && !has("sessionBinding") =>
+                return Err("Expected one bound Home for the Direct opening".into()),
             FastStatus if has("workbenchSessionId") != has("sessionBinding")
                 || has("workbenchSessionId") && has("runId") || has("sessionId") && !has("runId") =>
                 return Err("Missing or ambiguous Fast Mode owner".into()),

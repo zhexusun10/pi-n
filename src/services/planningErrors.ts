@@ -1,5 +1,5 @@
 import { ApiRequestError, CompletedWithoutResultError, responseError, RunNotFoundError } from "./apiErrors";
-import type { PlanningDisposition } from "../lib/plannerAdmission";
+import type { OpeningDisposition } from "../lib/openingDisposition";
 
 /** The connection failed before delivering any bytes of the Planner command. */
 export class PlanningNotDispatchedError extends Error {
@@ -11,7 +11,7 @@ export class PlanningNotDispatchedError extends Error {
 /** Failure of a planning request is not necessarily refusal of the submission.
  * Keep the operation's evidence even if the UI suppresses a deleted Run. */
 export class PlanningRequestError extends ApiRequestError {
-  readonly disposition: PlanningDisposition;
+  readonly disposition: OpeningDisposition;
   readonly outcomeUnknown: boolean;
 
   constructor(body: { error?: string; errorInfo?: { message?: string } }, status: number | undefined,
@@ -29,7 +29,7 @@ export class PlanningRequestError extends ApiRequestError {
   }
 }
 
-export function planningFailureDisposition(error: unknown): PlanningDisposition {
+export function planningFailureDisposition(error: unknown): OpeningDisposition {
   // RunNotFound here comes from the read following a successful receipt.
   if (error instanceof CompletedWithoutResultError || error instanceof RunNotFoundError) return "accepted";
   if (error instanceof PlanningNotDispatchedError) return "rejected";

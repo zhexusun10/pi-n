@@ -127,7 +127,7 @@ export function projectSerialTurns(input: ProjectionInput, node: GraphNode | und
     const versions = openingVersions(state, initialEdit, index, opening.versions);
     const currentVersionIndex = versionIndexForEdit(state, initialEdit, versions);
     // An edit replaces all attachments. Missing images mean the user removed
-    // them; the original routed images must not reappear on replay or retry.
+    // them; the original opening images must not reappear on replay or retry.
     opening = { ...opening, timestamp: initialEdit.timestamp, images: initialEdit.images,
       files: versions[currentVersionIndex]?.files, versions, currentVersionIndex };
   } else if (!initialEdit && !opening.images?.length && goal.images?.length) {

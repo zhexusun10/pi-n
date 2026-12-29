@@ -198,7 +198,7 @@ impl Snapshot {
     pub(crate) fn scheduling_in_progress(&self) -> bool {
         self.phase == RunPhase::Running
             || (self.phase == RunPhase::Followup
-                && self.plan_type.as_deref() == Some("graph")
+                && self.plan_type() == Some("graph")
                 && self.planner_workspaces())
     }
 

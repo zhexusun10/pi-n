@@ -160,8 +160,7 @@ fn cached_graph_workspaces_keep_durable_cleanup_when_the_source_moves() {
 #[test]
 fn cleanup_refuses_linked_workspace_roots_without_deleting_external_data() {
     let name = ".pi-n-worktrees";
-    let (temp, _source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
+    let (temp, _source, runtime) = setup_direct(true);
     let outside = temp.path().join("external");
     let retained = outside.join(&runtime.state.run_id);
     fs::create_dir_all(&retained).unwrap();
@@ -179,8 +178,7 @@ fn cleanup_refuses_linked_workspace_roots_without_deleting_external_data() {
 
 #[test]
 fn cleanup_uses_physical_source_parent_and_preserves_alias_parent_workspaces() {
-    let (temp, source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
+    let (temp, source, mut runtime) = setup_direct(true);
     let alias_parent = temp.path().join("alias-parent");
     fs::create_dir(&alias_parent).unwrap();
     let alias = alias_parent.join("source-alias");
@@ -215,8 +213,7 @@ fn cleanup_uses_physical_source_parent_and_preserves_alias_parent_workspaces() {
 
 #[test]
 fn cleanup_unlinks_nested_directory_links_without_following_their_targets() {
-    let (temp, _source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
+    let (temp, _source, runtime) = setup_direct(true);
     let owned = temp
         .path()
         .join(".pi-n-worktrees")
@@ -411,8 +408,7 @@ fn deleting_a_run_cleans_recorded_planner_workspaces_and_preserves_unrecorded_si
 
 #[test]
 fn serial_cleanup_removes_owned_private_leftovers_but_never_the_source_cwd() {
-    let (temp, source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
+    let (temp, source, mut runtime) = setup_direct(true);
     for name in [".pi-n-worktrees", ".pi-n-workspaces"] {
         fs::create_dir_all(
             temp.path()
@@ -714,7 +710,7 @@ fn completed_runs_release_only_snapshots_with_no_pending_downstream() {
     assert!(!runtime.shadow_reclaimable(&source).unwrap());
     // Serial must not reclaim a Graph snapshot on the same source, including
     // when old persisted state happens to carry a publication head.
-    runtime.state.plan_type = Some("serial".into());
+    runtime.state.entry = crate::model::RunEntry::Direct { origin: crate::model::DirectOrigin::Standalone };
     runtime.state.published_head = Some("legacy-head".into());
     assert!(!runtime.shadow_reclaimable(&source).unwrap());
     runtime.reclaim_shadow(&source).unwrap();

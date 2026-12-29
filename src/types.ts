@@ -1,11 +1,13 @@
 import { t } from "./i18n/index.ts";
 export type Status = "waiting" | "running" | "paused" | "blocked" | "completed" | "failed" | "dirty";
-import type { Config, Graph, ReplyCheckpoint, RoleModelConfig } from "./services/apiContract.generated";
+import type { Config, Graph, Intervention, PendingWork, ReplyCheckpoint, RoleModelConfig } from "./services/apiContract.generated";
 export type {
-  Config, ConversationModelConfig, Graph, GraphEdge, GraphNode, ModelRole, Plan, ReplyCheckpoint, RoleModelConfig,
+  Config, ConversationModelConfig, DirectConfig, Graph, GraphEdge, GraphNode, ModelRole, Plan, ReplyCheckpoint, RoleModelConfig,
 } from "./services/apiContract.generated";
 export type ThinkingLevel = typeof import("../engine/contracts/run-vocabulary.generated").THINKING_LEVELS[number];
 export interface NodeState { status: Status; revision: number; head: string | null; instruction: string; error: string | null;
+  pendingWork?: PendingWork;
+  intervention?: Intervention;
   failureKind?: Execution["failureKind"];
   editExecutionId?: string;
   sourceDirectRecovery?: boolean;
@@ -89,17 +91,18 @@ export type {
   PlannerPrefix, PlanningSummary, RuntimeActivity, SkillItem, Snapshot as WireSnapshot, WorkspaceDirectory,
 } from "./services/apiContract.generated";
 import type {
-  Execution, FileChangeItem, PlannerPrefix, PlannerRequest, PlanningSummary, Snapshot as WireSnapshot, WorkspaceDirectory,
+  Execution, FileChangeItem, PlannerPrefix, PlanningSummary, Snapshot as WireSnapshot, WorkspaceDirectory,
 } from "./services/apiContract.generated";
 
 // Only a decoded wire observation carries decisions. Local previews (including
 // an optimistic Run ID) and diagnostic traces cannot supply even a partial set.
-type DecisionFields = "eventCursor" | "activityFacts" | "capabilities" | "turnOutcome" |
+type DecisionFields = "workbench" | "eventCursor" | "activityFacts" | "capabilities" | "turnOutcome" |
   "approvalSequence" | "canResume" | "canContinuePlanner";
 export type DisplayFields = Omit<WireSnapshot, DecisionFields>;
 export type HistoryTrace = Readonly<DisplayFields & { [P in DecisionFields]?: never }>;
 export type LocalSnapshot = DisplayFields & {
-  [P in DecisionFields]?: P extends "canResume" | "canContinuePlanner" ? false : never
+  // A revoked view may keep display cues, never action grants.
+  [P in DecisionFields]?: P extends "workbench" ? WireSnapshot[P] : P extends "canResume" | "canContinuePlanner" ? false : never
 };
 export type Snapshot = WireSnapshot | LocalSnapshot;
 export type HomeSnapshot = WireSnapshot & { runId: ""; eventCursor: 0 };
@@ -120,7 +123,7 @@ export interface GraphEvent {
   prepared_session?: string;
   // The backend owns verification of the edit's session boundary.
   session_cut?: object;
-  invalidated?: string[]; removed_nodes?: string[]; retained_steer_sequences?: number[]; planner_cut?: PlannerCut; user_turn_offset?: number; path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; reason?: string; queued?: boolean; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; selected_version?: number; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
+  invalidated?: string[]; removed_nodes?: string[]; retained_steer_sequences?: number[]; planner_cut?: PlannerCut; user_turn_offset?: number; path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; reason?: string; queued?: true; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; selected_version?: number; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
 export interface Publication { repository: string; heads: string[]; status: "publishing" | "merging" | "completed" | "failed"; head: string | null; error: string | null; startedAt: number; completedAt: number | null }
 export interface TokenUsage {
   /** Included in totals, but not in the foreground cache hit rate. */
@@ -211,7 +214,7 @@ export const defaultConfig: Config = {
 // Local loading/reset view. This is not the server's zero-cursor Home response.
 export const emptySnapshot: LocalSnapshot & { runId: "" } = {
   runId: "", originalGoal: "", graph: emptyGraph, config: null, plan: null,
-  nodes: {}, executions: [], events: [], approved: false, paused: false, phase: "draft", base: "", feedbackCounts: {},
+  nodes: {}, executions: [], events: [], paused: false, phase: "draft", base: "", feedbackCounts: {},
 };
 
 /** Preferred publication helper-card ID; projections disambiguate collisions with task IDs. */
@@ -233,7 +236,7 @@ export const example: Graph = {
   ],
 };
 
-export type PlanMode = NonNullable<PlannerRequest["mode"]>;
+export type PlanMode = NonNullable<WireSnapshot["planType"]>;
 export type PlanRouteType = "undecided" | PlanMode;
 
 export interface ImageAttachment {
@@ -335,7 +338,7 @@ export type PlannerAgentEvent =
 export type PlanStreamEvent =
   | { type: "run_started"; runId: string; planningId?: string }
   | { type: "planning_recovery"; runId: string; planningId: string }
-  | { type: "route_decision"; planType: PlanMode }
+  | { type: "route_decision"; planType: "graph" }
   | { type: "graph_preview"; graph: Graph }
   | { type: "planner"; raw?: string; event?: PlannerAgentEvent }
   | { type: "complete"; snapshot: WireSnapshot; completedPlanningId?: string }

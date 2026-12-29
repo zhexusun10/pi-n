@@ -211,9 +211,15 @@ fn private_workspaces_require_graph_mode_and_opt_in() {
         plan.nodes[0].isolated_workspace = choice;
         let (_temp, source, mut runtime, mut config) = runtime_fixture(true, &plan);
         config.isolated_workspaces_enabled = enabled;
-        runtime.create(plan, config).unwrap();
-        runtime.set_route(route).unwrap();
-        runtime.approve().unwrap();
+        if route == "serial" {
+            runtime.open_direct_fixture(plan.nodes.remove(0).task, config, None).unwrap();
+            assert_eq!(runtime.state.isolated_workspaces, Some(false));
+            assert!(runtime.state.graph.nodes[0].isolated_workspace.is_none());
+        } else {
+            runtime.create(plan, config).unwrap();
+            runtime.set_route("graph").unwrap();
+            runtime.approve().unwrap();
+        }
         let job = runtime.jobs().unwrap().remove(0);
         assert_eq!(Path::new(&job.execution.worktree), source);
         assert!(runtime.state.batch_handoff.is_none());

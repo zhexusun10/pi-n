@@ -19,6 +19,7 @@ import { runCompletionEvidence } from '../src/services/runCompletion.ts';
 import { applySnapshotDelta, validateSnapshot } from '../src/services/snapshotDelta.ts';
 import { optimisticProjection } from '../src/lib/runCapabilities.ts';
 import { executionFixture } from './fixtures/execution.ts';
+import { directSnapshot } from './fixtures/wire-snapshot.ts';
 import { completed, fixtureConfig, homeFixture, runFixture } from './fixtures/run-snapshot.ts';
 import { emptySnapshot, type Execution, type Snapshot, type WireSnapshot } from '../src/types.ts';
 
@@ -32,7 +33,7 @@ const planningTurn = (sequence: number, planningId: string) =>
   completed(sequence, { sequence, source: { kind: 'planning', planningId } });
 
 function makeSnapshot(fields: Partial<WireSnapshot> & ReturnType<typeof runFixture>): WireSnapshot {
-  return validateSnapshot({ ...homeFixture(), originalGoal: 'Ship notifications', phase: 'completed', ...fields });
+  return validateSnapshot({ ...homeFixture(), planType: 'graph', approved: false, originalGoal: 'Ship notifications', phase: 'completed', ...fields });
 }
 
 function withDesktopGlobal<T>(
@@ -61,7 +62,7 @@ function withDesktopGlobal<T>(
 
 test('the first snapshot badges a known running turn that settled, not historical conversations', () => {
   const store = new RunSnapshotStore(emptySnapshot);
-  store.seedSummaries([{ runId: 'live', repository: '/repo', title: 'Live', phase: 'running' }], store.capture());
+  store.seedSummaries([{ runId: 'live', repository: '/repo', title: 'Live', live: true, phase: 'running' }], store.capture());
   for (const id of ['past', 'live']) {
     store.commit(makeSnapshot({ ...runFixture(id, 1, { turnOutcome: completed(1, { sequence: 1 }) }),
       events: [{ type: 'finished', sequence: 1, timestamp: 1 }] }));
@@ -210,7 +211,7 @@ test('Compile follow-ups stay live until settlement and notify only after write-
 test('a writer-free Compile follow-up in the sidebar gets one scheduling check', () => {
   const store = new RunSnapshotStore(emptySnapshot);
   const summary = { title: 'Question', runId: 'legacy', repository: '/repo', phase: 'followup' as const, planType: 'graph' };
-  store.seedSummaries([summary, { ...summary, runId: 'direct', planType: 'serial' }], store.capture());
+  store.seedSummaries([{ ...summary, live: true }, { ...summary, live: false, runId: 'direct', planType: 'serial' }], store.capture());
   assert.ok(store.status('legacy').pending);
   assert.equal(store.status('direct').pending, null);
   const snapshot = makeSnapshot({ ...runFixture('legacy', 1), planType: 'graph', phase: 'followup' });
@@ -256,7 +257,9 @@ test('only the bound outcome distinguishes completed turns, manual approval, aut
   assert.equal(runCompletionEvidence(review(true, true))?.key, 'event:2', 'review committed a manual gate');
   assert.equal(runCompletionEvidence(review(false, false)), undefined, 'review did not require approval');
   assert.equal(runCompletionEvidence(review(false)), undefined, 'review lacks gate evidence');
-  assert.equal(runCompletionEvidence(makeSnapshot({ ...draft, planType: 'serial', turnOutcome: { status: 'pending' } })), undefined);
+  const opening = validateSnapshot(directSnapshot('run-1'));
+  assert.equal(runCompletionEvidence(opening), undefined);
+  assert.throws(() => validateSnapshot({ ...draft, planType: 'serial', turnOutcome: { status: 'pending' } }));
   for (const phase of ['completed', 'followup'] as const) {
     const turn = makeSnapshot({ ...draft, ...runFixture('run-1', 4, { turnOutcome: planningTurn(2, 'plan') }), phase });
     assert.equal(runCompletionEvidence(turn)?.key, 'event:2');
@@ -443,8 +446,9 @@ test('Compile keeps one delivery notification across live, failed and successful
       store.indicators.clearRunUnread('run-1');
       if (first === delivered) assert.ok(store.commit(live));
       if (first !== done) assert.ok(store.commit(done));
-      const note = { type: 'node_messaged', node: 'worker', queued: false, sequence: 5, timestamp: 14 };
-      store.commit({ ...done, ...runFixture('run-1', 5, { turnOutcome }), events: [...done.events, note] });
+      const renamed = { type: 'conversation_renamed', title: 'Reviewed work', sequence: 5, timestamp: 14 };
+      assert.ok(store.commit({ ...done, title: renamed.title, ...runFixture('run-1', 5, { turnOutcome }),
+        events: [...done.events, renamed] }));
       assert.equal(indicator().completion, 'event:2');
       assert.equal(indicator().unread, false);
       assert.deepEqual(runCompletionEvidence(done)?.source, { kind: 'execution', executionId: 'worker' });
@@ -624,7 +628,7 @@ test('a replayed settlement behind a hidden cursor is history, not a fresh compl
       { type: 'settled', sequence: 15, timestamp: 12 },
     ] });
   const store = new RunSnapshotStore(emptySnapshot);
-  store.seedSummaries([{ runId, phase: 'publishing', lastSequence: 13, repository: '/repo', title: 'Delivery' }], store.capture());
+  store.seedSummaries([{ runId, phase: 'publishing', live: true, lastSequence: 13, repository: '/repo', title: 'Delivery' }], store.capture());
   store.commit(result);
   const indicator = () => store.indicators.get()[runId];
   assert.equal(indicator().completion, 'event:15');
@@ -638,7 +642,7 @@ test('a replayed settlement behind a hidden cursor is history, not a fresh compl
   assert.equal(indicator().completion, 'event:15');
   for (const staleRead of [false, true]) {
     const restarted = new RunSnapshotStore(emptySnapshot);
-    restarted.seedSummaries([{ runId, phase: 'running', lastSequence: 17, repository: '/repo', title: 'Known' }], restarted.capture());
+    restarted.seedSummaries([{ runId, phase: 'running', live: true, lastSequence: 17, repository: '/repo', title: 'Known' }], restarted.capture());
     // Opening an older named observation must not lower the known baseline.
     if (staleRead) assert.ok(restarted.commit(makeSnapshot({
       ...runFixture(runId, 13, { live: true, active: true, activity: ['publishing'] }), phase: 'publishing',

@@ -108,6 +108,14 @@ impl RecoveryAction<'_> {
             ));
         }
         Transition::Recover(self, seen).check_busy(service)?;
+        if runtime.state.is_direct() && runtime.state.can_resume_node("task")
+            && matches!(self, Self::Run | Self::AfterIntervention | Self::ResumeNode("task"))
+        {
+            // An AfterIntervention release can have no interrupted roots.
+            // It must still refuse a failed native input whose grant was lost.
+            runtime.check_opening_recovery("task", false).map_err(ApiError::conflict)?;
+            runtime.check_direct_delivery().map_err(ApiError::conflict)?;
+        }
         let state = &runtime.state;
         let unavailable = || ApiError::conflict("This recovery is no longer available");
         Ok(match self {
@@ -116,13 +124,13 @@ impl RecoveryAction<'_> {
                 if !view.capabilities.resume.allowed {
                     return Err(unavailable());
                 }
-                runtime.pause_events(false)?
+                runtime.pause_events(false).map_err(ApiError::conflict)?
             }
             Self::AfterIntervention => {
                 if !state.paused || !state.run_projection().capabilities.resume.allowed {
                     return Err(unavailable());
                 }
-                runtime.intervention_resume_events()?
+                runtime.intervention_resume_events().map_err(ApiError::conflict)?
             }
             // Runtime checks the same indexed node hint plus physical
             // workspace ownership. Don't build the whole projection twice.

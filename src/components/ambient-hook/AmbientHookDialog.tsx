@@ -8,7 +8,7 @@ import { useDialogFocus } from "../../hooks/useDialogFocus";
 import { LazyConfirmModal } from "../modals/lazyDialogs";
 import { t } from "../../i18n";
 import type { HookDestination } from "../../services/ambientHook";
-import { ComposerModels } from "../../services/composerCommands";
+import { ComposerModels } from "../../features/conversation/composerModels";
 import { ambientApi } from "../../services/backend/ambient";
 import { dialogVeilMotion, largeDialogMotion } from "../modals/dialogMotion";
 import "./ambient-hook.css";

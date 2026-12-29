@@ -1205,6 +1205,14 @@ fn steer_does_not_invalidate_and_unrelated_running_node_does_not_block_follow_up
     let spec = runtime.jobs().unwrap().remove(0);
     runtime
         .emit(EventKind::Steered {
+            identity: pi_n::model::InputIdentity {
+                action: pi_n::model::InputAction::Steer,
+                execution_id: Some(spec.execution.id.clone()),
+                branch_sequence: None,
+                command_instance: None,
+                literal_slash: false,
+                follow_up: false,
+            },
             execution_id: spec.execution.id.clone(),
             node: "spec".into(),
             instruction: "clarify".into(),
@@ -1258,6 +1266,14 @@ fn steer_attachments_survive_replay_and_request_identity_is_required() {
     };
     runtime
         .emit(EventKind::Steered {
+            identity: pi_n::model::InputIdentity {
+                action: pi_n::model::InputAction::Steer,
+                execution_id: Some("execution".into()),
+                branch_sequence: None,
+                command_instance: None,
+                literal_slash: false,
+                follow_up: false,
+            },
             execution_id: "execution".into(),
             node: "spec".into(),
             instruction: instruction.into(),
@@ -1315,7 +1331,7 @@ fn load_run_switches_active_state_and_allows_continuation() {
     let snapshot1 = rt.load_run(&run1).unwrap();
     assert_eq!(snapshot1.run_id, run1);
     assert_eq!(rt.state.run_id, run1);
-    assert!(rt.state.approved);
+    assert!(rt.state.approved());
 
     rt.pause(true).unwrap();
     assert!(rt.state.paused);

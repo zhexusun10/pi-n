@@ -54,6 +54,8 @@ impl Fixture {
             .unwrap();
         let loaded = self.store.load(&state.run_id).unwrap();
         assert_eq!(summary.phase, loaded.phase);
+        assert_eq!(summary.plan_type.as_deref(), loaded.plan_type());
+        assert_eq!(summary.live, loaded.turn_live(loaded.activity_facts()));
         let expected_title = loaded
             .title
             .as_deref()
@@ -184,6 +186,7 @@ fn sidebar_order_stays_at_creation_order_when_appending_to_older_conversation() 
         .append(
             &mut first,
             EventKind::Invalidated {
+                identity: None,
                 replaces_sequence: None,
                 prepared_session: None,
                 nodes: vec!["task".into()],
@@ -307,6 +310,7 @@ fn sidebar_status_matches_reducer_including_standalone_mergers_and_dirty_nodes()
             head: "published".into(),
         },
         EventKind::Invalidated {
+            identity: None,
             replaces_sequence: None,
             prepared_session: None,
             nodes: vec!["worker".into()],
@@ -349,6 +353,7 @@ fn sidebar_image_only_followup_does_not_replace_a_running_turn() {
     fixture.check(&state);
     for len in [128, 8192] {
         fixture.store.append(&mut state, EventKind::Invalidated {
+            identity: None,
             replaces_sequence: None,
             prepared_session: None,
             nodes: vec!["task".into()], target: "task".into(), literal_slash: false,
@@ -368,32 +373,21 @@ fn sidebar_image_only_followup_does_not_replace_a_running_turn() {
 #[test]
 fn sidebar_title_edits_use_the_canonical_reducer() {
     let fixture = Fixture::new();
-    let mut state = fixture.create("serial", "/repo", "Original");
-    let config = state.config.clone().unwrap();
-    let graph: Graph = serde_json::from_value(serde_json::json!({
-        "nodes": [{"id":"worker", "task":"Work"}], "edges":[]
-    }))
-    .unwrap();
-    fixture
-        .store
-        .append(&mut state, EventKind::DraftEdited { graph, config, invalidated: Some(vec![]) })
-        .unwrap();
-    fixture
-        .store
-        .append(
-            &mut state,
-            EventKind::Routed {
-                plan_type: "serial".into(),
-                images: None,
-            },
-        )
-        .unwrap();
+    let mut state = Snapshot { run_id: "serial".into(), ..Default::default() };
+    fixture.store.append(&mut state, EventKind::DirectOpened {
+        goal: "Original".into(),
+        config: crate::model::DirectConfig { repository: "/repo".into(), ..Default::default() },
+        origin: crate::model::DirectOrigin::Standalone,
+        literal_slash: false,
+        images: None,
+    }).unwrap();
+    assert_eq!(fixture.store.conversation_preview("serial").unwrap().unwrap().first_prompt, "Original");
     fixture
         .store
         .append(
             &mut state,
             EventKind::Started {
-                execution: execution("anchor", "worker"),
+                execution: execution("anchor", "task"),
                 message_sequences: Some(vec![]),
                 fresh_restart: false,
             },
@@ -406,8 +400,8 @@ fn sidebar_title_edits_use_the_canonical_reducer() {
                 &mut state,
                 EventKind::ConversationEdited {
                     literal_slash: false,
-                    nodes: vec!["worker".into()],
-                    target: "worker".into(),
+                    nodes: vec!["task".into()],
+                    target: "task".into(),
                     instruction: "Edited".into(),
                     images: None,
                     writer_execution_id: None,
@@ -419,12 +413,14 @@ fn sidebar_title_edits_use_the_canonical_reducer() {
                     old_instruction: "Original".into(),
                     first_turn,
                     selected_version: None,
-                    source_direct: false,
+                    source_direct: true,
                 },
             )
             .unwrap();
         fixture.check(&state);
     }
+    assert_eq!(fixture.summaries()[0].title, "Edited");
+    let mut state = fixture.create("graph", "/repo", "Original");
     fixture
         .store
         .append(

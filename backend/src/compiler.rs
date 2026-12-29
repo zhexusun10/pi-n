@@ -6,7 +6,7 @@ mod ir;
 mod revision;
 mod topology;
 use topology::Topology;
-pub use ir::{Edge, Graph, Node, Plan};
+pub use ir::{compile_json, Edge, EdgeEdit, Graph, GraphPatch, Node, NodeEdit, Plan};
 pub(crate) use dependencies::DependencyIndex;
 pub use revision::PlannerRevisionContext;
 pub(crate) use revision::RevisionDelta;
@@ -262,35 +262,6 @@ pub struct PrunedEdge {
     pub from: String,
     pub to: String,
     pub path: Vec<String>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NodeEdit {
-    pub id: String,
-    #[serde(default)]
-    pub task: Option<String>,
-    #[serde(default, rename = "isolatedWorkspace", skip_serializing_if = "Option::is_none")]
-    pub isolated_workspace: Option<bool>,
-    #[serde(default)]
-    pub delete: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EdgeEdit {
-    pub from: String,
-    pub to: String,
-    #[serde(default)]
-    pub feedback: Option<bool>,
-    #[serde(default)]
-    pub delete: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GraphPatch {
-    #[serde(default)]
-    pub nodes: Vec<NodeEdit>,
-    #[serde(default)]
-    pub edges: Vec<EdgeEdit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

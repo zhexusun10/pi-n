@@ -16,18 +16,16 @@ pub(crate) fn route(
     mode: DispatchMode,
     result_active: bool,
 ) -> Path {
-    let serial = !state.planner_workspaces();
+    let serial = state.is_direct();
     let publication_only = mode == DispatchMode::PublicationOnly;
     let publishing = publishing(state);
-    if !state.approved
+    if !state.execution_admitted()
         || result_active
         || state.paused
+        || state.stop_requested
         || matches!(state.phase, RunPhase::PublicationFailed | RunPhase::Completed)
-        || (publishing && (serial || state.stop_requested))
-        || (publication_only
-            && (serial
-                || !state.scheduling_in_progress()
-                || state.stop_requested))
+        || (publishing && serial)
+        || (publication_only && (serial || !state.scheduling_in_progress()))
     {
         Path::Wait
     } else if serial {
@@ -168,7 +166,8 @@ pub(crate) fn serial_settled(
     pending: bool,
     dispatched: bool,
 ) -> bool {
-    !state.paused && mode == DispatchMode::Normal && !publishing(state)
+    state.is_direct() && !state.paused && !state.stop_requested
+        && mode == DispatchMode::Normal && !publishing(state)
         && !pending && state.pending_feedback.is_empty() && !dispatched && !active
         && !matches!(state.phase, RunPhase::Completed | RunPhase::NeedsAttention)
 }

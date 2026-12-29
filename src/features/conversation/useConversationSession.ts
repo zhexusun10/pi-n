@@ -78,10 +78,11 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
   const initialGoal = knownGoal || fallbackLabel;
   const effectiveMessages = useMemo<ChatMessage[]>(() => {
     if (sessionEntries.length > 0) return sessionEntries;
-    // Transferred Direct openings keep their images on the routing event,
-    // not in a Planner turn. Never substitute the branch title for an image.
-    const inheritedImages = state.planType === "graph"
-      ? state.events.find(event => event.type === "routed" && event.images?.length)?.images : undefined;
+    // Direct owns the original image bytes. Only a transfer into Compile
+    // has its own graph routing image record. A sidebar label is not input.
+    const inheritedImages = state.planType === "serial"
+      ? state.events[0]?.type === "direct_opened" ? state.events[0].images : undefined
+      : state.events.find(event => event.type === "routed" && event.images?.length)?.images;
     // A restored image-only Planner opening lives in the durable transcript.
     // Reserve its slot so neither the sidebar title nor a later follow-up becomes the header.
     const imageOnly = state.planType === "graph" && !state.originalGoal && state.events.some(event =>
@@ -149,7 +150,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
       ...prev,
       runId: "",
       planningId: "",
-      planType: failureSummary.planType === "graph" || failureSummary.planType === "serial" ? failureSummary.planType : prev.planType,
+      planType: "graph",
       planning: failureSummary,
       phase: "planning_failed",
     } : emptySnapshot);
@@ -158,7 +159,7 @@ export function useConversationSession(state: Snapshot, inputs: SessionInputs, p
   };
 
   const detachForeground = (repository: string) => {
-    const runId = plannerRunId || state.runId;
+    const runId = state.runId || plannerRunId;
     if (runId && !snapshots.isDeleted(runId) && sessionEntries.length) messagesByRunRef.current.set(runId, sessionEntries);
     foreground.retire();
     closeDialogs();

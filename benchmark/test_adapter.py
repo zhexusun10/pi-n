@@ -122,10 +122,13 @@ class AdapterTests(unittest.TestCase):
             run_goal(client, "task", {}, 1)
         self.assertEqual([command for command, _ in client.calls], ["plan_goal"])
 
-    def test_serial_also_auto_approves(self):
-        client = FakeClient(state("completed", route="serial"))
-        self.assertEqual(run_goal(client, "task", {}, 1)["planType"], "serial")
-        self.assertEqual(len(client.calls), 1)
+    def test_compile_trial_rejects_direct_even_with_forged_approval(self):
+        for approval in ({}, {"approved": True}):
+            client = FakeClient({"runId": "one", "planType": "serial", "phase": "completed",
+                                 "nodes": {"task": {"status": "completed"}}, **approval})
+            with self.assertRaisesRegex(RuntimeError, "unexpected Run mode"):
+                run_goal(client, "task", {}, 1)
+            self.assertEqual(len(client.calls), 1)
 
     def test_fail_closed_on_graph_without_publication(self):
         snap = state("completed")
@@ -405,9 +408,9 @@ class Handler(ProtocolHandler):
    assert os.getcwd() != body['config']['repository']
    assert all(os.environ[k] == body['config']['model'] for k in ('PLANNER_MODEL','NODE_AGENT_MODEL','MERGER_MODEL'))
    assert all(k not in os.environ for k in ('PLANNER_THINKING','NODE_AGENT_THINKING','MERGER_THINKING'))
-   result = {'runId':'trial', 'approved':True, 'phase':'running', 'planType':'serial'}
+   result = {'runId':'trial', 'approved':True, 'phase':'running', 'planType':'graph'}
   elif self.path.endswith('snapshot'):
-   result = {'runId':'trial', 'approved':True, 'phase':'completed', 'planType':'serial', 'nodes':{'task':{'status':'completed'}}}
+   result = {'runId':'trial', 'approved':True, 'phase':'completed', 'planType':'graph', 'publication':{'status':'completed'}, 'nodes':{'task':{'status':'completed'}}}
   else: raise AssertionError(self.path)
   data = json.dumps({'result':result}).encode()
   self.send_response(200); self.send_header('Content-Type','application/json'); self.send_header('Content-Length',str(len(data))); self.end_headers(); self.wfile.write(data)

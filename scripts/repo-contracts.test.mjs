@@ -315,6 +315,7 @@ function assertPiLoads(files) {
     'engine/pi-provider-compat.ts': ['core/settings-manager', 'core/model-config', 'core/model-resolver',
       'core/model-runtime', 'core/prompt-templates', 'core/skills'],
     'engine/pi-storage-compat.ts': ['utils/paths'],
+    'engine/pi-output-compat.ts': ['utils/output-files'],
     'engine/pi-cli-compat.ts': ['index', 'cli/agent-dir-arg', 'cli/setup', 'core/keybindings', 'core/settings-manager'],
     'engine/pi-transcript-compat.ts': ['core/session-manager', 'core/session-export'],
     'engine/pi-history-compat.ts': ['core/session-manager'],

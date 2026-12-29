@@ -1,5 +1,6 @@
 // The only policy boundary for executed tools. Capture immutable native
 // facts *before* extensions can mutate details or replace structuredContent.
+import { toolTruncation, withToolTruncation } from './contracts/tool-truncation.ts';
 import type { EXECUTION } from './contracts/execution.generated.ts';
 import type { AgentToolResult } from './pi-compat.ts';
 
@@ -43,6 +44,7 @@ export function bashFailure(message: string) {
 
 export function executionFacts(name: string, result: Result, isError: boolean,
   source?: { forwarded: boolean; aborted: boolean; replacement?: boolean }): ExecutionFacts {
+  const limit = toolTruncation(result.details);
   if (source?.replacement || name !== 'bash') {
     // A returned business error belongs to the tool and its result handlers.
     // Pi's synthetic rejection has isError on the outcome, not on the result.
@@ -52,9 +54,10 @@ export function executionFacts(name: string, result: Result, isError: boolean,
     // Planner graph edits rejected before compilation.
     const recoverable = reported && (source?.replacement || !['codemode', 'write', 'edit', 'edit_graph'].includes(name));
     return { status: isError ? 'failed' : 'completed', exitCode: null,
+      ...(typeof limit === 'boolean' ? { truncated: limit } : {}),
       ...(source?.replacement ? { replacement: true as const } : {}), ...(recoverable ? { recoverable } : {}) };
   }
-  const details = result.details as { exitCode?: unknown; bashStatus?: unknown; truncation?: { truncated?: unknown } } | undefined;
+  const details = result.details as { exitCode?: unknown; bashStatus?: unknown } | undefined;
   const native = result.structuredContent as { exit_code?: unknown; truncated?: unknown } | undefined;
   const code = native?.exit_code ?? details?.exitCode;
   const exitCode = typeof code === 'number' && Number.isSafeInteger(code) ? code : null;
@@ -65,7 +68,7 @@ export function executionFacts(name: string, result: Result, isError: boolean,
   const timeout = details?.bashStatus === 'timed_out' ||
     (rejection?.type === 'text' && bashFailure(rejection.text) === 'timed_out');
   const failed = isError || details?.bashStatus === 'failed' || (exitCode !== null && exitCode !== 0);
-  const truncated = details?.truncation?.truncated ?? native?.truncated;
+  const truncated = limit ?? native?.truncated;
   return { status: timeout ? 'timed_out' : failed ? 'failed' : 'completed', exitCode,
     ...(typeof truncated === 'boolean' ? { truncated } : {}) };
 }
@@ -87,6 +90,7 @@ export function decide(execution: ExecutionFacts, filtered: { result: Result; fa
 export function resolveResult(name: string, execution: ExecutionFacts, filtered: { result: Result; failed: boolean }) {
   const decision = decide(execution, filtered);
   const result = { ...filtered.result, isError: decision.verdict === 'failed' };
+  result.details = withToolTruncation(result.details, filtered.failed ? undefined : execution.truncated);
   if (name === 'bash' || name === 'codemode') {
     // Only a real receipt (which bypasses review) may claim a Pi-n job.
     // A replacement may have its own job ID and arbitrary JSON details.
@@ -105,9 +109,6 @@ export function resolveResult(name: string, execution: ExecutionFacts, filtered:
       if (name === 'bash') {
         safe.bashStatus = execution.status;
         safe.exitCode = execution.exitCode;
-        if (execution.truncated !== undefined) {
-          safe.truncation = { ...(safe.truncation as object), truncated: execution.truncated };
-        }
         // Pi discards structuredContent when an extension replaces only
         // text. Never restore it, but keep a retained Bash payload truthful.
         const structured = result.structuredContent;

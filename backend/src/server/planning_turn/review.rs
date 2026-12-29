@@ -36,7 +36,7 @@ pub(in crate::server) fn review_after_delivery(
     let request = TurnRequest {
         goal: POST_TASK_REVIEW_PROMPT.into(),
         literal_slash: false,
-        config: request::bounded_config(config),
+        config: opening::bounded_config(config),
         images: None,
         target: TurnTarget::Review(owner.to_owned()),
     };

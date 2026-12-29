@@ -3,7 +3,7 @@ import { Check, Copy, FileCode2, FileJson2, Folder } from "lucide-react";
 import { t } from "../../i18n";
 import type { HookArtifacts } from "../../services/ambientHook";
 import { authoredHookId } from "../../services/ambientHookMessage";
-import { ComposerModels } from "../../services/composerCommands";
+import { ComposerModels } from "../../features/conversation/composerModels";
 import { copyTextToClipboard } from "../../services/externalLink";
 import { useHookArtifacts } from "./useHookGroups";
 import type { ChatMessage } from "../../types";

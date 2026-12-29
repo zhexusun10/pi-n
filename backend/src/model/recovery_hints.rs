@@ -282,7 +282,7 @@ impl Snapshot {
     /// Physical ownership and the sealed base are still checked at use.
     pub(crate) fn resolution_target(&self, name: &str) -> Result<&Execution, &'static str> {
         let activity = self.activity_facts();
-        if !self.has_version() || !self.approved || activity.planner_running
+        if !self.has_version() || !self.approved() || activity.planner_running
             // A failed publication has no writer. Its pinned heads stay
             // frozen while a different private conflict is resolved.
             || activity.has_active_executions() || activity.publishing
@@ -360,7 +360,7 @@ pub(super) fn project(
     }
     let publishing = state.phase.publishing();
     let dag = state.planner_workspaces();
-    if !state.approved
+    if !state.execution_admitted()
         || state.phase == RunPhase::PublicationFailed
         || (publishing && (!dag || state.stop_requested || state.paused))
         // Healthy work has no retry roots. In particular, never scan the

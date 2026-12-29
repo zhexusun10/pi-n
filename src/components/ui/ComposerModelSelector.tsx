@@ -12,7 +12,7 @@ import {
   updateRoleModelConfig,
 } from "../../modelConfig";
 import { isTransientReadError } from "../../services/apiErrors";
-import { ComposerModels } from "../../services/composerCommands";
+import { ComposerModels } from "../../features/conversation/composerModels";
 import type { WorkbenchSessionRef } from "../../services/apiContract.generated";
 import { piExtensions, type FastMode } from "../../services/piExtensions";
 import { providerAuth } from "../../services/providerAuth";

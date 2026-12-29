@@ -76,6 +76,9 @@ impl RunCommand<'_> {
                 })
             }
             EditTarget::Unstarted { node } => {
+                if runtime.state.is_direct() {
+                    return Err(ApiError::conflict("A Direct opening cannot be replaced by a graph task edit"));
+                }
                 // A task that started since opening the editor cannot become a history cut.
                 let events = runtime.node_task_events(&node, &edit.old_text, &edit.instruction)?;
                 self.publish(runtime, events, AfterCommit::Return)

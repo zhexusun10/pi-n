@@ -47,7 +47,7 @@ export function openEditSession(state: Snapshot, routeType: PlanRouteType, messa
   if (merger) return { ...base, target: { kind: "merger", node: merger.node, executionId: merger.id } };
 
   const durablePlanner = routeType === "graph" && !!state.runId && !!(state.planningId || message.plannerSource);
-  const durableDirect = routeType === "serial" && state.approved && !!state.graph.nodes.length;
+  const durableDirect = state.planType === "serial" && !!branchSequence;
   if (opening && kind !== "version" && !durablePlanner && !durableDirect) return { ...base, target: { kind: "fresh" } };
   if (!node) return { ...base, target: { kind: "planner", durable: durablePlanner } };
 

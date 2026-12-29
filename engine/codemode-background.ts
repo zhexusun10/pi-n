@@ -1,3 +1,4 @@
+import { captureOutputLimit } from './pi-output-compat.ts';
 import { usesRpc } from './session-transport.ts';
 import {
   CODEMODE_OPTIONS_PREFIX, NestedCallRecorder, contentText, writeRawStdout, type CodemodeToolDetails, type ExtensionAPI,
@@ -78,7 +79,7 @@ function withScriptExecution(tool: ScriptTool, bridge: SessionJobBridge, pi: Ext
       // Unclaimed RPC calls stay inline and pass through Pi's normal result filters.
       const admission = jobs?.admit(ctx, 'codemode', id, !!options?.background);
       const owner = admission?.kind === 'job' ? admission : undefined;
-      if (!owner && !usesRpc(ctx)) return tool.execute(id, input, signal, onUpdate, ctx);
+      if (!owner && !usesRpc(ctx)) return captureOutputLimit('pi-codemode', () => tool.execute(id, input, signal, onUpdate, ctx));
 
       // Capture the nested call scope before the first child, not when the
       // steer arrives: the very same sandbox and calls must survive the turn.
@@ -90,7 +91,8 @@ function withScriptExecution(tool: ScriptTool, bridge: SessionJobBridge, pi: Ext
       const context = scriptContext(ctx, script, pi, new NestedCallRecorder());
       let update = onUpdate;
       const execute = async (jobSignal?: AbortSignal) => {
-        const result = await tool.execute(id, input, jobSignal, partial => update?.(partial), context);
+        const result = await captureOutputLimit('pi-codemode', () =>
+          tool.execute(id, input, jobSignal, partial => update?.(partial), context));
         // Cleanup can reconcile late model charges before filtering. Keep
         // that write local even if an SDK host returns a shared result.
         script.result = { ...result };
@@ -107,7 +109,7 @@ function withScriptExecution(tool: ScriptTool, bridge: SessionJobBridge, pi: Ext
           update = undefined;
           return scriptReceipt(jobId, !options?.background, path);
         },
-        result: value => ({ text: contentText(value.content), truncated: !!value.details?.fullOutputPath }),
+        result: (value, execution) => ({ text: contentText(value.content), truncated: execution.truncated }),
       });
     },
   };

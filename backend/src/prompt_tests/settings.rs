@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn planning_preflight_checks_model_format() {
+fn direct_preflight_checks_model_format_without_a_planner() {
     let mut config = Config {
         feedback_enabled: false,
         environment: None,
@@ -23,17 +23,17 @@ fn planning_preflight_checks_model_format() {
     };
 
     // 1. Empty model fails preflight
-    let err = validate_planning_preflight(&config, None).unwrap_err();
+    let err = direct::validate_models(&config, opening::provider_catalog).unwrap_err();
     assert!(err.contains("is not configured"));
 
     // 2. Model without provider prefix fails preflight
     config.model = "qwen3.8-flash".into();
-    let err = validate_planning_preflight(&config, None).unwrap_err();
+    let err = direct::validate_models(&config, opening::provider_catalog).unwrap_err();
     assert!(err.contains("provider/model"));
 
     // 3. Model with valid provider prefix passes preflight format check
     config.model = "openai/gpt-4o".into();
-    assert!(validate_planning_preflight(&config, None).is_ok());
+    assert!(direct::validate_models(&config, opening::provider_catalog).is_ok());
 }
 
 #[cfg(not(feature = "fixture"))]
@@ -65,7 +65,7 @@ fn planning_preflight_fetches_catalog_only_once_for_both_roles() {
         calls.set(calls.get() + 1);
         Some(serde_json::json!({ "result": { "providers": [] } }))
     };
-    validate_planning_models_preflight(&config, Some("graph"), fetch).unwrap();
+    validate_planning_models_preflight(&config, fetch).unwrap();
     assert_eq!(calls.get(), 1);
 
     calls.set(0);
@@ -73,7 +73,7 @@ fn planning_preflight_fetches_catalog_only_once_for_both_roles() {
         calls.set(calls.get() + 1);
         None
     };
-    validate_planning_models_preflight(&config, Some("graph"), unavailable).unwrap();
+    validate_planning_models_preflight(&config, unavailable).unwrap();
     assert_eq!(calls.get(), 1); // A failed lookup is also reused.
 
     calls.set(0);
@@ -86,7 +86,7 @@ fn planning_preflight_fetches_catalog_only_once_for_both_roles() {
         )
     };
     let error =
-        validate_planning_models_preflight(&config, Some("graph"), unauthenticated).unwrap_err();
+        validate_planning_models_preflight(&config, unauthenticated).unwrap_err();
     assert!(error.contains("not authenticated"));
     assert!(error.contains(&planner_model));
     assert_eq!(calls.get(), 1);
@@ -465,7 +465,7 @@ fn pending_graph_run(
         runtime.set_route("graph").unwrap();
         assert!(runtime.state.run_projection().capabilities.approve.allowed);
         assert_eq!(runtime.state.phase, "awaiting_approval");
-        assert!(!runtime.state.approved);
+        assert!(!runtime.state.approved());
         runtime.state.run_id.clone()
     };
     (temp, repository, service, config, run_id)
@@ -493,7 +493,7 @@ fn settings_event_failure_cannot_publish_defaults_or_approve_the_draft() {
     assert!(error.message.contains("failed model commit"));
     assert_eq!(service.runtime.lock().unwrap().store.settings_payload().unwrap(), before);
     let runtime = service.runtime.lock().unwrap();
-    assert!(!runtime.state.approved);
+    assert!(!runtime.state.approved());
     assert_eq!(runtime.state.event_cursor(), cursor);
     assert_eq!(runtime.store.load(&run_id).unwrap().event_cursor(), cursor);
 }
@@ -535,7 +535,7 @@ fn disabling_auto_approve_while_approval_waits_for_source_wins() {
         drop(guard);
         enabling.join().unwrap();
     });
-    assert!(!service.runtime.lock().unwrap().state.approved);
+    assert!(!service.runtime.lock().unwrap().state.approved());
 }
 
 #[test]
@@ -584,7 +584,7 @@ fn save_config_while_planning_does_not_require_a_committed_binding() {
         let mut runtime = service.runtime.lock().unwrap();
         // A Planner turn publishes its identity before the Run commits config.
         runtime.state.run_id = "planning-run".into();
-        runtime.state.phase = "planning".into();
+        runtime.state.lifecycle = RunState::fixture("planning", false);
         runtime.state.run_id.clone()
     };
     let config: Config = serde_json::from_value(serde_json::json!({
@@ -595,6 +595,7 @@ fn save_config_while_planning_does_not_require_a_committed_binding() {
     let updated = save_config_projection(config, Some(run_id), &service, false).unwrap();
     assert!(updated.config.auto_approve);
     assert_eq!(updated.snapshot["phase"], "planning");
+    assert_eq!(updated.snapshot["planType"], "graph");
     assert_eq!(updated.snapshot["approved"], false);
 }
 
@@ -658,7 +659,7 @@ fn explicit_node_model_is_checked_even_in_serial_preflight() {
         "roleModels": {"nodeAgent": {"model": "missing-provider", "thinkingLevel": "off"}}
     }))
     .unwrap();
-    let error = validate_planning_models_preflight(&config, Some("serial"), || None).unwrap_err();
+    let error = direct::validate_models(&config, || None).unwrap_err();
     assert!(error.contains("provider/model"));
 }
 
@@ -712,7 +713,7 @@ printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"
         extension: temp.path().join("unused.ts"),
     });
     let snapshot = fixture_graph("test".into(), config).run(&service).unwrap();
-    assert_eq!(snapshot.plan_type.as_deref(), Some("graph"));
+    assert_eq!(snapshot.plan_type(), Some("graph"));
     assert_eq!(snapshot.phase, "awaiting_approval");
     service.runtime.lock().unwrap().approve().unwrap();
     drive(service.clone());

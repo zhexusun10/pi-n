@@ -15,6 +15,7 @@ import {
 import { convertResponsesTools } from "../pi/packages/ai/src/api/openai-responses-shared.ts";
 import { validateToolArguments, type JsonObject, type TextContent } from "../pi/packages/ai/src/index.ts";
 import { runToolCall, type AgentToolResult } from "../pi/packages/agent/src/index.ts";
+import { SESSION } from "../engine/contracts/execution.generated.ts";
 import { emptySnapshot } from "../src/types.ts";
 import { plannerNodeEdits, plannerEdgeEdits } from "../src/lib/plannerGraphEdits.ts";
 import { applyPlannerNodeEditsToState, applyPlannerEdgeEditsToState, applyPlannerGraphEditsToState } from "../src/services/plannerStream.ts";
@@ -601,7 +602,7 @@ try {
   const warningRun = process.env.PI_N_PLANNER_RUN_ID;
   const warningContext = `${process.env.PI_N_GRAPH_PATH}.impact-f9e6e6ef197c2b25.json`; // tool id "test"
   const warningRevision = () => writeFileSync(warningContext, JSON.stringify({ toolCallId: "test",
-    revisionContext: { graph: warningGraph, completedNodes: ["focus"], approved: true } }));
+    unremovableNodes: [], revisionContext: { graph: warningGraph, completedNodes: ["focus"], approved: true } }));
   process.env.PI_N_PLANNER_RUN_ID = "large-warning-test";
   try {
     warningRevision();
@@ -663,7 +664,7 @@ try {
   const oversizedRiskRun = process.env.PI_N_PLANNER_RUN_ID;
   process.env.PI_N_PLANNER_RUN_ID = "oversized-risk-test";
   const oversizedRevision = { graph: oversizedRiskGraph, completedNodes: [longId, "sink"], approved: true };
-  const oversizedContext = () => writeFileSync(warningContext, JSON.stringify({ toolCallId: "test", revisionContext: oversizedRevision }));
+  const oversizedContext = () => writeFileSync(warningContext, JSON.stringify({ toolCallId: "test", unremovableNodes: [], revisionContext: oversizedRevision }));
   try {
     oversizedContext();
     const risky = await node({ id: longId, task: "Changed completed work" });
@@ -1669,7 +1670,7 @@ fn main() {
   }
   function ready(id: string) {
     writeFileSync(impactPath(id), JSON.stringify({ toolCallId: id,
-      revisionContext: { graph: concurrentGraph, completedNodes: [], approved: false } }));
+      unremovableNodes: [], revisionContext: { graph: concurrentGraph, completedNodes: [], approved: false } }));
   }
   async function concurrentCall(name: "node" | "edge", id: string, raw: Record<string, unknown>, signal?: AbortSignal) {
     const tool = itemTool(extension.tools, name);
@@ -1862,10 +1863,20 @@ fn main() {
   const contextPath = `${process.env.PI_N_GRAPH_PATH}.impact-f9e6e6ef197c2b25.json`; // tool ID "test"
   function revisionContext(completedNodes = ["build", "review", "consumer", "unrelated"], approved = true) {
     writeFileSync(contextPath, JSON.stringify({
-      toolCallId: "test", revisionContext: { graph: committed, completedNodes, approved },
+      toolCallId: "test", unremovableNodes: [], revisionContext: { graph: committed, completedNodes, approved },
     }));
   }
   writeFileSync(process.env.PI_N_GRAPH_PATH, JSON.stringify(committed));
+  // A live revision is not allowed to fall back to stale launch-time protection.
+  for (const unremovableNodes of [undefined, null, [42]]) {
+    writeFileSync(contextPath, JSON.stringify({
+      toolCallId: "test", unremovableNodes,
+      revisionContext: { graph: committed, completedNodes: ["unrelated"], approved: true },
+    }));
+    const invalid = await node({ id: "unrelated", delete: true });
+    assert.equal(invalid.isError, true);
+    assert.deepEqual(readGraph(), committed);
+  }
   // The file-based handoff must honor new protections added after launch.
   writeFileSync(contextPath, JSON.stringify({
     toolCallId: "test", unremovableNodes: ["unrelated"],
@@ -1976,7 +1987,22 @@ fn main() {
     assert.deepEqual(roleExtension.errors, []);
     const hooks = roleExtension.extensions[0].handlers;
     assert.equal(hooks.has("before_agent_start"), true, "Execution roles receive the relative-path convention");
-    assert.equal(hooks.has("context"), false, "No content rewriting");
+    // The Merger keeps its session receipts, but the model must see only the
+    // original conversation. Test the projection, not the number of hooks.
+    const instruction = { role: "user", content: "Resolve ./a.txt; keep literal <pi-n-feedback-id> text.", timestamp: 1 };
+    const stored = [{ ...instruction, [SESSION.turnId]: "turn", [SESSION.feedbackId]: "feedback" }];
+    const original = structuredClone(stored);
+    let messages: unknown[] = stored;
+    for (const hook of hooks.get("context") ?? []) {
+      const result = await hook({ type: "context", messages }, context);
+      if (result === undefined) continue;
+      const next = objectFields(result).messages;
+      if (next === undefined) continue;
+      assert.ok(Array.isArray(next));
+      messages = next;
+    }
+    assert.deepEqual(messages, [instruction], "Merger context hides receipts without rewriting input");
+    assert.deepEqual(stored, original, "Merger history retains the receipts");
     assert.ok(roleExtension.extensions[0].tools.has("bash"));
     const mergerOptions = normalizeBuildSystemPromptOptions({ customPrompt: "base", cwd: repository });
     assert.equal(await hooks.get("before_agent_start")![0]({ systemPromptOptions: mergerOptions }), undefined);

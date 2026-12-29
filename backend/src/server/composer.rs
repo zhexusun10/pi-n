@@ -27,6 +27,9 @@ fn model_event(
     if !ModelRole::accepts(&role) {
         return Err("Invalid model role".into());
     }
+    if runtime.state.is_direct() && role != "nodeAgent" {
+        return Err(ApiError::conflict("Direct has no Planner model"));
+    }
     let mut config = runtime
         .state
         .effective_config()
@@ -641,6 +644,7 @@ pub(super) mod tests {
         for (index, execution) in ["worker", "worker", "other"].iter().enumerate() {
             runtime
                 .emit(EventKind::Steered {
+                    identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                     execution_id: (*execution).into(),
                     node: (*execution).into(),
                     instruction: if index == 1 { "original draft" } else { "same" }.into(),
@@ -654,6 +658,7 @@ pub(super) mod tests {
         // A later identical send is outside the clear_queue pipe boundary.
         runtime
             .emit(EventKind::Steered {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                 execution_id: "worker".into(),
                 node: "worker".into(),
                 instruction: "same".into(),
@@ -718,6 +723,7 @@ pub(super) mod tests {
         for id in ["read", "failed", "handled", "pending"] {
             runtime
                 .emit(EventKind::Steered {
+                    identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                     execution_id: "worker".into(),
                     node: "worker".into(),
                     instruction: id.into(),
@@ -785,6 +791,7 @@ pub(super) mod tests {
             {
                 runtime
                     .emit(EventKind::Steered {
+                        identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                         execution_id: if index == 3 { "unrelated" } else { target }.into(),
                         node: target.into(),
                         instruction: (*instruction).into(),
@@ -872,6 +879,7 @@ pub(super) mod tests {
         for id in &ids {
             runtime
                 .emit(EventKind::PlannerSteerSubmitted {
+                    identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
                     receipt_in_metadata: true,
                     planning_id: "plan".into(),
                     request_id: id.clone(),
@@ -954,6 +962,7 @@ pub(super) mod tests {
         let message_id = Uuid::new_v4().to_string();
         runtime
             .emit(EventKind::Steered {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                 execution_id: "old-attempt".into(),
                 node: "worker".into(),
                 instruction: "recall this".into(),
@@ -976,6 +985,7 @@ pub(super) mod tests {
         .unwrap();
         runtime
             .emit(EventKind::Steered {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                 execution_id: "new-attempt".into(),
                 node: "worker".into(),
                 instruction: "keep this queued".into(),
@@ -1036,7 +1046,7 @@ pub(super) mod tests {
         );
     }
 
-    fn recovery_fixture(node: &str) -> (tempfile::TempDir, Arc<Service>, Execution, Value) {
+    fn recovery_fixture(node: &str, direct: bool) -> (tempfile::TempDir, Arc<Service>, Execution, Value) {
         let temp = tempfile::tempdir().unwrap();
         let mut runtime = Runtime::open(temp.path()).unwrap();
         runtime.state.run_id = Uuid::new_v4().to_string();
@@ -1045,31 +1055,23 @@ pub(super) mod tests {
             "worktree":temp.path(), "before":"", "status":"running", "startedAt":1,
         }))
         .unwrap();
-        runtime
-            .emit_outputs(vec![
-                EventKind::Created {
-                    goal: "test".into(),
-                    graph: Graph {
-                        nodes: vec![Node { id: node.into(), task: "test".into(), isolated_workspace: None }],
-                        edges: vec![],
-                    },
-                    config: serde_json::from_value(json!({"repository":temp.path(), "model":"test"}))
-                        .unwrap(),
-                    planning_id: None,
-                    planning: None,
-                },
-                EventKind::Routed {
-                    plan_type: if node == "task" { "serial" } else { "graph" }.into(),
-                    images: None,
-                },
+        let config = serde_json::from_value(json!({"repository":temp.path(), "model":"test"})).unwrap();
+        if direct {
+            runtime.open_direct_fixture("test".into(), config, None).unwrap();
+        } else {
+            let graph = Graph {
+                nodes: vec![Node { id: node.into(), task: "test".into(), isolated_workspace: None }],
+                edges: vec![],
+            };
+            runtime.emit_outputs(vec![
+                EventKind::Created { goal: "test".into(), graph, config, planning_id: None, planning: None },
+                EventKind::Routed { plan_type: "graph".into(), images: None },
                 EventKind::Approved { base: String::new() },
-                EventKind::Started {
-                    execution: execution.clone(),
-                    message_sequences: None,
-                    fresh_restart: false,
-                },
-            ])
-            .unwrap();
+            ]).unwrap();
+        }
+        runtime.emit(EventKind::Started {
+            execution: execution.clone(), message_sequences: None, fresh_restart: false,
+        }).unwrap();
         let body = json!({
             "runId":runtime.state.run_id, "node":node, "executionId":execution.id,
             "requestId":Uuid::new_v4(), "operation":"recover_stopped", "detail":"metadata",
@@ -1096,6 +1098,7 @@ pub(super) mod tests {
         let id = Uuid::new_v4().to_string();
         runtime
             .emit(EventKind::Steered {
+                identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                 execution_id: e.id.clone(),
                 node: e.node.clone(),
                 instruction: "same".into(),
@@ -1146,7 +1149,7 @@ pub(super) mod tests {
 
     #[test]
     fn recover_stopped_waits_for_the_final_drain_and_replays_only_proven_direct_drafts() {
-        let (_temp, service, e, body) = recovery_fixture("task");
+        let (_temp, service, e, body) = recovery_fixture("task", true);
         let mut rt = service.runtime.lock().unwrap();
         let (first, first_seq) = admit(&mut rt, &e, "first", "");
         let (late, _) = admit(&mut rt, &e, "consumed", "queued");
@@ -1277,7 +1280,7 @@ pub(super) mod tests {
 
     #[test]
     fn recover_stopped_excludes_live_recalls_and_serializes_competing_claims() {
-        let (_temp, service, e, body) = recovery_fixture("worker");
+        let (_temp, service, e, body) = recovery_fixture("worker", false);
         let mut rt = service.runtime.lock().unwrap();
         let (manual, seq) = admit(&mut rt, &e, "live", "queued");
         let (stopped, other_seq) = admit(&mut rt, &e, "stopped", "queued");
@@ -1320,7 +1323,7 @@ pub(super) mod tests {
     #[test]
     fn recover_stopped_rejects_non_user_failures_missing_output_and_replaced_attempts() {
         for reason in ["no stop", "host", "provider", "lost output", "gap", "replacement", "edit"] {
-            let (_temp, service, e, body) = recovery_fixture("worker");
+            let (_temp, service, e, body) = recovery_fixture("worker", false);
             let mut rt = service.runtime.lock().unwrap();
             admit(&mut rt, &e, "original", "queued");
             if reason != "no stop" {
@@ -1384,7 +1387,7 @@ pub(super) mod tests {
 
     #[test]
     fn recover_stopped_distinguishes_a_merger_from_the_literal_node() {
-        let (_temp, service, node, mut body) = recovery_fixture("merger");
+        let (_temp, service, node, mut body) = recovery_fixture("merger", false);
         let mut rt = service.runtime.lock().unwrap();
         let (live, _) = admit(&mut rt, &node, "node", "queued");
         let merger = Execution { id: Uuid::new_v4().to_string(), ..node.clone() };

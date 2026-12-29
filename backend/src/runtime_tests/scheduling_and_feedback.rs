@@ -85,12 +85,7 @@ fn feedback_scope_does_not_block_a_shared_ancestors_other_branch() {
     let (_temp, _source, mut runtime) = setup(true, graph);
     runtime.approve().unwrap();
     let root = dispatch_with_source(&mut runtime).remove(0);
-    runtime
-        .finish(
-            &root.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
-        )
-        .unwrap();
+    runtime.finish_test_turn(&root, "completed");
     let first = runtime.jobs().unwrap();
     assert_eq!(first.len(), 2);
     assert!(runtime.feedback_source_busy("review"));
@@ -98,12 +93,7 @@ fn feedback_scope_does_not_block_a_shared_ancestors_other_branch() {
         .iter()
         .find(|job| job.execution.node == "fast")
         .unwrap();
-    runtime
-        .finish(
-            &fast.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
-        )
-        .unwrap();
+    runtime.finish_test_turn(fast, "completed");
     assert_eq!(
         runtime
             .jobs()

@@ -7,7 +7,7 @@ use crate::{
         existing_managed_git, expected_managed_git_path, GitBootstrapManager, GitBootstrapStatus,
     },
     paths::{resolve_desktop_user_path, resolve_runtime_paths_with_path},
-    sidecar::{BackendSidecar, SidecarConfig},
+    sidecar::{BackendError, BackendSidecar, SidecarConfig},
 };
 use std::{
     path::{Path, PathBuf},
@@ -19,15 +19,14 @@ use std::{
 };
 use tauri::{Manager, Resource};
 
-const CLOSED: &str = "Pi^n backend has already shut down.";
-type Launch = dyn Fn(&AtomicBool, &OnceLock<GitBootstrapManager>, bool) -> Result<BackendSidecar, String>
+type Launch = dyn Fn(&AtomicBool, &OnceLock<GitBootstrapManager>, bool) -> Result<BackendSidecar, BackendError>
     + Send
     + Sync;
 
 enum Phase {
     Starting,
     Ready(BackendSidecar),
-    Failed(String),
+    Failed(BackendError),
     Stopped,
 }
 
@@ -65,7 +64,11 @@ impl Drop for TerminalShutdownGuard {
 
 impl BackendState {
     fn start(
-        launch: impl Fn(&AtomicBool, &OnceLock<GitBootstrapManager>, bool) -> Result<BackendSidecar, String>
+        launch: impl Fn(
+                &AtomicBool,
+                &OnceLock<GitBootstrapManager>,
+                bool,
+            ) -> Result<BackendSidecar, BackendError>
             + Send
             + Sync
             + 'static,
@@ -82,7 +85,7 @@ impl BackendState {
             .name("pi-n-startup".into())
             .spawn(move || worker.launch(false))
         {
-            state.publish(Err(format!("Cannot start backend worker: {error}")));
+            state.publish(Err(format!("Cannot start backend worker: {error}").into()));
         }
         state
     }
@@ -101,7 +104,7 @@ impl BackendState {
         self.publish(result);
     }
 
-    fn publish(&self, outcome: Result<BackendSidecar, String>) {
+    fn publish(&self, outcome: Result<BackendSidecar, BackendError>) {
         let mut phase = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
         *phase = if self.0.stopping.load(Ordering::Acquire) {
             // Shutdown cannot return to the updater before this child is gone.
@@ -119,17 +122,17 @@ impl BackendState {
         self.0.changed.notify_all();
     }
 
-    pub fn backend_url(&self) -> Result<String, String> {
+    pub fn backend_url(&self) -> Result<String, BackendError> {
         self.resolve(false)
     }
 
     // Called on a blocking worker. A waiter on Starting consumes that
     // attempt, even if it failed; it never chains another retry.
-    pub(crate) fn resolve(&self, mut restart: bool) -> Result<String, String> {
+    pub(crate) fn resolve(&self, mut restart: bool) -> Result<String, BackendError> {
         let mut phase = self.0.phase.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if self.0.stopping.load(Ordering::Acquire) {
-                return Err(CLOSED.into());
+                return Err(BackendError::shutdown());
             }
             match &*phase {
                 Phase::Starting => {
@@ -151,7 +154,7 @@ impl BackendState {
                     self.launch(true);
                     return self.backend_url();
                 }
-                Phase::Stopped => return Err(CLOSED.into()),
+                Phase::Stopped => return Err(BackendError::shutdown()),
             }
         }
     }
@@ -237,7 +240,7 @@ pub(crate) fn setup(
             !cfg!(debug_assertions),
         )?;
         if stopping.load(Ordering::Acquire) {
-            return Err(CLOSED.into());
+            return Err(BackendError::shutdown());
         }
         let manager =
             git.get_or_init(|| GitBootstrapManager::new(data.clone(), config.trusted_git.clone()));
@@ -279,16 +282,16 @@ mod tests {
             if !retry {
                 worker.wait();
             }
-            Err(format!("failure-{n}"))
+            Err(format!("failure-{n}").into())
         });
         gate.wait();
         for _ in 0..3 {
-            assert_eq!(state.backend_url().unwrap_err(), "failure-0");
+            assert_eq!(state.backend_url().unwrap_err().message, "failure-0");
         }
-        assert_eq!(state.resolve(true).unwrap_err(), "failure-1");
+        assert_eq!(state.resolve(true).unwrap_err().message, "failure-1");
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         drop(SidecarShutdownGuard(state.clone()));
-        assert_eq!(state.resolve(true).unwrap_err(), CLOSED);
+        assert_eq!(state.resolve(true).unwrap_err(), BackendError::shutdown());
         state.shutdown();
     }
 
@@ -303,7 +306,7 @@ mod tests {
         let waiter = state.clone();
         let join = std::thread::spawn(move || waiter.backend_url());
         state.shutdown();
-        assert_eq!(join.join().unwrap().unwrap_err(), CLOSED);
+        assert_eq!(join.join().unwrap().unwrap_err(), BackendError::shutdown());
     }
 
     #[test]
@@ -341,10 +344,9 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert!(state
-            .backend_url()
-            .unwrap_err()
-            .contains("exited unexpectedly"));
+        let error = state.backend_url().unwrap_err();
+        assert_eq!(error.kind, crate::sidecar::BackendErrorKind::Closed);
+        assert!(error.message.contains("exited unexpectedly"));
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
         let waiters: Vec<_> = (0..8)
             .map(|_| {
@@ -358,7 +360,7 @@ mod tests {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
         drop(SidecarShutdownGuard(state.clone()));
         assert!(done.exists());
-        assert_eq!(state.resolve(true).unwrap_err(), CLOSED);
+        assert_eq!(state.resolve(true).unwrap_err(), BackendError::shutdown());
     }
 
     #[test]

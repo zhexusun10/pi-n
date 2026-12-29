@@ -66,7 +66,7 @@ test("verified deliveries, claims and withdrawal projections share one event pas
     return Reflect.get(target, key, receiver);
   } });
   const owner = { runId: "run", planningId: "p" };
-  const source = validateSnapshot({ ...emptySnapshot, ...owner, ...runFixture(owner.runId, 260, { activity: ["executionRunning"] }), events,
+  const source = validateSnapshot({ ...emptySnapshot, planType: "graph", approved: true, ...owner, ...runFixture(owner.runId, 260, { activity: ["executionRunning"] }), events,
     executions: [{ ...wireExecution("worker", "task"), status: "running", outputBytes: 0, completedAt: null }] });
   const cards = submitted.map(row => steer("event-3", "rewritten", "worker", { steerRequestId: row.request_id }));
   const read = (snapshot: typeof source) => {
@@ -115,7 +115,7 @@ test("verified deliveries, claims and withdrawal projections share one event pas
 
 test("node groups, bound claims and visible lookups agree on raw and already projected events", () => {
   const events: GraphEvent[] = [
-    { type: "node_messaged", sequence: 1, timestamp: 1, node: "task", request_id: "passive" },
+    { type: "node_messaged", queued: true, sequence: 1, timestamp: 1, node: "task", instruction: "passive", request_id: "passive" },
     { type: "conversation_edited", retained_steer_sequences: [], sequence: 2, timestamp: 1, target: "task", nodes: ["task", "child", "child"] },
     { type: "started", sequence: 3, timestamp: 1, execution: { node: "task", id: "a" }, message_sequences: [1, 2] },
     { type: "merger_started", sequence: 4, timestamp: 1, execution: { node: "task", id: "b" } },
@@ -289,9 +289,9 @@ test("withdrawal can only claim an earlier steer from its own execution", () => 
   const sent = (sequence: number, execution_id: string) => ({
     type: "steered", sequence, execution_id, timestamp: sequence, request_id: String(sequence), instruction: "same",
   });
-  const events = [
+  const events: GraphEvent[] = [
     sent(1, "first"), sent(2, "second"),
-    { type: "node_messaged", sequence: 3, timestamp: 3, node: "task", instruction: "ordinary" },
+    { type: "node_messaged", queued: true, sequence: 3, timestamp: 3, node: "task", instruction: "ordinary" },
     { type: "node_steer_status", sequence: 4, timestamp: 4, execution_id: "first", request_id: "1", status: "withdrawn" },
     sent(5, "first"),
     { type: "node_steer_status", sequence: 6, timestamp: 6, execution_id: "second", request_id: "5", status: "withdrawn" },

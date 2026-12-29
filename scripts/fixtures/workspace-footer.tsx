@@ -100,22 +100,25 @@ function WorkspaceFooterFixture() {
   }
   const hasSessionData = hasSessionUsage || Object.keys(sessionContext).length > 0;
   const state: LocalSnapshot = { ...emptySnapshot, runId: hasRunId ? "footer-run" : "pending-footer-run", config,
-    phase: runPhase ?? (hasNode ? "running" : "draft"), approved: hasNode,
+    phase: runPhase ?? (hasNode ? "running" : ""), ...(graph && { approved: hasNode }),
     // Keep an explicit null from the footer audit so "unknown" stays unknown.
     runMetrics: runMetrics === undefined
       ? (hasSessionData ? { ...emptyRunMetrics(), sessionUsage, sessionContext } : undefined)
       : runMetrics === null ? null : { ...runMetrics, sessionUsage, sessionContext },
     planType: graph ? "graph" : "serial",
     originalGoal: "Initial task", graph: { nodes: hasNode ? [{ id: "task", task: "Initial task" }] : [], edges: [] },
-    nodes: hasNode ? { task: { status, revision: 1, head: null, instruction: "", error: null } } : {},
+    nodes: hasNode ? { task: { status, revision: 1, head: null, instruction: "", error: null,
+      ...(pending && status === "dirty" && { pendingWork: "dispatch" }),
+    } } : {},
     executions: merger ? [] : executions,
     mergers,
     publication,
-    planning: plannerTurns.at(-1),
-    events: plannerTurns.map((planning, index) => ({ type: "planner_workspace_selected", sequence: index + 1, timestamp: index + 1, planning })),
+    ...(graph && { planning: plannerTurns.at(-1) }),
+    events: graph ? plannerTurns.map((planning, index) => ({ type: "planner_workspace_selected", sequence: index + 1, timestamp: index + 1, planning }))
+      : hasRunId ? [{ type: "direct_opened", sequence: 1, timestamp: 1 }] : [],
     ...batchSnapshot,
   };
-  audit.confirmRun = () => setHasRunId(true);
+  audit.confirmRun = () => { setHasRunId(true); setHasNode(true); setPlanning(false); };
   audit.createNode = () => { setHasNode(true); setPlanning(false); };
   audit.send = () => {
     setMessages(previous => [...previous, { id: `follow-up-${previous.length}`, role: "user", text: "Follow-up task", node: "task", runId: "footer-run", pendingExecution: true }]);
@@ -151,9 +154,9 @@ function WorkspaceFooterFixture() {
     <GraphWorkbench {...workbenchDefaults} state={state} activity={activity} routeType={graph ? "graph" : "serial"}
       selected={mode === "merger" ? publicationMergerCardId : mode === "node-merger" ? "merger:task" : graph && !planner ? "task" : ""}
       selectedMergerId={mergerId} setSelectedMergerId={setMergerId}
-      effectiveMessages={messages} isPlanning={planning}
+      effectiveMessages={messages} isPlanning={graph && planning}
       config={config}
-      active={status !== "completed"} locked={false} pendingRequest={pending} publishing={false} publicationFailed={false}
+      locked={false} pendingRequest={pending}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div>;
 }

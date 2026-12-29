@@ -87,7 +87,7 @@ fn workspace_deletion_rejected_new_plan_has_no_recoverable_attempt() {
     let gate = app_context(&service).unwrap().binding_gate(&repo).unwrap();
     let removing = gate.write().unwrap();
     let err = plan_opening(
-        &serde_json::json!({ "goal": "rejected", "config": config.clone(), "mode": "serial" }),
+        &serde_json::json!({ "goal": "rejected", "config": config.clone(), "mode": "graph" }),
         &child,
     )
     .unwrap_err();
@@ -124,7 +124,7 @@ fn workspace_deletion_prepared_files_without_planning_started_are_not_imported()
     )
     .unwrap();
     let error = plan_opening(
-        &serde_json::json!({ "goal": "unpublished", "config": config, "mode": "serial" }),
+        &serde_json::json!({ "goal": "unpublished", "config": config, "mode": "graph" }),
         &child,
     )
     .unwrap_err();

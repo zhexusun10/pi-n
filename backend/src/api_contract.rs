@@ -47,6 +47,7 @@ errors! {
     InvalidRequest => (400, false),
     ProtocolMismatch => (415, false),
     InternalError => (500, false),
+    DirectNotAdmitted => (500, false),
     PlanningNotAdmitted => (500, false),
     UnknownCommand => (400, false),
     OperationInProgress => (409, true),
@@ -381,8 +382,8 @@ controls! {
     SteerPlanner => (planningId, requestId, instruction; images, literalSlash, streamingBehavior),
     InterruptSteer => (node, executionId, requestId, instruction; images, literalSlash, streamingBehavior),
     InterruptSteerPlanner => (planningId, requestId, instruction; images, literalSlash, streamingBehavior),
-    MessageNode => (node, instruction; images),
-    Intervene => (node, requestId, instruction; executionId, images, literalSlash, streamingBehavior, commandInstance),
+    Intervene => (node, requestId, instruction; branchSequence, images, literalSlash, streamingBehavior, commandInstance)
+        | (node, requestId, instruction, executionId; images, literalSlash, streamingBehavior, commandInstance),
     ContinueMerger => (node, executionId, requestId, instruction; images, literalSlash, streamingBehavior),
 }
 
@@ -413,6 +414,9 @@ pub struct ControlRequest {
     pub action: ControlAction,
     #[ts(optional)]
     pub command_instance: Option<String>,
+    // Observation before attachments or an unlocked saved-session handshake.
+    #[ts(type = "number", optional)]
+    pub branch_sequence: Option<i64>,
     // Approval and rejection target the reviewed proposal (approvalSequence).
     #[ts(type = "number", optional)]
     pub draft_sequence: Option<i64>,
@@ -463,6 +467,40 @@ pub(crate) struct WorkbenchTurn {
     pub opening_ticket: Option<String>,
 }
 
+// The workbench can hold global defaults. Project the request before any
+// validation, Home reservation or creation step can consult Compile settings.
+fn direct_input_config<'de, D: serde::Deserializer<'de>>(d: D) -> Result<crate::model::DirectConfig, D::Error> {
+    let config = crate::model::Config::deserialize(d)?;
+    if config.environment.is_some() {
+        return Err(serde::de::Error::custom("Managed environments require Compile mode"));
+    }
+    if config.role_models.keys().any(|role| !crate::model::ModelRole::accepts(role)) {
+        return Err(serde::de::Error::custom("Unknown model role"));
+    }
+    Ok(config.into())
+}
+
+/// A Direct opening never carries a Planner selector. A Home ticket belongs
+/// to the selected Home and cannot be submitted without its binding.
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct DirectRequest {
+    pub goal: String,
+    #[serde(deserialize_with = "direct_input_config")]
+    #[ts(type = "DirectConfig")]
+    pub config: crate::model::DirectConfig,
+    #[ts(optional, type = "ImageAttachment[]")]
+    pub images: Option<Vec<crate::model::ImageAttachment>>,
+    #[ts(optional)]
+    pub literal_slash: Option<bool>,
+    #[ts(optional)]
+    pub workbench_session_id: Option<String>,
+    #[ts(optional)]
+    pub session_binding: Option<String>,
+    #[ts(optional)]
+    pub opening_ticket: Option<String>,
+}
+
 /// The two Planner entry points share this payload. The server converts
 /// selectors into one exclusive destination before looking up any Run.
 #[derive(Deserialize, TS)]
@@ -471,7 +509,7 @@ pub(crate) struct PlannerRequest {
     pub goal: String,
     #[ts(type = "Config")]
     pub config: crate::model::Config,
-    #[ts(optional, type = "\"serial\" | \"graph\"")]
+    #[ts(optional, type = "\"graph\"")]
     pub mode: Option<String>,
     #[ts(optional, type = "ImageAttachment[]")]
     pub images: Option<Vec<crate::model::ImageAttachment>>,
@@ -676,6 +714,11 @@ pub(crate) fn declarations() -> impl IntoIterator<Item = String> {
         crate::model::RoleModelConfig::decl(),
         crate::model::RunModelConfig::decl(),
         crate::model::Config::decl(),
+        crate::model::DirectConfig::decl(),
+        crate::snapshot_view::workbench::WorkbenchView::decl(),
+        crate::snapshot_view::workbench::ComposerMode::decl(),
+        crate::snapshot_view::workbench::Intervention::decl(),
+        crate::snapshot_view::workbench::PendingWork::decl(),
         crate::snapshot_view::ExecutionMetadata::<'static>::decl(),
         crate::model::RunActivityFacts::decl(),
         crate::capabilities::CapabilityReason::decl(),
@@ -706,6 +749,7 @@ pub(crate) fn declarations() -> impl IntoIterator<Item = String> {
         WorkspaceTarget::decl(),
         BranchEdit::decl(),
         WorkbenchSessionRef::decl(),
+        DirectRequest::decl(),
         PlannerRequest::decl(),
         SessionComponent::decl(),
         HomeDisplay::decl(),

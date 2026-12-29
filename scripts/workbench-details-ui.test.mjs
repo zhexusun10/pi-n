@@ -193,12 +193,12 @@ test("follow-up send and completion keep the bottom session-details bar free of 
     output: assistant(longReply), outputBytes: Buffer.byteLength(assistant(longReply)) };
   let version = 1;
   let current = {
-    ...empty, ...runFixture("serial-followup-jitter", 3, { turnOutcome: completed(3) }), config, planType: "serial", phase: "completed", approved: true,
+    ...empty, ...runFixture("serial-followup-jitter", 3, { turnOutcome: completed(3) }), config, planType: "serial", phase: "completed",
     originalGoal: "First message", graph: { nodes: [{ id: "task", task: "First message" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1, instruction: "", error: null, pendingMessages: [] } },
     executions: [exec1],
     events: [
-      { type: "routed", sequence: 1, plan_type: "serial", timestamp: 1 },
+      { type: "direct_opened", sequence: 1, timestamp: 1 },
       { type: "started", sequence: 2, execution: exec1, timestamp: 1 },
       { type: "finished", sequence: 3, execution_id: "exec-1", timestamp: 2 },
     ],
@@ -246,12 +246,13 @@ test("follow-up send and completion keep the bottom session-details bar free of 
         case "provider_auth": result = { providers: [{ id: "test", name: "Test", configured: true, methods: [] }], models: [], warning: null }; break;
         case "control": {
           if (body.action === "intervene") {
+            assert.equal(body.branchSequence, current.eventCursor);
             const turnNum = current.executions.length + 1;
             const seq = current.eventCursor + 1;
             version += 1;
             current = {
               ...current, ...runFixture(current.runId, seq, { active: true, live: true }), phase: "followup",
-              nodes: { task: { status: "dirty", revision: turnNum, instruction: body.instruction, error: null, pendingMessages: [{ sequence: seq, instruction: body.instruction }] } },
+              nodes: { task: { status: "dirty", pendingWork: "dispatch", revision: turnNum, instruction: body.instruction, error: null, pendingMessages: [{ sequence: seq, instruction: body.instruction }] } },
               events: [...current.events, { type: "invalidated", sequence: seq, nodes: ["task"], target: "task", instruction: body.instruction, images: body.images, human: true, request_id: body.requestId, timestamp: Date.now() }],
             };
             result = current;
@@ -530,11 +531,11 @@ test("working indicator and footer controls follow the message stream bottom ins
       output, outputBytes: Buffer.byteLength(output),
     };
     return {
-      ...runFixture(runId, 1, running ? workerActivity : {}), config, planType: "serial", phase: running ? "running" : "completed", approved: true, paused: false,
+      ...runFixture(runId, 2, running ? workerActivity : {}), config, planType: "serial", phase: running ? "running" : "completed", paused: false,
       originalGoal: `Goal ${runId}`, graph: { nodes: [{ id: "task", task: `Goal ${runId}` }], edges: [] },
       nodes: { task: { status: running ? "running" : "completed", revision: 1, instruction: "", error: null, pendingMessages: [] } },
       plan: null, executions: [exec],
-      events: [{ type: "started", sequence: 1, execution: exec, timestamp: Date.now() - 10_000 }],
+      events: [{ type: "started", sequence: 2, execution: exec, timestamp: Date.now() - 10_000 }],
       base: "h0", feedbackCounts: {},
     };
   };

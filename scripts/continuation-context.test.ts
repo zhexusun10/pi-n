@@ -13,22 +13,30 @@ const toolCall = { role: 'assistant', stopReason: 'toolUse', timestamp: 42, cont
 const toolResult = { role: 'toolResult', toolCallId: 'call-1', content: [{ type: 'text', text: 'done' }] };
 const final = { role: 'assistant', stopReason: 'stop', content: 'finished' };
 
-function project(messages: unknown[], continuation = true, sessionManager?: HostSessionManager) {
+function project(messages: unknown[], continuation = true, sessionManager?: HostSessionManager,
+  mode = continuation && !sessionManager ? 'merger' : 'node') {
   const previousMode = process.env.PI_N_MODE;
   const previousContinuation = process.env.PI_N_CONTINUE_INTERRUPTED;
   const previousKind = process.env.PI_N_EXECUTION_KIND;
   try {
-    process.env.PI_N_MODE = continuation && !sessionManager ? 'merger' : 'node';
+    process.env.PI_N_MODE = mode;
     process.env.PI_N_CONTINUE_INTERRUPTED = continuation ? 'true' : 'false';
     delete process.env.PI_N_EXECUTION_KIND;
-    const hooks = new Map<string, (event: any) => any>();
-    const starts: ((event: any, ctx: any) => void)[] = [];
+    // Pi chains every handler in registration order. Receipt filtering and
+    // interrupted-turn repair are independent projections of the same input.
+    const hooks = new Map<string, Array<(event: any, ctx?: any) => any>>();
     workspacePolicy({ registerTool() {}, getAllTools: () => [], on(name: string, handler: (event: any, ctx?: any) => any) {
-      if (name === 'session_start') starts.push(handler);
-      else hooks.set(name, handler);
-    } } as any);
-    if (sessionManager) for (const start of starts) start({ reason: 'startup' }, { sessionManager });
-    return hooks.get('context')!({ messages }).messages;
+      hooks.set(name, [...(hooks.get(name) ?? []), handler]);
+    }, sendMessage() { assert.fail('context projection must not send messages'); } } as any);
+    if (mode === 'planner') assert.equal(hooks.has('input'), false);
+    if (sessionManager) {
+      for (const start of hooks.get('session_start') ?? []) start({ reason: 'startup' }, { sessionManager });
+    }
+    let projected: any[] = messages;
+    for (const context of hooks.get('context') ?? []) {
+      projected = context({ type: 'context', messages: projected })?.messages ?? projected;
+    }
+    return projected;
   } finally {
     for (const [key, value] of Object.entries({ PI_N_MODE: previousMode,
       PI_N_CONTINUE_INTERRUPTED: previousContinuation, PI_N_EXECUTION_KIND: previousKind })) {
@@ -139,26 +147,10 @@ test('cold context distinguishes lost and stopped jobs on the active branch with
 });
 
 test('Planner continuation repairs context without interpreting user text as a control', () => {
-  const oldMode = process.env.PI_N_MODE;
-  const oldContinuation = process.env.PI_N_CONTINUE_INTERRUPTED;
-  try {
-    process.env.PI_N_MODE = 'planner';
-    process.env.PI_N_CONTINUE_INTERRUPTED = 'true';
-    const hooks = new Map<string, Array<(event: any) => any>>();
-    const sent: any[] = [];
-    workspacePolicy({ registerTool() {}, on(name: string, handler: (event: any) => any) {
-      hooks.set(name, [...(hooks.get(name) ?? []), handler]);
-    }, sendMessage(...args: any[]) { sent.push(args); } } as any);
-    assert.equal(hooks.has('input'), false);
-    assert.equal(sent.length, 0);
-    let messages: any[] = [{ role: 'user', content: 'goal', piNPlannerSteerId: '00000000-0000-0000-0000-000000000000' }, toolCall, marker];
-    for (const context of hooks.get('context') ?? []) messages = context({ messages })?.messages ?? messages;
-    assert.deepEqual(messages, [{ role: 'user', content: 'goal' }, toolCall],
-      'the original tool call is retained and the private marker is absent');
-  } finally {
-    if (oldMode === undefined) delete process.env.PI_N_MODE; else process.env.PI_N_MODE = oldMode;
-    if (oldContinuation === undefined) delete process.env.PI_N_CONTINUE_INTERRUPTED; else process.env.PI_N_CONTINUE_INTERRUPTED = oldContinuation;
-  }
+  const goal = { role: 'user', content: 'goal', piNPlannerSteerId: '00000000-0000-0000-0000-000000000000' };
+  const messages = project([goal, toolCall, marker], true, undefined, 'planner');
+  assert.deepEqual(messages, [{ role: 'user', content: 'goal' }, toolCall],
+    'the original tool call is retained and the private marker is absent');
 });
 
 test('feedback delivery identity stays in history but not model context after image normalization', () => {

@@ -190,6 +190,15 @@ function resolvePiSourcePath(piRoot, replacement) {
   return undefined;
 }
 
+// Keep the pinned SDK pristine. Only the native text limiters use this
+// binding; the adapter delegates to the original output writer.
+export function piOutputBinding(installationRoot = root) {
+  const consumers = new Set(["codemode/execute.ts", "mcp/tools.ts"].map(name =>
+    pathToFileURL(join(installationRoot, "pi/packages/coding-agent/src/extensions", name)).href));
+  const url = pathToFileURL(join(installationRoot, "engine/pi-output-compat.ts")).href;
+  return (specifier, parent) => specifier === "../../utils/output-files.ts" && consumers.has(parent) ? url : undefined;
+}
+
 let activeResolverState = null;
 
 // Register the Pi workspace source resolver. Its alias cache is in-memory only.
@@ -228,6 +237,7 @@ export function installPiRuntimeResolver({ installationRoot = root } = {}) {
     piRoot,
     aliases,
     aliasCache: new Map(),
+    outputBinding: piOutputBinding(installationRoot),
     piOutputWriter: pathToFileURL(join(piRoot, "packages/coding-agent/src/utils/output-files.ts")).href,
     bashOutputPath: pathToFileURL(join(installationRoot, "engine/bash-output-path.mjs")).href,
   };
@@ -238,6 +248,8 @@ export function installPiRuntimeResolver({ installationRoot = root } = {}) {
     resolve(specifier, context, nextResolve) {
       const current = activeResolverState;
       if (!current) return nextResolve(specifier, context);
+      const output = current.outputBinding(specifier, context.parentURL);
+      if (output) return { url: output, shortCircuit: true };
       if (specifier === "node:path" && context.parentURL === current.piOutputWriter) {
         return { url: current.bashOutputPath, shortCircuit: true };
       }

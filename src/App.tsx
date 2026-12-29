@@ -14,7 +14,7 @@ import { fileApi } from "./services/backend/files";
 import { graphApi } from "./services/backend/graph";
 import { plannerApi } from "./services/backend/planner";
 import { providerAuth } from "./services/providerAuth";
-import { ComposerModels } from "./services/composerCommands";
+import { ComposerModels } from "./features/conversation/composerModels";
 import { useWorkbenchSession, WorkbenchSessionContext } from "./hooks/useWorkbenchSession";
 import { landingDraftKey } from "./services/landingDraft";
 import { applyAccentColor, useAccentColor, useCompileModeHidden, useCustomAccentHex, useCustomAccentSecondaryHex, useCustomLandingBackground, useLandingBackground } from "./services/displayPreferences";
@@ -29,7 +29,9 @@ import { TerminalDockBoundary } from "./components/terminal/TerminalDockBoundary
 import { WorkspaceTerminalContext } from "./hooks/useWorkspaceTerminals";
 import { useAppUpdater } from "./hooks/useAppUpdater";
 import { useSnapshotState } from "./hooks/useSnapshotState";
-import { usePlannerLifecycle } from "./hooks/usePlannerLifecycle";
+import { createRunStarts } from "./features/conversation/application/runStarts";
+import { useRunInterrupt } from "./features/conversation/useRunInterrupt";
+import { useConversationOpening } from "./hooks/useConversationOpening";
 import { useStableCallback } from "./hooks/useStableCallback";
 import { useWorkspaceRunIndex } from "./hooks/useWorkspaceRunIndex";
 import { useWorkbenchLoading } from "./hooks/useWorkbenchLoading";
@@ -110,11 +112,13 @@ export default function App() {
   const closeDialogs = () => { setModal(null); setConfirmModal(null); };
 
   const [isInitialViewReady, setIsInitialViewReady] = useState(false);
+  const [starts] = useState(createRunStarts);
   const planner = usePlannerSession(state, {
-    ...runs, conversation: conversationApi, plannerQueries: runQueries, busy, setError, foregroundGeneration,
+    ...runs, starts, plannerQueries: runQueries, busy, setError,
   }, isInitialViewReady);
   const { isPlanning, backendPlanning, recoveredPlanning, failedPlanning, routeType, isAgentWorking } = planner;
-  const receipts = useRunReceipts(runs, foreground, conversationApi, planner.hasAttachedRequest);
+  const interruptRun = useRunInterrupt(state, starts, snapshots, conversationApi, foreground, planner);
+  const receipts = useRunReceipts(runs, foreground, conversationApi, starts.hasAttachedRequest);
   const { retryResume, publishRunReceipt } = receipts;
   const session = useConversationSession(state, { ...runs, foreground, closeDialogs }, planner, dataPath);
   const { isSidebarReady, supportsAmbientHooks, desktopBackend, retryDesktopBackend, hostPreflight,
@@ -149,8 +153,8 @@ export default function App() {
   const compileError = directOnly ? t("系统桌面仅支持 Direct 模式。要使用 Compile，请选择具体的项目文件夹。") : undefined;
   const home = useWorkbenchSession(session.workbenchRefs, config, envOverrides, planner.planMode,
     isLandingView && isBootstrapReady && !repositoryBlocked);
-  const { startPlanGoal, handlePlanGoal, continuePlanner, opening } = usePlannerLifecycle({
-    home, onHomeSelection: preloadWorkbench,
+  const { startPlanGoal, startDirect, openConversation, continuePlanner, opening, cancelSelection } = useConversationOpening({
+    home, starts, conversation: conversationApi, onHomeSelection: preloadWorkbench,
     ...runs, state, foreground, planner, session, isBootstrapReady, envOverrides, repositoryStatus,
     compileError, setModal, publishRunReceipt, snapshotForRun: runQueries.snapshotForRun,
     planning: plannerApi, getCatalog: providerAuth.getCachedCatalog,
@@ -168,16 +172,16 @@ export default function App() {
     : inherited ? { runId: state.runId, inherited } : null,
     [state.planType, state.runId, inherited, conversation.branchRun, hideCompileMode]);
   const graph = useGraphActions(state, planner, session.composerDrafts, {
-    config, snapshots, index, foreground, repository, receipts, setModal, commands: graphApi, conversation: conversationApi,
+    config, snapshots, index, foreground, repository, receipts, setModal, commands: graphApi, conversation: conversationApi, interruptRun,
     dialog: modal === "editor" || modal === "approval" ? modal : null,
   });
   const messages = useMessageActions(state, {
     ...runs, foreground, repository, receipts, conversation: conversationApi,
-  }, planner, session, startPlanGoal, isBootstrapReady);
+  }, planner, session, startPlanGoal, startDirect, isBootstrapReady);
   const { retryPlannerReplacement } = messages;
-  const authorHook = useAmbientHookAuthor(state, setError, routeType, startPlanGoal, messages.send);
-  const plan = useStableCallback(async (val: string, options?: Parameters<typeof handlePlanGoal>[1]) =>
-    (await handlePlanGoal(val, options)) !== false);
+  const authorHook = useAmbientHookAuthor(state, setError, routeType, startDirect, messages.send);
+  const plan = useStableCallback(async (val: string, options?: Parameters<typeof openConversation>[1]) =>
+    (await openConversation(val, options)) !== false);
   const openEditor = useStableCallback(() => setModal("editor"));
   const { openApproval } = graph;
   const openFile = useStableCallback(async (request: OpenWorkspaceFileRequest | LocalFileRequest) => {
@@ -442,7 +446,7 @@ export default function App() {
                   planMode={planner.planMode}
                   onPlanModeChange={planner.setPlanMode}
                   isWorking={!waitingForConversation && isAgentWorking}
-                  onInterrupt={planner.handleInterrupt}
+                  onInterrupt={interruptRun}
                   repository={config?.repository}
                   draftStore={session.landingComposerDraftsRef.current}
                   draftKey={landingDraftKey(config?.repository)}
@@ -481,14 +485,14 @@ export default function App() {
                     onSwitchMessageVersion={messages.switchVersion}
                     revertedPlannerSteerIds={session.revertedPlannerSteers}
                     onWithdrawMessages={messages.withdrawMessages}
-                    onInterrupt={opening ? undefined : graph.interrupt}
-                    isPlanning={!!opening || planner.plannerRunning}
+                    onInterrupt={opening ? cancelSelection : graph.interrupt}
+                    isPlanning={opening ? opening.state.planType === "graph" : routeType !== "serial" && planner.plannerRunning}
                     streamingPlanner={isPlanning}
                     stream={planner.stream}
                     recoveredPlanning={recoveredPlanning}
                     onSendMessage={messages.send}
                     onContinuePlanner={continuePlanner}
-                    retryDirectApproval={graph.retryDirectApproval}
+                    onNewDirect={conversation.restartDirect}
                     onRequestConfirmation={setConfirmModal}
                     onControl={graph.control}
                     onUpdateUnstartedNodeTask={graph.updateUnstartedNodeTask}
@@ -498,11 +502,8 @@ export default function App() {
                     onOpenFile={openFile}
                     localReview={localReview}
                     config={config}
-                    active={planner.active}
                     locked={!!opening || locked}
                     pendingRequest={busy}
-                    publishing={planner.publishing}
-                    publicationFailed={planner.publicationFailed}
                   />
                   </ConversationBranches.Provider>
                 </div>
@@ -538,7 +539,7 @@ export default function App() {
           <ModalHost
             modal={modal} setModal={setModal} confirmModal={confirmModal} setConfirmModal={setConfirmModal}
             index={index} config={config} busy={busy} repositoryBlocked={repositoryBlocked} setError={setError}
-            snapshots={snapshots} currentRunId={state.runId} dataPath={dataPath} envOverrides={envOverrides}
+            snapshots={snapshots} currentRunId={state.runId} currentRunMode={state.planType} dataPath={dataPath} envOverrides={envOverrides}
             previousDataPath={settings.previousDataPath} onDismissDataNotice={settings.dismissDataNotice}
             focusUpdate={settingsActions.settingsFocus === "updates"} onCloseSettings={settingsActions.closeSettings}
             onSaveConfig={saveConfig} onSaveGraph={saveGraph} onApprove={approve}

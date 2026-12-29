@@ -44,24 +44,13 @@ impl Runtime {
         }
         let config = self.state.config.as_ref().ok_or("No graph")?;
         let repository = resolve_repository(&self.root, config)?;
-        if !self.is_serial() {
-            workspace::validate_compile_workspace(&repository)?;
-        }
+        workspace::validate_compile_workspace(&repository)?;
         let mut events = Vec::new();
-        let managed = if self.state.environment_policy.as_deref() == Some("automatic-pending") {
-            let (environment, reason) = if self.batch_workspaces() {
-                (None, "Native environments are selected at dispatch".into())
-            } else {
-                crate::environment_automatic::resolve(&repository, self.is_serial())?
-            };
-            let managed = environment.is_some();
-            events.push(EventKind::EnvironmentPolicyResolved { environment, reason });
-            managed
-        } else {
-            config.environment.is_some()
-        };
-        if self.is_serial() && managed {
-            return Err("Managed environments require explicit Graph mode; Planner/Serial keep native source semantics".into());
+        if self.state.environment_policy.as_deref() == Some("automatic-pending") {
+            events.push(EventKind::EnvironmentPolicyResolved {
+                environment: None,
+                reason: "Native environments are selected at dispatch".into(),
+            });
         }
         workspace::validate_binding(&repository)?;
         // Neither automatic policy selection nor approval can stand alone if
@@ -181,7 +170,7 @@ impl Runtime {
             return Err("Node has already started; reload before editing its task".into());
         }
         let task = task.trim();
-        self.state.graph.validate_task(node, task, self.state.plan_type.as_deref())?;
+        self.state.graph.validate_task(node, task, self.state.plan_type())?;
         if current.task == task {
             return Ok(Vec::new());
         }
@@ -201,7 +190,7 @@ impl Runtime {
     }
 
     pub(crate) fn retire_after_manual_node(&self) {
-        if self.state.approved && !self.active() {
+        if self.state.approved() && !self.active() {
             let _ = self.retire_idle_workspace_slots();
         }
     }
@@ -265,7 +254,7 @@ impl Runtime {
         if self.revision_writers(&delta.affected).next().is_some() {
             return Err("Pause or wait for affected running nodes before adding this node".into());
         }
-        if !self.state.approved {
+        if !self.state.approved() {
             if self.state.executions.is_empty() {
                 return self
                     .draft_event(graph, self.state.config.clone().ok_or("Missing config")?);
@@ -340,7 +329,7 @@ impl Runtime {
                 .filter(|(_, node)| node.status == "completed")
                 .map(|(name, _)| name.clone())
                 .collect(),
-            approved: self.state.approved,
+            approved: self.state.approved(),
         }
     }
 
@@ -348,7 +337,7 @@ impl Runtime {
     /// Only read_graph distinguishes finished private work from delivered results.
     pub(crate) fn planner_node_statuses(&self, candidate: &Graph) -> BTreeMap<String, String> {
         let affected = if self.state.graph != *candidate
-            && (self.state.approved || !self.state.executions.is_empty())
+            && (self.state.approved() || !self.state.executions.is_empty())
         {
             self.revision_affected(candidate)
         } else {
@@ -571,7 +560,10 @@ impl Runtime {
         // The event only records the conversation selection and never rewrites
         // results, publication evidence, or already-executed nodes, so it is
         // safe in every phase.
-        let settings = RunModelConfig::from_config(config);
+        let mut settings = RunModelConfig::from_config(config);
+        if self.state.is_direct() {
+            settings.role_models.retain(|role, _| role == "nodeAgent");
+        }
         let previous = self
             .state
             .model_config

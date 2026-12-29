@@ -4,7 +4,7 @@ import { projectSerialTurns, type ProjectionInput } from "../../../features/work
 import { indexConversationBranch } from "../../../services/conversationBranch";
 import { shouldDeferOlderExecutions } from "../../../services/transcriptPaging";
 import { resolveExecutionModelAndThinking, resolveRetryModelAndThinking } from "../../../modelConfig";
-import { hasPendingNodeInput, isNodeWorking, nodeDependenciesCompleted } from "../../../lib/nodeWorking";
+import { isNodeWorking } from "../../../lib/nodeWorking";
 import { useExecutionSession } from "./useExecutionSession";
 
 interface SerialConversationOptions extends ProjectionInput {
@@ -15,7 +15,6 @@ interface SerialConversationOptions extends ProjectionInput {
   envOverrides?: Record<string, string>;
   pendingRequest: boolean;
   isPlanning: boolean;
-  retryDirectApproval?: () => Promise<boolean>;
 }
 
 export function useSerialConversation(options: SerialConversationOptions) {
@@ -43,21 +42,16 @@ export function useSerialConversation(options: SerialConversationOptions) {
     [routeType, serialNode, effectiveMessages, serialExecutions, state.originalGoal, state.runId, branch]);
   const last = serialTurns.at(-1);
   const waiting = last && !last.executions.length && !last.userMessage.executionId ? last.userMessage : undefined;
-  const dependenciesReady = !serialNode || nodeDependenciesCompleted(state.graph, state.nodes, serialNode.id);
   // The foreground lock also covers unrelated operations such as deleting a
   // sidebar entry. Only an unacknowledged local send starts a new Direct turn.
   const submitting = pendingRequest && !!waiting?.steerRequestId &&
     !index.byNode.get(serialNode?.id ?? "")?.some(event => event.request_id === waiting.steerRequestId);
-  const isSerialWorking = isNodeWorking(serialNodeState?.status, serialExecution, submitting, waiting,
-    state.paused, dependenciesReady, hasPendingNodeInput(serialNodeState));
-  // Continue can also be waiting for dispatch, with an older attempt visible.
-  const awaitingStart = !state.paused && ((!serialExecution && state.phase === "awaiting_approval" && !options.retryDirectApproval) ||
-    (state.approved && state.phase === "running" &&
-      (serialNodeState?.status === "waiting" || serialNodeState?.status === "dirty")));
+  const opening = routeType === "serial" && state.runId.startsWith("pending-");
+  const isSerialWorking = opening || isNodeWorking(serialNodeState, serialExecution, submitting, waiting);
   return {
     serialNode, serialNodeState, serialExecutions, serialExecution, serialTurns, deferOlderSerialExecutions,
     serialSession, serialUsage, serialContext, showSerialTokenUsage, serialModelInfo, serialRetryModelInfo,
-    isSerialExecution: !!serialNode, retryDirectApproval: options.retryDirectApproval,
-    isMainViewWorking: isPlanning || (routeType === "serial" && (awaitingStart || isSerialWorking)),
+    isSerialExecution: !!serialNode,
+    isMainViewWorking: isPlanning || (routeType === "serial" && isSerialWorking),
   };
 }

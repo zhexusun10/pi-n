@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { BROWSER_API_MEDIA_TYPE } from "../../src/services/apiContract.generated.ts";
 import { fixtureDeliveries } from "./delivery.ts";
 import { executionFixture } from "./execution.ts";
-import { fixtureConfig } from "./run-snapshot.ts";
+import { fixtureConfig, fixtureDirectConfig } from "./run-snapshot.ts";
 
 export const fixtureEpoch = "12345678-1234-4234-8234-123456789abc";
 
@@ -18,27 +18,55 @@ export const missingRun = { status: 404, json: {
 const executionRow = row => executionFixture({ ...row, completedAt: row.completedAt ?? null });
 const summary = plan => plan && { roles: {}, totalPlanningDuration: 0, modelDuration: 0, ...plan };
 
+function runSettings(snapshot) {
+  const { config, modelConfig } = snapshot;
+  if (snapshot.planType !== "serial") return { config: config ? fixtureConfig(config) : null };
+  const node = modelConfig?.roleModels?.nodeAgent;
+  return {
+    config: config ? fixtureDirectConfig(config) : null,
+    ...(modelConfig && { modelConfig: {
+      model: modelConfig.model, thinkingLevel: modelConfig.thinkingLevel, ...(node && { roleModels: { nodeAgent: node } }),
+    } }),
+  };
+}
+
 // Only expand display shorthand in opted-in Run/Home fixtures. Never supply
 // an owner, cursor, capabilities, outcome or activity from a route or row.
 // Invalid wire tests can send their raw JSON directly.
 export function fixtureSnapshot(snapshot) {
   if (!snapshot || !Object.hasOwn(snapshot, "eventCursor")) return snapshot;
   const { graph, nodes, executions, mergers, planning } = snapshot;
-  const events = snapshot.events ?? [];
+  const direct = snapshot.planType === "serial";
+  const events = [...(snapshot.events ?? [])];
+  if (direct && (!events.length || events[0].sequence > 1)) {
+    events.unshift({ type: "direct_opened", sequence: 1, timestamp: 1 });
+  }
   const hasInputs = !snapshot.deliveryFacts && events.some(e => e.type === "steered" || e.type === "planner_steer_submitted");
   const stopped = new Set(events.flatMap(e => e.execution_ids ?? []));
+  const project = merger => row => executionRow({
+    ...(merger && { composer: row.status === "completed" ? "read_only" : row.status === "failed" ? "continue" : "blocked" }),
+    ...(row.status === "running" && { composer: stopped.has(row.id) ? "blocked" : "steer" }),
+    ...row,
+  });
   const owners = [...(executions ?? []), ...(mergers ?? [])].filter(e => e.status === "running" && !stopped.has(e.id)).map(e => e.id);
   if (planning?.status === "running") owners.push(planning.planningId);
   return {
     ...(hasInputs && { deliveryFacts: fixtureDeliveries(events, owners) }),
-    base: "", feedbackCounts: {}, plan: null, approved: false, paused: false, originalGoal: "",
-    ...snapshot,
-    config: snapshot.config ? fixtureConfig(snapshot.config) : null,
+    base: "", feedbackCounts: {}, plan: null, paused: false, originalGoal: "",
+    ...(snapshot.runId && !direct && { planType: "graph", approved: false }),
+    ...snapshot, events,
+    ...(direct && { workbench: {
+      directRecovery: { action: "none", reason: "unavailable", recoverySequence: snapshot.eventCursor },
+      ...snapshot.workbench,
+    } }),
+    ...runSettings(snapshot),
     graph: { ...graph, edges: graph.edges.map(edge => ({ feedback: false, ...edge })) },
     nodes: Object.fromEntries(Object.entries(nodes).map(([name, node]) => [name, {
-      canResume: false, head: null, revision: 1, instruction: "", error: null, ...node,
+      canResume: false, head: null, revision: 1, instruction: "", error: null,
+      ...(node.status !== "running" && { intervention: !snapshot.paused && ["completed", "failed"].includes(node.status) ? "start" : "passive" }),
+      ...node,
     }])),
-    executions: executions.map(executionRow), mergers: mergers?.map(executionRow),
+    executions: executions.map(project(false)), mergers: mergers?.map(project(true)),
     planning: summary(planning),
   };
 }
@@ -53,9 +81,9 @@ export function fixturePoll(body, snapshot, version = "fixed") {
 }
 
 export function fixtureTrace(snapshot) {
-  const { capabilities, eventCursor, activityFacts, canResume, canContinuePlanner,
+  const { capabilities, workbench, eventCursor, activityFacts, canResume, canContinuePlanner,
     turnOutcome, approvalSequence, ...trace } = snapshot;
-  return trace;
+  return trace.planType === "serial" ? { ...trace, ...runSettings(trace) } : trace;
 }
 
 function fixtureResult(command, request, result) {

@@ -27,30 +27,20 @@ export class DesktopBackendError extends Error {
 export function classifyBackendUrlError(error: unknown): DesktopBackendError {
   if (error instanceof DesktopBackendError) return error;
   if (error instanceof RequestTimeoutError) return new DesktopBackendError("readiness_timeout", error.message);
-  const rawMessage = error instanceof Error
-    ? error.message
-    : typeof error === "string"
-      ? error
-      : String(error ?? "");
-  const detail = rawMessage.trim();
-  const isClosed =
-    /already shut down|exited unexpectedly|exited before becoming ready|closed stdout/i.test(detail);
-  if (isClosed) {
-    return new DesktopBackendError(
-      "closed",
-      detail
-        ? t("桌面后端已停止运行：{0}", detail)
-        : t("桌面后端已停止运行，请重启应用。"),
-      detail,
-    );
+  // Tauri rejects with the serialized command error, not an Error instance.
+  // stderr is diagnostic text only; never let it decide whether to reconnect.
+  const failure = error && typeof error === "object" && !Array.isArray(error)
+    ? error as Record<string, unknown> : undefined;
+  const kind = failure?.kind;
+  if (!failure || !Object.hasOwn(failure, "kind") || !Object.hasOwn(failure, "message") ||
+      typeof failure.message !== "string" || (kind !== "not_ready" && kind !== "readiness_timeout" && kind !== "closed")) {
+    return new DesktopBackendError("ipc_unavailable", t("桌面通信通道不可用，请重启应用。"));
   }
-  return new DesktopBackendError(
-    "not_ready",
-    detail
-      ? t("桌面后端尚未就绪：{0}", detail)
-      : t("桌面后端尚未就绪，请稍后重试。"),
-    detail,
-  );
+  const detail = failure.message.trim();
+  const message = kind === "closed"
+    ? (detail ? t("桌面后端已停止运行：{0}", detail) : t("桌面后端已停止运行，请重启应用。"))
+    : (detail ? t("桌面后端尚未就绪：{0}", detail) : t("桌面后端尚未就绪，请稍后重试。"));
+  return new DesktopBackendError(kind, message, detail);
 }
 
 /** Only an explicit backend response proves that a Run no longer exists. */

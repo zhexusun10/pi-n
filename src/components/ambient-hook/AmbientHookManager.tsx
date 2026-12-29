@@ -4,7 +4,7 @@ import { ArrowUpRight, ChevronRight, Files, Folder, History, LoaderCircle, Pause
 import { useDialogFocus } from "../../hooks/useDialogFocus";
 import { t } from "../../i18n";
 import type { ProjectHook } from "../../services/ambientHook";
-import { ComposerModels } from "../../services/composerCommands";
+import { ComposerModels } from "../../features/conversation/composerModels";
 import { ambientApi } from "../../services/backend/ambient";
 import { notifyHookActivity, notifyHookRunChanges } from "../../services/runtimeEvents";
 import { LazyConfirmModal } from "../modals/lazyDialogs";

@@ -22,8 +22,8 @@ export const browserGate = {
     'prototype-like and Unicode task IDs', 'Merger history stays separate'],
   'frontend-performance-ui.test.mjs': ['output-only updates keep node messages stable', 'a delayed Stop response'],
   'snapshot-polling-ui.test.mjs': ['a stale poll cannot overwrite an action with equal event sequence'],
-  'bootstrap-settings-ui.test.mjs': ['Direct failed approval remains manual', 'Direct approval waits for pending navigation to select its owner',
-    'a confirmed graph ', 'Direct approval confirmed without its projection',
+  'bootstrap-settings-ui.test.mjs': ['Direct failed recovery remains manual', 'Direct recovery waits for pending navigation to select its owner',
+    'a confirmed graph ', 'Direct admission confirmed without its projection',
     'a paused node intervention keeps the original pause', 'Graph and Serial replay place the shared response'],
   'planner-recovery-ui.test.mjs': ['planner revision'],
   'node-followups-ui.test.mjs': ['an image edit cannot resume a later pause', 'a delayed receipt follows its Run',
@@ -49,6 +49,21 @@ const gatePattern = Object.values(browserGate).flat().map(title =>
 // Each array is passed directly to the current Node executable, without a shell.
 // A { suite } entry reuses another suite's steps without duplicating its list.
 export const suites = {
+  direct: {
+    description: 'Direct lifecycle, Compile approval, SQLite faults, real Pi with a loopback model and browser.',
+    steps: [
+      cargo('test', '--locked', '--no-default-features', '--features', 'fixture', '--lib', '--', 'direct_',
+        'server::direct::tests::', 'server::controls::command::tests::direct_tests::', '--test-threads=3'),
+      // Only production builds own real parked writers and Home bindings.
+      cargo('test', '--locked', '--lib', '--', 'server::controls::command::tests::direct_tests::',
+        'planning_preflight', 'direct_preflight', 'explicit_node_model_is_checked', '--test-threads=2'),
+      sourceTests('execution-route.test.mjs', 'graph-command-lifecycle.test.ts', 'api-protocol.test.ts'),
+      tsxTests('conversation-edits.test.ts'),
+      productionBuild,
+      ['--test', '--test-concurrency=1', '--test-name-pattern=Direct D|Direct fences stale|A rejected native opening|A restarted Direct|A settled Direct|Compile admission', 'scripts/first-turn-admission.test.mjs'],
+      uiTests(1, 'direct-lifecycle-ui.test.mjs'),
+    ],
+  },
   scripts: {
     description: 'Test inventory, repo contracts, setup/dev helpers, build isolation and release packaging (no backend build).',
     steps: [nodeTests('test-runner.test.mjs', 'repo-contracts.test.mjs', 'ensure-deps.test.mjs', 'dev.test.mjs'),

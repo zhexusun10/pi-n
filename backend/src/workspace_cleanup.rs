@@ -14,6 +14,9 @@ use uuid::Uuid;
 
 pub(crate) fn planning_ids(root: &Path, state: &Snapshot) -> Result<BTreeSet<String>, String> {
     let mut ids = BTreeSet::new();
+    if state.is_direct() {
+        return Ok(ids);
+    }
     if let Some(id) = &state.planning_id {
         ids.insert(id.clone());
     }

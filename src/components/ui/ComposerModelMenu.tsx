@@ -7,7 +7,7 @@ import {
   availableCatalogModels,
   roleModelConfig,
 } from "../../modelConfig";
-import { ComposerModels, type ComposerModelPatch } from "../../services/composerCommands";
+import { ComposerModels, type ComposerModelPatch } from "../../features/conversation/composerModels";
 import {
   readRememberedModelThinkingLevel,
   rememberModelThinkingLevel,

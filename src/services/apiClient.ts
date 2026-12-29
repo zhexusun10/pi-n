@@ -322,7 +322,10 @@ async function dispatchJson<T>(command: JsonCommand, body: Record<string, unknow
       // matching status. Repeating an unknown token is never evidence.
       const needsReply = !operation.verifiedRequest || response?.status === 409;
       const canProbe = !needsReply || response?.headers.get('x-pi-n-replayed') === '0';
-      const recovered = operationId && canProbe ? await recoverOperationResponse(operationId, signal) : null;
+      // The operation token is the only owner until an opening commits.
+      // Follow a pending Direct write without issuing a second command.
+      const pending = command === 'start_direct' ? 'creation' : undefined;
+      const recovered = operationId && canProbe ? await recoverOperationResponse(operationId, signal, pending) : null;
       if (signal?.aborted) throw signal.reason ?? error;
       if (operationId && needsReply && response && recovered?.status !== response.status) {
         throw responseError({ errorInfo: { code: 'OPERATION_OUTCOME_UNKNOWN' } }, response.status, requestId, operationId);
@@ -385,7 +388,7 @@ export type PendingAdmission = (runId?: string, planningId?: string) => void;
 
 /** A missing/expired receipt proves nothing about whether a write committed. */
 export async function recoverOperationResponse(
-  operationId: string, signal?: AbortSignal, whilePending?: PendingAdmission,
+  operationId: string, signal?: AbortSignal, whilePending?: PendingAdmission | 'creation',
 ): Promise<Response | OperationOutcome | null> {
   let failures = 0;
   for (;;) {
@@ -395,8 +398,8 @@ export async function recoverOperationResponse(
         'operation_status', { operationId }, { signal, timeoutMs: 2_000 });
     } catch (error) {
       // A restart may interrupt both the write and its first receipt read.
-      // Retry only transport failures for ordinary writes. Only the Planner
-      // follows pending work or backs off on a transient server response.
+      // Only a tracked opening or Planner turn follows pending work and
+      // backs off on a transient server response.
       if (signal?.aborted || failures >= 2 || !isTransientReadError(error) ||
           (!whilePending && error instanceof ApiRequestError)) return null;
       await waitForRetry(250 * 2 ** failures++, signal);
@@ -411,13 +414,15 @@ export async function recoverOperationResponse(
     if (receipt.state === 'interrupted') {
       // The previous process can no longer finish this stream. Retain its
       // exact admission for snapshot recovery, without polling or resending.
-      whilePending?.(receipt.pendingRunId, receipt.pendingPlanningId);
+      if (typeof whilePending === "function") whilePending(receipt.pendingRunId, receipt.pendingPlanningId);
       return null;
     }
     if (receipt.state === 'pending' && whilePending) {
       // Only the original operation can supply evidence. Planner admission
       // validates the pair; do not silently turn malformed IDs into omissions.
-      whilePending(receipt.pendingRunId, receipt.pendingPlanningId);
+      if (whilePending === 'creation') {
+        if (receipt.pendingRunId != null || receipt.pendingPlanningId != null) return null;
+      } else whilePending(receipt.pendingRunId, receipt.pendingPlanningId);
       await waitForRetry(1500, signal);
       continue;
     }

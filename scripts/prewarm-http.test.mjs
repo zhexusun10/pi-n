@@ -1,6 +1,7 @@
 // Real production launcher/RPC with a loopback model only. No paid providers.
 import assert from 'node:assert/strict';
 import { apiPost } from './fixtures/api-post.ts';
+import { fixtureDirectConfig } from './fixtures/run-snapshot.ts';
 import { test } from 'node:test';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -207,7 +208,7 @@ test(firstTextOnly ? 'First visible text with a local provider'
     assert.ok(catalog.providers.some(provider => provider.id === 'prewarm-test' && provider.configured));
     assert.equal((diagnostics.match(/Provider\/Auth prewarm ready in /g) || []).length, 1, 'the claimed credential host must not be replenished/duplicated');
     assert.deepEqual(requests, []);
-    const state = await api('plan_goal', { goal: 'Return Completed without tools', config, mode: 'serial' });
+    const state = await api('start_direct', { goal: 'Return Completed without tools', config: fixtureDirectConfig(config) });
     await turnEntered;
     await until(() => readyCount() >= 2, 'Replacement was not prepared during the held Serial turn');
     assert.deepEqual(requests, ['node'], 'the replacement must remain idle');
@@ -245,7 +246,7 @@ test(firstTextOnly ? 'First visible text with a local provider'
     };
     await waitSerial(state.runId);
     const submittedAt = Date.now();
-    const nextState = await api('plan_goal', { goal: 'Return Completed without tools', config: nextConfig, mode: 'serial' });
+    const nextState = await api('start_direct', { goal: 'Return Completed without tools', config: fixtureDirectConfig(nextConfig) });
     await waitSerial(nextState.runId, submittedAt);
     assert.ok(requests.includes('node-next'), 'the retained host must use the newly bound model, not the older model');
     // Windows has no Graph sandbox prerequisite. The direct source-role
@@ -301,7 +302,7 @@ test(firstTextOnly ? 'First visible text with a local provider'
         t.diagnostic(`Compile isolated keys, identical tools, common serialized messages prefix: ${Buffer.byteLength(left.slice(0, common))} bytes`);
       }
     }
-    await t.test('Home commands survive plan_goal_stream admission without replacing the selected Pi', async () => {
+    await t.test('Home commands survive admission without replacing the selected Pi', async () => {
       // This extension has no persistent state. A new worker, replayed command
       // or copied transcript cannot reproduce the identity on the wire.
       await mkdir(join(agent, 'extensions'), { recursive: true });
@@ -342,10 +343,13 @@ test(firstTextOnly ? 'First visible text with a local provider'
           assert.deepEqual(observed, probe);
         }
         assert.equal(requests.length, before, 'commands must not start a model turn');
-        const body = { mode, goal: 'Return Completed', ...ref, config: nextConfig };
-        const response = await post('plan_goal_stream', body);
-        const frames = (await response.text()).split(/\r?\n/).filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
-        const runId = frames[0]?.runId;
+        const direct = mode === 'serial';
+        const route = direct ? 'start_direct' : 'plan_goal_stream';
+        const body = { ...(!direct && { mode }), goal: 'Return Completed', ...ref, config: direct ? fixtureDirectConfig(nextConfig) : nextConfig };
+        const response = await post(route, body);
+        assert.equal(response.status, 200);
+        const frames = direct ? [] : (await response.text()).split(/\r?\n/).filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+        const runId = direct ? (await response.json()).result.runId : frames[0]?.runId;
         assert.equal(runId, probe.session);
         assert.notEqual(runId, ref.workbenchSessionId);
         if (mode === 'serial') {
@@ -355,7 +359,8 @@ test(firstTextOnly ? 'First visible text with a local provider'
             return executions.length === n && executions.at(-1).status === 'completed';
           }, `Direct turn ${n} did not complete`);
           await complete(1);
-          await api('control', { action: 'intervene', node: 'task', instruction: 'Follow up', runId, requestId: randomUUID() });
+          await api('control', { action: 'intervene', node: 'task', instruction: 'Follow up', runId,
+            branchSequence: (await api('snapshot', { runId })).eventCursor, requestId: randomUUID() });
           await complete(2);
         } else {
           const node = frames.at(-1)?.snapshot?.graph?.nodes[0];
@@ -369,7 +374,7 @@ test(firstTextOnly ? 'First visible text with a local provider'
           assert.equal(call.service_tier, 'priority');
           assert.equal(call.model, probe.model);
         }
-        const replay = await post('plan_goal_stream', body);
+        const replay = await post(route, body);
         assert.equal(replay.status, 404, 'a consumed handle must not create a second Run');
         const failure = await replay.json();
         assert.equal(failure.errorInfo.code, 'SESSION_NOT_FOUND');
@@ -382,10 +387,11 @@ test(firstTextOnly ? 'First visible text with a local provider'
       const sample = async (label, existing) => {
         const calls = probeTimes.length;
         const count = readyCount();
+        const branchSequence = existing && (await api('snapshot', { runId: existing })).eventCursor;
         const started = Date.now();
         const { runId } = existing
-          ? await api('control', { action: 'intervene', node: 'task', runId: existing, instruction: 'Follow up', requestId: randomUUID() })
-          : await api('plan_goal', { goal: 'Scale probe', config: cfg, mode: 'serial' });
+          ? await api('control', { action: 'intervene', node: 'task', runId: existing, branchSequence, instruction: 'Follow up', requestId: randomUUID() })
+          : await api('start_direct', { goal: 'Scale probe', config: fixtureDirectConfig(cfg) });
         let exec;
         await until(async () => {
           exec = (await api('snapshot', { runId })).executions.at(-1);
@@ -424,8 +430,8 @@ test(firstTextOnly ? 'First visible text with a local provider'
       const choice = { provider: 'prewarm-test', id: 'metered', mode: 'enabled' };
       const saved = await api('provider_auth', { version: 1, operation: 'set_model_visibility', changes: [], cacheChanges: [choice] });
       assert.deepEqual(saved.promptCacheKeys.find(item => item.id === 'metered'), choice);
-      const { runId } = await api('plan_goal', { goal: 'Synthetic cache usage', mode: 'serial',
-        config: { ...nextConfig, model: 'prewarm-test/metered' } });
+      const { runId } = await api('start_direct', { goal: 'Synthetic cache usage',
+        config: fixtureDirectConfig({ ...nextConfig, model: 'prewarm-test/metered' }) });
       const snapshot = () => api('snapshot', { runId });
       await until(async () => (await snapshot()).executions[0]?.status === 'completed', 'Metered turn did not finish');
       await until(async () => (await snapshot()).runMetrics.totalUsage.warming?.requests === 1, 'Missing idle usage');
@@ -450,7 +456,8 @@ test(firstTextOnly ? 'First visible text with a local provider'
       assert.match(diagnostics, /provider_request_ms=/);
       await api('release_resident_processes', { runId, scope: 'agents' });
       await writeFile(join(agent, 'settings.json'), JSON.stringify({ cacheWarming: 'off' }));
-      await api('control', { action: 'intervene', node: 'task', instruction: 'Follow up', runId, requestId: randomUUID() });
+      await api('control', { action: 'intervene', node: 'task', instruction: 'Follow up', runId,
+        branchSequence: (await api('snapshot', { runId })).eventCursor, requestId: randomUUID() });
       await until(async () => (await snapshot()).executions[1]?.status === 'completed', 'Resumed turn did not finish');
       const after = (await snapshot()).runMetrics;
       assert.equal(after.totalUsage.totalTokens, 150003);
@@ -459,7 +466,8 @@ test(firstTextOnly ? 'First visible text with a local provider'
       assert.deepEqual(metered[2].tools, metered[0].tools);
       assert.deepEqual(metered[2].messages.slice(0, metered[0].messages.length), metered[0].messages);
       await api('provider_auth', { version: 1, operation: 'set_model_visibility', changes: [], cacheChanges: [{ ...choice, mode: 'disabled' }] });
-      await api('control', { action: 'intervene', node: 'task', instruction: 'Omit cache key', runId, requestId: randomUUID() });
+      await api('control', { action: 'intervene', node: 'task', instruction: 'Omit cache key', runId,
+        branchSequence: (await snapshot()).eventCursor, requestId: randomUUID() });
       await until(async () => (await snapshot()).executions[2]?.status === 'completed', 'Resident turn did not finish');
       const third = (await snapshot()).executions[2];
       const resumed = await api('get_execution_output', { runId, executionId: third.id, full: true });
@@ -552,7 +560,7 @@ test(firstTextOnly ? 'First visible text with a local provider'
         if (firstTextOnly) return;
         await t.test('a delayed Direct startup Stop cannot interrupt the next turn', async () => {
           const plan = Promise.withResolvers(), stop = Promise.withResolvers();
-          await page.route('**/api/plan_goal_stream', async route => { await plan.promise; await route.continue(); });
+          await page.route('**/api/start_direct', async route => { await plan.promise; await route.continue(); });
           await page.route('**/api/control', async route => {
             if (route.request().postDataJSON().action === 'stop') await stop.promise;
             await route.continue();
@@ -562,7 +570,7 @@ test(firstTextOnly ? 'First visible text with a local provider'
             await page.getByRole('button', { name: 'Direct', exact: true }).click();
             const input = page.locator('.landing-screen textarea');
             await input.fill('Finish before Stop arrives');
-            await input.press('Enter');
+            await Promise.all([page.waitForRequest('**/api/start_direct'), input.press('Enter')]);
             const stopped = page.waitForRequest(req => req.url().endsWith('/api/control') && req.postDataJSON().action === 'stop');
             await page.getByRole('button', { name: 'Click to interrupt execution', exact: true }).click();
             plan.resolve();
@@ -608,12 +616,7 @@ test(firstTextOnly ? 'First visible text with a local provider'
       }, 'Fast command did not settle');
       assert.equal((await status()).mode, 'off');
       await setScope('session');
-      const response = await post('plan_goal_stream', {
-        mode: 'serial', goal: 'Send the home message', ...ref, config: nextConfig,
-      });
-      const stream = await response.text();
-      assert.equal(response.status, 200, stream);
-      const { runId } = JSON.parse(stream.split(/\r?\n/).find(line => line.startsWith('data: ')).slice(6));
+      const { runId } = await api('start_direct', { goal: 'Send the home message', ...ref, config: fixtureDirectConfig(nextConfig) });
       assert.ok(runId);
       await until(async () => (await api('snapshot', { runId })).executions[0]?.status === 'completed', 'Draft did not finish');
       // Session scope alone creates no file. Only the promoted draft can persist the explicit choice.

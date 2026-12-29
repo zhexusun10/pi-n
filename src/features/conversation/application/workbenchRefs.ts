@@ -5,7 +5,7 @@ import type { PlanMode, ThinkingLevel } from "../../../types";
 import { ApiRequestError, CompletedWithoutResultError, hasUnknownOutcome } from "../../../services/apiErrors";
 import { t } from "../../../i18n";
 import { createUuid } from "../../../lib/uuid";
-import type { PlanningDisposition } from "../../../lib/plannerAdmission";
+import type { OpeningDisposition } from "../../../lib/openingDisposition";
 
 export function isExpiredSession(error: unknown) {
   return error instanceof ApiRequestError && (
@@ -199,7 +199,7 @@ export class WorkbenchRefs {
     const claim = { kind: "claimed" } as const;
     entry.phase = claim;
     return {
-      settle: (outcome: PlanningDisposition) => {
+      settle: (outcome: OpeningDisposition) => {
         if (entry.phase !== claim) return;
         entry.phase = ready.phase;
         if (outcome === "rejected") {

@@ -1,7 +1,7 @@
 //! Pure projection of node turns. Only the journal owns payload bytes.
 //! Execution IDs locate attempts; receipt identity and delivery belong to
 //! the immutable turn. Neither worker failures nor workspace state is input.
-use super::{Event, EventKind, Execution, ImageAttachment, Snapshot, WorkbenchInput};
+use super::{DirectOrigin, Event, EventKind, Execution, ImageAttachment, Snapshot, WorkbenchInput};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
@@ -62,6 +62,10 @@ pub struct NodeTurns {
     last_progress: BTreeMap<String, usize>,
     // Event position, never a second copy of a prompt or a process handle.
     prepared_calls: BTreeMap<String, usize>,
+    // Original journal positions, independent of the visible branch and
+    // actual delivery attempt. None marks contradictory durable evidence.
+    planner_requests: BTreeMap<String, Option<usize>>,
+    node_requests: BTreeMap<String, Option<usize>>,
     pending_binding: Option<usize>,
     error: Option<&'static str>,
 }
@@ -83,6 +87,19 @@ pub(crate) struct DispatchInput<'a> {
 impl DispatchInput<'_> {
     pub fn matches(&self, text: &str, images: Option<&[ImageAttachment]>, literal: bool) -> bool {
         self.text == text && self.images == images && self.literal_slash == literal
+    }
+}
+
+impl EventKind {
+    fn request_owner(&self) -> Option<(bool, &str)> {
+        match self {
+            Self::PlannerSteerSubmitted { request_id, .. } => Some((true, request_id)),
+            Self::Steered { request_id, .. }
+            | Self::MergerContinued { request_id, .. }
+            | Self::Invalidated { request_id: Some(request_id), human: true, .. }
+            | Self::NodeMessaged { request_id: Some(request_id), .. } => Some((false, request_id)),
+            _ => None,
+        }
     }
 }
 
@@ -252,6 +269,12 @@ impl NodeTurns {
     fn append(&mut self, history: &[Event], event: &EventKind, executions: &[Execution]) {
         use EventKind::*;
         let position = history.len();
+        if let Some((planner, request)) = event.request_owner() {
+            let requests = if planner { &mut self.planner_requests } else { &mut self.node_requests };
+            requests.entry(request.to_owned())
+                .and_modify(|owner| *owner = None)
+                .or_insert(Some(position));
+        }
         if self.pending_binding.is_some() && !matches!(event, Started { .. }) {
             self.error = Some("Node input has no matching start");
             return;
@@ -432,6 +455,17 @@ impl Snapshot {
             .append(&self.events, event, &self.executions);
     }
 
+    /// A request is scoped to a Run and input family. A branch edit, later
+    /// execution or replay must never free its ID for a second submission.
+    pub(crate) fn recorded_input(&self, planner: bool, request: &str) -> Result<Option<&Event>, String> {
+        let requests = if planner { &self.node_turns.planner_requests } else { &self.node_turns.node_requests };
+        let Some(position) = requests.get(request) else { return Ok(None) };
+        let event = position.and_then(|i| self.events.get(i))
+            .filter(|event| event.kind.request_owner() == Some((planner, request)))
+            .ok_or("Ambiguous input request identity")?;
+        Ok(Some(event))
+    }
+
     /// A binding and Started are adjacent in one admission transaction.
     pub(crate) fn turn_admission(&self, id: &str) -> Option<(&Event, &Event)> {
         let index = self.node_turns.attempts.get(id)?.binding;
@@ -474,8 +508,7 @@ impl Snapshot {
         };
         // Authorization must survive a Delivered decision. opening_claim()
         // deliberately returns nothing once the launch has been consumed.
-        let native = turn.saved_call.is_some() || (self.plan_type.as_deref() == Some("serial")
-            && self.planning.as_ref().and_then(|plan| plan.workbench_input) == Some(WorkbenchInput::Prepared)
+        let native = turn.saved_call.is_some() || (self.direct_origin() == Some(DirectOrigin::HomePrepared)
             && self.executions.first().and_then(|first| self.node_turns.attempts.get(&first.id))
                 .is_some_and(|first| first.turn_id == *turn_id));
         Some(DispatchInput {
@@ -497,8 +530,8 @@ impl Snapshot {
         if let Some((session, ticket, owner)) = self.prepared_call(node) {
             return Some((OpeningClaim::Saved { session, ticket }, owner));
         }
-        if node != "task" || self.plan_type.as_deref() != Some("serial") { return None; }
-        let claim = OpeningClaim::Home(self.planning.as_ref()?.workbench_input?);
+        if node != "task" { return None; }
+        let claim = OpeningClaim::Home(self.direct_origin()?.workbench_input()?);
         let Some(mut owner) = self.executions.first() else {
             return Some((claim, None));
         };

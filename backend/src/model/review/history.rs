@@ -82,15 +82,11 @@ impl Positions {
             SharedWorkspaceReviewRequested { .. } => self.admitted_claim = Some(index),
             PlannerReviewStarted { .. } => self.owner = Owner::Started(index),
             PlannerReviewFinished { .. } => self.owner = Owner::Finished(index),
-            // A passive note on a completed node never dispatches work.
-            // It must neither revoke a failed review nor invalidate a
-            // reservation or a running reviewer of the same delivery.
-            NodeMessaged { queued: false, .. } => {}
             Started { .. }
             | MergerStarted { .. }
             | PublicationCompleted { .. }
             | ExecutionBatchStarted { .. }
-            | NodeMessaged { queued: true, .. }
+            | NodeMessaged { .. }
             | Invalidated { .. }
             | ConversationEdited { .. }
             | PlannerConversationEdited { .. }

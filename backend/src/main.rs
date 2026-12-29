@@ -1,4 +1,4 @@
-use std::io::{self, Read};
+use std::io;
 
 fn main() {
     // Packaging must be able to check a prebuilt sidecar without opening a store.
@@ -48,42 +48,10 @@ fn main() {
     }
 
     if std::env::args().nth(1).as_deref() == Some("--compile") {
-        let mut input = String::new();
-        io::stdin()
-            .read_to_string(&mut input)
-            .expect("Cannot read graph");
-        let result = serde_json::from_str::<serde_json::Value>(&input).and_then(|value| {
-            let graph = serde_json::from_value(value["graph"].clone())?;
-            let previous: Option<pi_n::model::Graph> = value
-                .get("previousGraph")
-                .filter(|graph| !graph.is_null())
-                .map(|graph| serde_json::from_value(graph.clone()))
-                .transpose()?;
-            let revision: Option<pi_n::runtime::PlannerRevisionContext> = value
-                .get("revisionContext")
-                .filter(|context| !context.is_null())
-                .map(|context| serde_json::from_value(context.clone()))
-                .transpose()?;
-            // Runtime-state constraint passed by the Planner tool boundary:
-            // nodes whose results this run already published cannot be removed.
-            let unremovable: Vec<String> = value["unremovableNodes"]
-                .as_array()
-                .map(|names| {
-                    names
-                        .iter()
-                        .filter_map(|name| name.as_str().map(String::from))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let output = pi_n::compiler::compile_with_context(
-                &graph,
-                previous.as_ref(),
-                value["finalCheck"].as_bool().unwrap_or(true),
-                &unremovable,
-                revision.as_ref(),
-            );
-            serde_json::to_value(output)
-        });
+        let result = io::read_to_string(io::stdin())
+            .map_err(serde_json::Error::io)
+            .and_then(|input| pi_n::compiler::compile_json(&input))
+            .and_then(serde_json::to_value);
         println!("{}", result.unwrap_or_else(|error| serde_json::json!({ "diagnostics": [{ "code": "E000", "message": error.to_string() }] })));
         return;
     }

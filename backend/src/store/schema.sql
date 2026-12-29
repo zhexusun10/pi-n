@@ -13,8 +13,8 @@ CREATE UNIQUE INDEX events_turn_identity ON events(run_id, json_extract(payload,
     WHERE kind='node_input_bound';
 CREATE UNIQUE INDEX events_turn_dispatch ON events(run_id, execution_id)
     WHERE kind IN ('node_input_bound','node_input_retried');
-CREATE INDEX events_hook_inputs_v1 ON events(run_id)
-  WHERE kind IN ('created','planning_started','steered','merger_continued','node_messaged','invalidated','conversation_edited')
+CREATE INDEX events_hook_inputs ON events(run_id)
+  WHERE kind IN ('created','planning_started','direct_opened','steered','merger_continued','node_messaged','invalidated','conversation_edited')
     AND instr(payload,'ambient-hooks')>0 AND instr(payload,'hook.json')>0;
 CREATE TABLE event_outbox (
     run_id TEXT NOT NULL, topic TEXT NOT NULL, sequence INTEGER NOT NULL,

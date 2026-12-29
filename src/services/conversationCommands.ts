@@ -5,19 +5,20 @@ import type { PlanMode, ReplyCheckpoint } from "../types";
 import { WithdrawalUnconfirmed, type QueueOwner, type QueuedMessageSelection } from "./composerDrafts";
 import { ApiRequestError, CompletedWithoutResultError, hasUnknownOutcome, isTransientReadError } from "./apiErrors";
 import { RequestTimeoutError, withRequestTimeout } from "./requestTimeout";
+import { validDirectConfig } from "./configFields";
 import { createRunControl } from "./runControls";
 import type { ApiRequest, ApiSend } from "./apiTypes";
 import type { Results } from "./apiPayloads";
 import type { CommandInvocation } from "./composerCommands";
 import type { RunQueries } from "./runQueries";
 
-type Command = "control" | "edit_planner" | "edit_node" | "branch_conversation" |
+type Command = "start_direct" | "control" | "edit_planner" | "edit_node" | "branch_conversation" |
   "composer_command" | "composer_models" | "composer_rename" | "extension_command";
 type Send = ApiSend<Command>;
 /** The workbench may check the original Run after a lost reply, not
  * choose a different transport or submit arbitrary commands. */
 export type ConversationPort = Pick<ReturnType<typeof createConversationCommands>,
-  "control" | "editNode" | "editPlanner" | "withdrawMessages" | "recoverStopped"> & Pick<RunQueries, "snapshotForRun">;
+  "startDirect" | "control" | "editNode" | "editPlanner" | "withdrawMessages" | "recoverStopped"> & Pick<RunQueries, "snapshotForRun">;
 
 // Queue actions, stops and edits share attempt identity, not transport or
 // polling state. Only the backend adapter binds these operations to HTTP.
@@ -28,6 +29,11 @@ export function createConversationCommands(request: Send) {
       fields.operation === "execute" ? 310_000 : metadataTimeoutMs,
       t("Pi 指令请求超时，请确认执行结果后再重试。"));
   return {
+    async startDirect(input: ApiRequest<"start_direct">, signal?: AbortSignal) {
+      // A structurally wider TypeScript object must not leak global settings.
+      if (!validDirectConfig(input.config)) throw new Error("Invalid Direct configuration");
+      return request("start_direct", input, signal);
+    },
     control: createRunControl(body => request("control", body)),
     editPlanner: (input: ApiRequest<"edit_planner">) => request("edit_planner", input),
     editNode: (input: ApiRequest<"edit_node">) => request("edit_node", input),

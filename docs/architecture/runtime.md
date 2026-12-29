@@ -56,9 +56,36 @@ Browser code shares only dependency-free records and projections from
 
 ### Replay and admission
 
-The reducer applies a `Transition` from `model/lifecycle.rs` to update phase,
-approval, pause and Stop state together. Stop can arrive before Direct approval or during
-publication. A pause flag alone cannot represent either case.
+The reducer applies a transition from [the lifecycle](../../backend/src/model/lifecycle.rs)
+to update the phase, entry, pause and Stop state together. The durable
+`RunEntry` determines both the public route and execution authority.
+An empty Run cannot dispatch. Only `DirectOpened` creates a Direct entry.
+A Compile entry needs approval even when its only node is named `task`.
+Background review keeps the active graph's authority until a review
+decision changes it.
+
+[Direct admission](../../backend/src/server/direct.rs) reserves the Home
+identity or a single standalone destination. The first transaction stores
+the complete opening, images, attachment ownership, applicable Hook outbox,
+selection and operation receipt. After commit, the Runtime takes the original
+launch binding and hands off to the shared driver under the Run lock.
+An explicit rollback can release a reservation. An uncertain commit isolates
+it until the original receipt and journal can establish ownership.
+
+Direct saves only the project and the Node Agent model selection in
+`DirectConfig`. Neither an old browser's graph preferences nor new saved
+settings affect Direct admission. When a user explicitly branches into
+Compile, the destination acquires its own current graph settings and
+Planner model. The selected source project and worker profile stay with
+the branch.
+
+A second transaction binds the logical input and records `Started` only
+after the scheduler rechecks pause, Stop, capacity and dependencies.
+A Stop between these commits preserves the input without starting Pi.
+Only the original writer's delivery evidence proves input consumption.
+A Direct fork imports the verified prefix through `DirectOpened` with
+origin `imported` and settles silently before any new input.
+
 `model/review/history.rs` indexes claims, attempts, answers, failures and
 edits by event position. Checkpoint restore rebuilds those positions and
 per-turn history. Late worker events do not take over a newer pause or review.
@@ -107,6 +134,14 @@ actions and denial reasons. `model/decisions.rs` defines which intervening
 events replace a decision. The server checks eligibility separately,
 including live services and physical workspace overlap.
 
+`snapshot_view/workbench.rs` projects the workbench's public display and
+input policy from the same observation. A graph label can differ from the
+Run phase; a pending-work cue is not a writer. Planner-only statuses such
+as `awaiting_integration` stay private. The browser applies the projection
+to the selected attempt and overlays local sends, drafts and animations.
+It does not reconstruct scheduling readiness or authorize a command from
+a label. Sidebar summaries use the same `turn_live` decision as snapshots.
+
 | Observation | Consequence |
 | --- | --- |
 | Planner active on a completed, paused or unapproved graph | Keep watching the Run without changing the graph phase for display. |
@@ -133,8 +168,9 @@ invalidate a targeted action.
 Explicit Continue targets the observed failed or interrupted work.
 Automatic resume after an intervention releases the observed pause without
 retrying ordinary failures. A later pause can block resume without undoing
-the message or edit. Retry the resume, not the submission. Direct approval
-claims belong to one Run and proposal; refusal needs a new user decision.
+the message or edit. Retry only the resume. In Direct, use the live
+`workbench.directRecovery` action and its recovery sequence. A cold
+projection cannot certify that a process is still alive.
 
 Manual insertion confirms each affected completed result by node, revision,
 head and latest non-superseded completed `executionId` in dispatch order.
@@ -155,9 +191,8 @@ Without a source, `src/services/runCompletion.ts` does not search for one.
 
 Post-task review follows delivery. `model/review.rs` selects the latest
 eligible graph execution in dispatch order, not finish order. It requires
-a completed, delivered graph and the review setting. A passive note does
-not replace the delivery; a publication can change its generation even
-when the execution ID stays the same.
+a completed, delivered graph and the review setting. A new publication
+can change the delivery generation even when the execution ID stays the same.
 
 The driver reserves the Planner slot under the Run lock, runs preflight
 outside it, then rechecks delivery, scheduling and cancellation.
@@ -203,8 +238,11 @@ returning from setup. PATH and Git discovery, process launch and the readiness
 handshake run on a worker. `backend_url` waits off the window thread. Only an
 explicit Retry sends `restart: true`; it joins an active attempt, returns a
 healthy child's URL, or replaces a failed launch or a confirmed exited child.
-A failed liveness query is not proof of exit. Shutdown closes admission and
-waits for any in-flight child to be released. A restart never retries a write.
+The command rejects with `{kind, message}`. The supervisor distinguishes
+`closed`, `not_ready` and `readiness_timeout` before attaching stderr.
+Diagnostics never select retries. A failed liveness query is not proof of
+exit. Shutdown closes admission and waits for any in-flight child to be
+released. A restart never retries a write.
 The Git manager keeps an in-flight download across replacement, revalidates
 previously discovered executables and leaves a failed download to explicit
 user retry. The workbench scopes status checks to the current connection.
@@ -433,7 +471,7 @@ POST. `planningStream.ts` checks the identities in stream frames, JSON
 replays and compact outcomes. The local prompt belongs to the completed
 operation, even if a refreshed snapshot shows a newer attempt.
 
-[Opening admission](../../src/features/planner/application/openingAdmission.ts)
+[Opening admission](../../src/features/conversation/application/openingAdmission.ts)
 settles the original Workbench binding from checked stream or receipt evidence,
 even when the view has detached. Selection and submission are exclusive:
 only a ready binding can be claimed. A definite refusal before admission
@@ -462,9 +500,14 @@ original instance and ticket; it cannot become a steer into a newer turn.
   `MergerStarted` and `MergerContinued` commit together before launch.
   The opening is history, not a second live queue item.
 - `server/controls.rs` serializes competing submissions by Run, input family
-  and request UUID, including across abort. Check prior admission, owner,
-  text and images before liveness. Changing the action does not repeat an
-  interrupt or bypass a recorded refusal.
+  and request UUID, including across abort. The original submission owns
+  the normalized text, ordered images, target, action, effective queue,
+  literal slash intent and prepared-call identity. An exact retry reads
+  that evidence before checking liveness. Any conflict returns 409.
+  An idle Direct intervention captures the displayed event cursor before
+  attachment preparation and rechecks the branch after any unlocked IPC.
+  Ordinary appends can advance the cursor. Replacing the branch invalidates
+  old observations even when an edit restores identical text.
 - Bind the RPC registration under the Run lock. Wait for registration or
   abort outside it, then recheck the writer before preparing images or
   committing. Persist the submission before enqueueing. A refused abort
@@ -531,9 +574,9 @@ owner, request ID and selection.
   and `directStartSequence`. The index counts all prior executions, including
   superseded ones. The cursor can be zero for a provisional opening.
   A click can cross the matching `Started`, not a pause, resume, requeue
-  or replacement. Before approval, Stop preserves the opening and prevents
-  immediate dispatch. Once Direct admission completes, an outstanding startup
-  Stop owns only that target, not the Planner stream or the next turn's composer.
+  or replacement. A startup click waits for its own admission receipt.
+  The first slot uses (0, 0) until the Run is known. A cross-mode selector
+  is rejected without pausing, appending an event or signaling a writer.
 
 **Recovering stopped input.** Pause and Stop do not recall messages.
 `recover_stopped` returns uncached `pending` while the execution drains.
@@ -701,7 +744,7 @@ exclusion before claiming. Automatic review tries once under the Run
 lock; it never waits behind a foreground Planner. Stop requests
 cancellation; only settlement or Drop releases the reservation.
 
-HTTP, ACP, Ambient Hooks and the driver's reserved review converge at
+Compile requests from HTTP, ACP, Ambient Hooks and the driver's reserved review converge at
 `planning_turn::run_reserved`. Only HTTP supplies an admission journal
 (`server/api_transport/planner.rs`). Initial attempts commit the receipt
 with `PlanningStarted`; existing graph turns publish the attempt IDs to
@@ -770,7 +813,7 @@ See the [resource ownership inventory and fault matrix](session-ownership.md)
 for handoff, release and failure responsibilities across the browser, Pi and backend.
 
 The [first-turn reservation](../../backend/src/engine/home/first_turn.rs) owns
-the selected Pi host before the initial planning transaction. On commit it
+the selected Pi host before the opening transaction. On commit it
 removes the workbench entry and yields one non-cloneable binding. Compile
 passes it to the Planner attempt. Direct keeps it in the Run until a prepared
 worker takes it under the Run lock. The cloneable job only records that it
@@ -783,9 +826,9 @@ Run alive independently of the two-entry cache. A retry gets a new worker
 ID but retains the original session directory. Handoff, deletion, replacement
 and terminal rejection release the pin.
 
-[Recovery](../../backend/src/runtime/first_turn.rs) uses the input kind in
-the planning summary and existing turn receipts, not a persisted host or
-ticket. An unconsumed workbench input cannot restart on another process.
+[Recovery](../../backend/src/runtime/first_turn.rs) uses the Direct origin
+and the original turn receipts to establish whether the host is required.
+An unconsumed workbench input cannot restart on another process.
 A prepared call cannot absorb an unrelated follow-up. Once delivery is
 proven, ordinary transcript recovery applies. Non-workbench Runs keep their
 usual initial-retry behavior.
@@ -989,6 +1032,18 @@ the byte destination. Pi applies command prefix, shell and deadline.
 Shell exit closes the explicit launch window before log cleanup. Review
 uses the structured tail, not a parsed truncation notice.
 
+`details.truncation.truncated` is the tool's output-limit signal. The host
+captures it before result handlers run. For Code Mode and MCP, the pinned
+limiters request an original-text spill only after clipping. The runtime
+links those two imports to `pi-output-compat.ts`, which records that request
+in the current invocation before delegating to Pi. A failed save still
+counts; a job log, image, binary resource or nested call does not. Transcript
+summaries, card shells and hydration keep the same field. Only the boolean
+is protected across result and message edits, not a discarded preview in
+`truncation.content`. A Bash timeout before a background receipt carries
+the bit privately; after promotion the terminal result owns it. Display
+clipping, omission for paging and text printed by tools never set it.
+
 `job-log.ts` pins file identity before async cleanup and rechecks it before
 delivery. Only complete, unchanged output may use the original file.
 Temporary output is released even for late success after cancellation.
@@ -1041,6 +1096,7 @@ load after removal.
 | --- | --- |
 | `pi-compat.ts` | Shared SDK, tools, keybindings, guarded output, MCP validation and loader imports. Prewarm shares imports, not factories, client instances or extension state. |
 | `pi-storage-compat.ts` | Pi path semantics and validation under its settings lock without session startup. |
+| `pi-output-compat.ts` | Per-invocation Code Mode and MCP text spill observation. The original Pi writer owns all file I/O. |
 | `pi-provider-compat.ts` | Catalog and readiness without the session SDK or TUI. Device ID and ACP discovery load settings on demand. |
 | `pi-session-compat.ts` | Instance hooks for queues, loadouts and nested dispatch. `host-session.ts` supplies the bound actions to adapters. |
 | `pi-transcript-compat.ts` | Read-only discovery, ACP replay and portable export without writable admission. |
@@ -1134,7 +1190,9 @@ or truncated selected database is an error, not a request to create one.
 `Store::open_writer` and `open_reader` open existing databases; neither
 creates a missing one. Run stores use `application_id=PINR` and
 `user_version=1`. The singleton `transcript_format` row separately records
-the transcript `version` and exact `schema_id`.
+the transcript `version` and exact `schema_id`. Run checkpoints also use
+`formatVersion: 1`. While V1 is under development, the schema fingerprint
+still distinguishes incompatible database layouts.
 
 [Schema admission](../../backend/src/store/schema.rs) builds an in-memory
 reference using the initialization SQL. It hashes sorted table, index and
@@ -1436,6 +1494,10 @@ it cannot invent a verdict or substitute text. The reviewed execution must
 precede the sender. A new sender does not inherit pending work merely
 because both returned the same head. Pause and Stop defer application,
 and a blocked node can still have a live execution draining its slot.
+Before signalling writers or committing a batch, both callback and
+driver paths check the logged verdict of every current member, including
+acceptance and budget exhaustion. A mismatch leaves the batch pending.
+Replay agreement alone cannot validate a separately stored transcript.
 
 `runtime/feedback.rs` records sender execution IDs, heads, conversation
 anchors, budget consumption and invalidation in one transaction. Private

@@ -3,8 +3,11 @@
 use super::*;
 use rusqlite::Connection;
 
-fn reviewing() -> (TempDir, Runtime, Job) {
-    let graph = Graph {
+#[path = "consistency/mod.rs"]
+mod machine;
+
+fn review_graph() -> Graph {
+    Graph {
         nodes: ["owner", "review"]
             .into_iter()
             .map(|id| Node {
@@ -25,8 +28,11 @@ fn reviewing() -> (TempDir, Runtime, Job) {
                 feedback: true,
             },
         ],
-    };
-    let (temp, _, mut rt) = setup(false, graph);
+    }
+}
+
+fn reviewing() -> (TempDir, Runtime, Job) {
+    let (temp, _, mut rt) = setup(false, review_graph());
     rt.approve().unwrap();
     let owner = rt.jobs().unwrap().remove(0);
     rt.finish_test_turn(&owner, "built");

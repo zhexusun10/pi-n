@@ -234,15 +234,20 @@ export class ForegroundJobs {
           inline = value;
         } else if (life.beginReview()) {
           const message = failed && (failed.error instanceof Error ? failed.error.message : String(failed.error));
+          // A thrown Bash call has no result metadata. Its producer still
+          // owns the bounded tail: capture the limit before a filter replaces
+          // the body or suppresses the log link.
+          const failure = !call.script && !value ? call.failure!(message!) : undefined;
           const raw: AgentToolResult<unknown> = value ?? {
             content: [{ type: 'text', text: message ?? 'Tool failed' }],
-            details: call.script ? { calls: [] } : { bashStatus: bashFailure(message ?? '') }, isError: true,
+            details: call.script ? { calls: [] } : { bashStatus: bashFailure(message ?? ''),
+              ...(failure?.truncated && { truncation: { truncated: true } }) }, isError: true,
           };
           const execution = executionFacts(kind, raw, !!raw.isError);
           progress.execution = execution;
           // Snapshot the native presentation before filters can mutate it.
           // Never restore original bytes after a replacement or rejection.
-          const bash = !call.script && (value ? call.result(value, execution) : call.failure!(message!));
+          const bash = !call.script && (value ? call.result(value, execution) : failure);
           const preview = bash && bash.truncated
             ? [{ type: 'text' as const, text: bash.text }] : scriptPreview;
           const review = preview ? { ...raw, content: preview } : raw;
@@ -313,7 +318,10 @@ export class ForegroundJobs {
     const bodyEnd = display.length;
     if (truncated && !withLocation) display += '\n\n' + location;
     this.completed(id, `<background-result id="${id}">\n${display}\n</background-result>`, {
-      text: display, fullOutputPath, decision, truncated,
+      // A reviewed replacement may omit the log link but cannot erase
+      // the native cut. A failed review has no delivered tool body.
+      text: display, fullOutputPath, decision,
+      truncated: truncated || (decision.processing !== 'failed' && decision.execution.truncated === true),
       scriptOutput: script ? [scriptOutputStart, bodyEnd] : undefined,
     });
   }

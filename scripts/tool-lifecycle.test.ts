@@ -106,6 +106,29 @@ test('only reported business failures can be cleared; operation facts survive re
   assert.ok(resolveResult('lookup', cancelled, clear).result.isError);
 });
 
+test('filters cannot forge or remove a tool truncation decision', () => {
+  for (const name of ['read', 'bash', 'codemode', 'mcp__docs__search']) {
+    for (const flag of [undefined, false, true]) {
+      const details = flag === undefined ? {} : { truncation: { truncated: flag, content: 'private' } };
+      const facts = executionFacts(name, { content: [], details }, false);
+      const reviewed = resolveResult(name, facts, { failed: false, result: {
+        content: [], details: { ...(!flag && { truncation: { truncated: true } }), fullOutputPath: '/log' },
+      } });
+      const output = reviewed.result.details as { truncation?: { truncated: boolean } };
+      assert.equal(output.truncation?.truncated, flag);
+      assert.doesNotMatch(JSON.stringify(output), /private/);
+    }
+  }
+});
+
+test('truncation protection preserves extension metadata outside the reserved boolean', () => {
+  for (const truncation of ['custom', { limit: 2, unit: 'pages' }]) {
+    const raw = { content: [], details: { truncation, count: 1 } };
+    const execution = executionFacts('lookup', raw, false);
+    assert.deepEqual(resolveResult('lookup', execution, { result: raw, failed: false }).result.details, raw.details);
+  }
+});
+
 test('only Bash owns process metadata; filters do not own launch or exit facts', () => {
   const raw = { content: [], details: { exitCode: 7 }, structuredContent: { exit_code: 7, truncated: false } };
   const facts = executionFacts('bash', raw, true);
@@ -696,7 +719,7 @@ for (const failure of ['missing', 'write error']) test(`promoted Bash drops a fa
   }
 });
 
-for (const timeout of [false, true]) test(`promoted Bash reviews the structured tail, not rendered log notices (timeout: ${timeout})`, async t => {
+for (const timeout of [false, true]) for (const redact of [false, true]) test(`promoted Bash reviews the structured tail, not rendered log notices (timeout: ${timeout}, redact: ${redact})`, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
   const delivered = Promise.withResolvers<CompletedOutput>();
@@ -714,7 +737,7 @@ for (const timeout of [false, true]) test(`promoted Bash reviews the structured 
       binding: { raw: 'tail', id: 'tail' }, steered: true,
       promote: () => async (raw, _, facts) => {
         reviewed = raw.content[0]?.type === 'text' ? raw.content[0].text : undefined;
-        return resolveResult('bash', facts, { result: raw, failed: false });
+        return resolveResult('bash', facts, { result: redact ? { content: [{ type: 'text', text: 'reviewed' }], details: {} } : raw, failed: false });
       },
     },
     async execute(_, update, capture) {
@@ -735,10 +758,13 @@ for (const timeout of [false, true]) test(`promoted Bash reviews the structured 
   finish.resolve();
   const result = await delivered.promise;
   assert.equal(reviewed, printed + '\n\n' + status);
-  assert.ok(result.text.includes(printed));
+  assert.equal(result.truncated, true);
+  assert.equal(result.decision.execution.truncated, true);
+  if (redact) assert.equal(result.text, 'reviewed');
+  else assert.ok(result.text.includes(printed));
   assert.doesNotMatch(result.text, /private\/preview/);
   assert.equal(result.decision.execution.status, timeout ? 'timed_out' : 'failed');
-  assert.equal(readFileSync(path, 'utf8'), full);
+  assert.equal(readFileSync(path, 'utf8'), redact ? 'reviewed' : full);
 });
 
 function* orders<T>(events: readonly T[]): Generator<T[]> {

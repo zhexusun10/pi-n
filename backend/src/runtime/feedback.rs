@@ -18,7 +18,7 @@ impl Runtime {
         if self.feedback_output(&pending)? != output {
             return Err("Feedback callback differs from the committed reviewer output".into());
         }
-        self.resolve_feedback(&pending)
+        self.resolve_feedback([pending])
     }
 
     fn feedback_resolved(&self, id: &str) -> bool {
@@ -41,10 +41,7 @@ impl Runtime {
     }
 
     pub(crate) fn drain_feedback(&mut self) -> Result<(), String> {
-        for pending in self.state.pending_feedback.clone() {
-            self.resolve_feedback(&pending)?;
-        }
-        Ok(())
+        self.resolve_feedback(self.state.pending_feedback.clone())
     }
 
     /// Executions are appended in dispatch order. Pin the target that existed
@@ -91,26 +88,39 @@ impl Runtime {
             && self.reviewed_execution(&pending.execution_id, &pending.to).is_some_and(|e| e.id == target)
     }
 
-    fn resolve_feedback(&mut self, pending: &PendingFeedback) -> Result<(), String> {
+    fn resolve_feedback(
+        &mut self,
+        requests: impl IntoIterator<Item = PendingFeedback>,
+    ) -> Result<(), String> {
         // A synchronous receipt can arrive after Stop, outside the driver's
         // dispatch gate. Never let automatic Invalidated clear that decision.
-        if self.state.paused || self.state.stop_requested {
+        if self.state.pending_feedback.is_empty() || self.state.paused || self.state.stop_requested {
             return Ok(());
         }
         if let Some(reason) = self.publication_verification() {
             return Err(reason.to_owned());
         }
-        // drain_feedback iterates a snapshot; a previous batch may already have
-        // resolved this entry. Never invalidate or consume its budget twice.
-        if self.feedback_resolved(&pending.execution_id) {
-            return Ok(());
+        // One pass can encounter several reviews of the same target. Even
+        // when blocked on a writer, verify and signal that batch only once.
+        // Stale entries never claim the current target's place in this pass.
+        let mut visited = BTreeSet::new();
+        for pending in requests {
+            if !self.state.pending_feedback.iter().any(|p| p.execution_id == pending.execution_id) {
+                continue;
+            }
+            if !self.feedback_request_is_current(&pending) {
+                self.emit(EventKind::FeedbackResolved {
+                    execution_id: pending.execution_id,
+                    disposition: "superseded".into(),
+                })?;
+            } else if visited.insert(pending.to.clone()) {
+                self.resolve_feedback_batch(&pending)?;
+            }
         }
-        if !self.feedback_request_is_current(pending) {
-            return self.emit(EventKind::FeedbackResolved {
-                execution_id: pending.execution_id.clone(),
-                disposition: "superseded".into(),
-            });
-        }
+        Ok(())
+    }
+
+    fn resolve_feedback_batch(&mut self, pending: &PendingFeedback) -> Result<(), String> {
         let batch = self
             .state
             .pending_feedback
@@ -121,58 +131,17 @@ impl Runtime {
                         && candidate.target_execution_id == pending.target_execution_id
                         && candidate.target_revision == pending.target_revision
                         && self.feedback_request_is_current(candidate)
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        // A verdict that will apply makes every running execution in its scope
-        // doomed: the repair recomputes them from the target's corrected
-        // result. Stop them now instead of letting them finish into a
-        // discarded result. Their failures settle on the driver before the
-        // next pass re-runs this resolution, so the settle barrier below then
-        // holds nothing and the repair dispatches immediately.
+            });
         let mut doomed = BTreeSet::new();
-        for member in &batch {
-            // Only a <FEEDBACK> verdict invalidates its scope; an <ACCEPT>
-            // leaves every running result valid and must not stop anything.
-            if !member.accepted {
-                doomed.extend(policy::scope(&self.state, &member.from));
-            }
-        }
-        // An in-flight handoff must keep its producers until its exact
-        // receipt commits. Other branches may resolve feedback independently.
-        if !doomed.is_empty()
-            && self.state.batch_handoff.is_some()
-            && self.state.publication.as_ref().is_some_and(|publication| {
-                self.state.executions.iter().any(|e| {
-                    doomed.contains(&e.node)
-                        && e.after
-                            .as_ref()
-                            .is_some_and(|head| publication.heads.contains(head))
-                })
-            })
-        {
-            return Ok(());
-        }
-        if !doomed.is_empty() && policy::scope_has_running(&self.state, &doomed) {
-            for (target, writer) in self.state.live_graph_writers() {
-                let Some(node) = target.filter(|name| doomed.contains(*name)) else { continue };
-                // A task named "merge:x" still owns its literal node. Only
-                // a composition Merger is mapped to a different target.
-                if node == writer.node {
-                    crate::process_control::stop_owner(&crate::process_control::execution_owner(
-                        &self.state.run_id, node, &writer.id,
-                    ))?;
-                } else {
-                    crate::process_control::stop_merger(&writer.id)?;
-                }
-            }
-            return Ok(());
-        }
         let mut events = Vec::new();
         let mut instructions = Vec::new();
         let mut sources = Vec::new();
         let mut applied_senders = BTreeSet::new();
-        for member in &batch {
+        // Check every current member, including acceptances and exhausted
+        // edges, before signalling any writer or committing any decision.
+        // A callback only acknowledges its own output, not the whole batch.
+        for member in batch {
+            let text = self.feedback_output(member)?;
             let edge = self
                 .state
                 .graph
@@ -213,7 +182,7 @@ impl Runtime {
                     accepted: member.accepted,
                 });
                 if !member.accepted {
-                    let text = self.feedback_output(member)?;
+                    doomed.extend(policy::scope(&self.state, &member.from));
                     let body = engine::feedback_body(&text)?;
                     let source = self
                         .state
@@ -235,6 +204,36 @@ impl Runtime {
                 disposition: disposition.into(),
             });
         }
+        // An in-flight handoff must keep its producers until its exact
+        // receipt commits. Other branches may resolve feedback independently.
+        if !doomed.is_empty()
+            && self.state.batch_handoff.is_some()
+            && self.state.publication.as_ref().is_some_and(|publication| {
+                self.state.executions.iter().any(|e| {
+                    doomed.contains(&e.node)
+                        && e.after
+                            .as_ref()
+                            .is_some_and(|head| publication.heads.contains(head))
+                })
+            })
+        {
+            return Ok(());
+        }
+        if !doomed.is_empty() && policy::scope_has_running(&self.state, &doomed) {
+            for (target, writer) in self.state.live_graph_writers() {
+                let Some(node) = target.filter(|name| doomed.contains(*name)) else { continue };
+                // A task named "merge:x" still owns its literal node. Only
+                // a composition Merger is mapped to a different target.
+                if node == writer.node {
+                    crate::process_control::stop_owner(&crate::process_control::execution_owner(
+                        &self.state.run_id, node, &writer.id,
+                    ))?;
+                } else {
+                    crate::process_control::stop_merger(&writer.id)?;
+                }
+            }
+            return Ok(());
+        }
         if !sources.is_empty() {
             let source = sources.remove(0);
             let target = self
@@ -252,6 +251,7 @@ impl Runtime {
                 })
                 .ok_or("Missing feedback target session")?;
             events.push(EventKind::Invalidated {
+                identity: None,
                 replaces_sequence: None,
                 prepared_session: None,
                 nodes: doomed.into_iter().collect(),

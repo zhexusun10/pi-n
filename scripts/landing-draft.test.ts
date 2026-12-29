@@ -1,7 +1,8 @@
+import { planningFailureDisposition } from "../src/services/planningErrors";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import { claimPlannerDraft } from "../src/features/planner/application/plannerDraft";
-import { openingAdmission } from "../src/features/planner/application/openingAdmission";
+import { claimOpeningDraft } from "../src/features/conversation/application/openingDraft";
+import { openingAdmission } from "../src/features/conversation/application/openingAdmission";
 import { WorkbenchRefs } from "../src/features/conversation/application/workbenchRefs";
 import { CompletedWithoutResultError, RunNotFoundError } from "../src/services/apiErrors";
 import { PlanningNotDispatchedError } from "../src/services/planningErrors";
@@ -176,8 +177,8 @@ test("one admission result settles the original Home and its submitted draft, in
     const ref = (await refs.select(repo, { mode: "serial", model: "test/a", thinkingLevel: "off" }, 0, () => {}))!;
     const binding = refs.claim(repo, ref)!;
     assert.ok(binding);
-    const draft = claimPlannerDraft(new ComposerDrafts(), repo, landing);
-    const submission = openingAdmission(binding, draft, () => "fallback");
+    const draft = claimOpeningDraft(new ComposerDrafts(), repo, landing);
+    const submission = openingAdmission(binding, draft, () => "fallback", planningFailureDisposition);
     if (scenario !== "local") {
       const accept = submission.dispatch();
       if (scenario === "recovered") assert.equal(submission.fail(new Error("headers lost")), "unknown");
@@ -207,16 +208,16 @@ test("ordinary image input is claimed once, restored on refusal and never overwr
   const landing = new LandingGoal(repo);
   const image = { type: "image" as const, mimeType: "image/png", data: "YWJj" };
   drafts.setImages(key, [image]);
-  const first = claimPlannerDraft(drafts, repo, landing);
+  const first = claimOpeningDraft(drafts, repo, landing);
   assert.deepEqual(drafts.recall(key).images, []);
   first.settle("rejected");
   assert.deepEqual(drafts.recall(key).images, [image]);
-  const second = claimPlannerDraft(drafts, repo, landing);
+  const second = claimOpeningDraft(drafts, repo, landing);
   const newer = { ...image, data: "ZGVm" };
   drafts.setImages(key, [newer]);
   second.settle("rejected");
   assert.deepEqual(drafts.recall(key).images, [newer]);
-  claimPlannerDraft(drafts, repo, landing).settle("accepted");
+  claimOpeningDraft(drafts, repo, landing).settle("accepted");
   assert.deepEqual(drafts.recall(key).images, []);
 });
 
@@ -229,7 +230,7 @@ test("a plugin turn carries the unsent Home draft and attachments into the conve
     landing.edit("/project", "unsent text", false);
     const file = { file: new File(["mine"], "draft.txt"), imagePreview: null, attachmentId: "mine" };
     drafts.setAttachment(key, file);
-    const claim = claimPlannerDraft(drafts, "/project", landing, next);
+    const claim = claimOpeningDraft(drafts, "/project", landing, next);
     assert.equal(landing.getSnapshot(), "");
     assert.equal(next.get(main), "unsent text");
     assert.equal(next.attachment(main), file);
@@ -255,7 +256,7 @@ test("a delayed plugin opening returns only the unsent draft, including edits, i
     landing.edit(repo, "not the plugin input", false);
     drafts.setImages(key, [image]);
     drafts.setAttachment(key, file);
-    const claim = claimPlannerDraft(drafts, repo, landing, carry);
+    const claim = claimOpeningDraft(drafts, repo, landing, carry);
     assert.deepEqual(drafts.recall(key).images, []);
     assert.deepEqual(carry.recall(main).images, [image]);
     carry.set(main, "edited while waiting");
@@ -281,7 +282,7 @@ test("a detached plugin returns the edited provisional draft to its own Home, in
   for (const latest of ["edited while waiting", ""]) {
     const carry = new ComposerDrafts();
     landing.edit("/a", "original", true);
-    const claim = claimPlannerDraft(drafts, "/a", landing, carry);
+    const claim = claimOpeningDraft(drafts, "/a", landing, carry);
     const image = { type: "image" as const, mimeType: "image/png", data: "YWJj" };
     const file = { file: new File(["mine"], "note.txt"), imagePreview: null, attachmentId: "new" };
     if (latest) carry.set(main, latest);
@@ -311,7 +312,7 @@ test("returning Home during submission cannot replace a claimed draft with unbou
     drafts.setAttachment("/a", { file: new File(["a"], "sent.txt"), imagePreview: null, attachmentId: "a" });
     saveLandingDraft("", "other draft");
     if (withFile) drafts.setAttachment(unbound, { file: new File(["b"], "other.txt"), imagePreview: null, attachmentId: "b" });
-    const claim = claimPlannerDraft(drafts, "/a", goal);
+    const claim = claimOpeningDraft(drafts, "/a", goal);
     goal.open("/a", drafts);
     assert.equal(goal.getSnapshot(), "");
     assert.equal(drafts.attachment("/a"), null);
@@ -337,7 +338,7 @@ test("quota rollback restores the submitted text and attachments together across
     goal.edit("/a", saved, true);
     goal.edit("/a", "newer unsaved text", false);
     drafts.setAttachment("/a", { file: new File(["a"], "note.txt"), imagePreview: null, attachmentId: "a" });
-    const claim = claimPlannerDraft(drafts, "/a", goal);
+    const claim = claimOpeningDraft(drafts, "/a", goal);
     assert.equal(loadLandingDraft("/a"), "");
     goal.open("/b", drafts);
     goal.edit("/b", "other", true);
@@ -347,7 +348,7 @@ test("quota rollback restores the submitted text and attachments together across
     assert.equal(goal.getSnapshot(), "newer unsaved text");
     assert.equal(drafts.attachment("/a")?.file.name, "note.txt");
     assert.equal(loadLandingDraft("/a"), saved);
-    const retry = claimPlannerDraft(drafts, "/a", goal);
+    const retry = claimOpeningDraft(drafts, "/a", goal);
     retry.settle("accepted");
     goal.open("/a", drafts);
     assert.equal(goal.getSnapshot(), "", "a successful retry retires both copies");
@@ -409,11 +410,11 @@ for (const mode of ["edited", "attached", "memory-only"]) test(
     const expected = mode === "edited" ? "updated" : "inherited";
     assert.equal(goal.getSnapshot(), expected, mode);
     assert.equal(drafts.attachment("/a"), attachment);
-    const sent = claimPlannerDraft(drafts, "/a", goal);
+    const sent = claimOpeningDraft(drafts, "/a", goal);
     sent.settle("rejected");
     assert.equal(goal.getSnapshot(), expected, mode);
     assert.equal(drafts.attachment("/a"), attachment);
-    claimPlannerDraft(drafts, "/a", goal).settle("accepted");
+    claimOpeningDraft(drafts, "/a", goal).settle("accepted");
     goal.open("/a", drafts);
     assert.equal(goal.getSnapshot(), "", mode);
     assert.equal(loadLandingDraft(""), "");
@@ -437,7 +438,7 @@ test("a lost Home reply never rearms a draft or notifies a different workspace",
   const drafts = new ComposerDrafts();
   const goal = new LandingGoal("/a");
   goal.edit("/a", "original", true);
-  const pending = claimPlannerDraft(drafts, "/a", goal);
+  const pending = claimOpeningDraft(drafts, "/a", goal);
   goal.open("/b", drafts);
   goal.edit("/b", "new draft", true);
   const notices: string[] = [];

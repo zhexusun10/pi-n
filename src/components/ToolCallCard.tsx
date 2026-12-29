@@ -30,7 +30,7 @@ import { TranscriptItem } from "../types";
 import { codeModeActivity, hasCallIssue } from "../services/codeModeGroups";
 import { formatToolDuration } from "../utils/toolTiming";
 import { copyTextToClipboard } from "../services/externalLink";
-import { toolResultTruncated, truncateToolText } from "../services/toolOutput";
+import { truncateToolText } from "../services/toolOutput";
 import { isExecutingBackgroundBash } from "../services/transcriptSettle";
 import { syncOverscrollContainment } from "../services/transcriptScroll";
 import { observeElementResize } from "../services/sharedResizeObserver";
@@ -274,7 +274,7 @@ export const ToolCallCard: React.FC<ToolCallCardProps> = React.memo(
     // Only the tool's own result truncation matters here. Bounded previews for
     // display (the 100 KiB result/argument cap) are an implementation detail and
     // must not present the tool call as truncated.
-    const isTruncated = useMemo(() => item.truncated ?? toolResultTruncated(undefined, resultText), [item.truncated, resultText]);
+    const isTruncated = item.truncated === true;
 
     // Detect masked subcommand step errors or real test failures (avoiding false positives from mere word FAIL)
     const hasWarning = useMemo(() => {

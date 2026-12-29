@@ -74,6 +74,7 @@ fn planner_steer_tracks_rpc_and_consumption_by_identity_across_replay() {
         for id in [&first, &second] {
             runtime
                 .emit(EventKind::PlannerSteerSubmitted {
+                    identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
                     receipt_in_metadata: true,
                     planning_id: planning_id.clone(),
                     request_id: id.clone(),
@@ -203,11 +204,13 @@ fn closed_input_persists_role_scoped_failures_before_answering_and_replaying_ret
         runtime.state = runtime.store.load(&run).unwrap();
     }
     // A retry must find the admission before attempting another RPC or abort.
-    let snapshot = send("interrupt_steer_planner").unwrap();
-    assert_eq!(
-        send("interrupt_steer").unwrap_err().message,
-        "Node RPC input closed"
-    );
+    let snapshot = send("steer_planner").unwrap();
+    assert_eq!(send("steer").unwrap_err().message, "Node RPC input closed");
+    for action in ["interrupt_steer_planner", "interrupt_steer"] {
+        let error = send(action).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert!(error.message.contains("already used"));
+    }
     for key in [planner, execution] {
         let receipts: Vec<_> = snapshot
             .events
@@ -542,6 +545,7 @@ fn planner_ack_timeout_is_unknown_and_a_late_ack_can_still_resolve_it() {
         .lock()
         .unwrap()
         .emit(EventKind::PlannerSteerSubmitted {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
             receipt_in_metadata: true,
             planning_id: planning_id.clone(),
             request_id: id.clone(),
@@ -590,6 +594,7 @@ fn retrying_without_images_is_idempotent_for_an_empty_image_list() {
         .lock()
         .unwrap()
         .emit(EventKind::PlannerSteerSubmitted {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
             receipt_in_metadata: true,
             planning_id: planning_id.clone(),
             request_id: id.clone(),
@@ -602,7 +607,12 @@ fn retrying_without_images_is_idempotent_for_an_empty_image_list() {
             "action":action, "runId":run_id, "planningId":planning_id, "requestId":id,
             "instruction":"inspect", "images":[],
         })).unwrap();
-        let retried = dispatch_control(request, &service).unwrap();
+        let result = dispatch_control(request, &service);
+        if action == "interrupt_steer_planner" {
+            assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
+            continue;
+        }
+        let retried = result.unwrap();
         assert_eq!(
             retried
                 .events
@@ -625,6 +635,7 @@ fn planner_retries_replay_only_the_original_attempt_and_payload_after_replacemen
     let count = {
         let mut rt = service.runtime.lock().unwrap();
         rt.emit(EventKind::PlannerSteerSubmitted {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
             receipt_in_metadata: true,
             planning_id: first.clone(),
             request_id: request_id.clone(),
@@ -652,10 +663,15 @@ fn planner_retries_replay_only_the_original_attempt_and_payload_after_replacemen
             "runId":run, "action":action, "requestId":request_id,
             "planningId":first, "instruction":"  inspect\n",
         });
-        let receipt = dispatch_control(serde_json::from_value(original.clone()).unwrap(), &service).unwrap();
-        assert_eq!(receipt.planning_id.as_deref(), Some(next.as_str()));
-        let key = DeliveryTarget::Planner(first.as_str()).request(&request_id);
-        assert_eq!(key.status(&receipt), Some(DeliveryStatus::Queued));
+        let receipt = dispatch_control(serde_json::from_value(original.clone()).unwrap(), &service);
+        if action == "steer_planner" {
+            let receipt = receipt.unwrap();
+            assert_eq!(receipt.planning_id.as_deref(), Some(next.as_str()));
+            let key = DeliveryTarget::Planner(first.as_str()).request(&request_id);
+            assert_eq!(key.status(&receipt), Some(DeliveryStatus::Queued));
+        } else {
+            assert_eq!(receipt.unwrap_err().code, ErrorCode::Conflict);
+        }
         for (field, conflict) in [
             ("planningId", json!(next)),
             ("instruction", json!("another message")),
@@ -706,6 +722,7 @@ fn planner_rejection_is_durable_and_is_not_mistaken_for_a_queued_message() {
         .lock()
         .unwrap()
         .emit(EventKind::PlannerSteerSubmitted {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
             receipt_in_metadata: true,
             planning_id: planning_id.clone(),
             request_id: id.clone(),

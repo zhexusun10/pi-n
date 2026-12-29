@@ -37,7 +37,7 @@ pub(super) fn settings_result(service: &Arc<Service>, run: Option<&str>, metadat
         None => serde_json::Value::Null,
         Some(id) if id != runtime.state.run_id => return Err("Settings Run changed".into()),
         Some(_) if metadata => run_queries::versioned_metadata(&runtime)?,
-        Some(_) => snapshot_wire(&runtime.state, false)?,
+        Some(_) => runtime.browser_wire()?,
     };
     Ok(SettingsResult {
         config: saved.config, hide_compile_mode: saved.hide_compile_mode,

@@ -23,7 +23,7 @@ impl RunCommand<'_> {
         crate::runtime::validate_run_settings(&config).map_err(ApiError::invalid)?;
         if let Some((run, seen)) = draft {
             let runtime = self.acquire(Some(&run), idle)?;
-            if !runtime.state.observed(&run, seen) || runtime.state.approved
+            if !runtime.state.observed(&run, seen) || runtime.state.approved()
                 || !RunDecision::Draft.is_current(&runtime.state, seen)
                 || !runtime.state.run_projection().capabilities.edit_graph.allowed
             {
@@ -63,10 +63,13 @@ impl RunCommand<'_> {
         run: String,
         request: crate::runtime::ManualNodeRequest,
     ) -> ApiResult<CapturedSnapshot> {
-        let repository = self
-            .acquire(Some(&run), |_| Ok(()))?
-            .source_repository()?
-            .ok_or("Missing config")?;
+        let repository = {
+            let runtime = self.acquire(Some(&run), |_| Ok(()))?;
+            if runtime.state.is_direct() {
+                return Err(ApiError::conflict("Direct cannot accept a manual graph node"));
+            }
+            runtime.source_repository()?.ok_or("Missing config")?
+        };
         let lock = source_lock(&repository)?;
         let _source_guard = lock.lock()?;
         let mut runtime = self.acquire(Some(&run), |service| {
@@ -87,7 +90,7 @@ impl RunCommand<'_> {
         self.commit(&mut runtime, vec![event])?;
         runtime.retire_after_manual_node();
         let snapshot = runtime.capture_snapshot();
-        if snapshot.approved && !snapshot.paused && snapshot.phase == RunPhase::Running {
+        if snapshot.approved() && !snapshot.paused && snapshot.phase == RunPhase::Running {
             drive_locked(self.service, runtime);
         }
         Ok(snapshot)

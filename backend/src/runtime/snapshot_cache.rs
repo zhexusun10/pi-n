@@ -4,8 +4,8 @@
 use super::Runtime;
 use crate::{
     api_contract::SnapshotDelta,
-    model::Snapshot,
-    snapshot_view::{snapshot_metadata, BrowserBase, OutputCursor},
+    model::{DirectRecovery, Snapshot},
+    snapshot_view::{full_snapshot, metadata_with_recovery, BrowserBase, OutputCursor},
 };
 use serde_json::Value;
 use std::{cell::RefCell, sync::{Arc, OnceLock}};
@@ -78,13 +78,14 @@ struct Full {
     run: String,
     version: String,
     value: OnceLock<Result<Arc<Value>, String>>,
+    recovery: Option<DirectRecovery>,
 }
 
 impl Full {
     fn read(&self, state: &Snapshot) -> Result<Arc<Value>, String> {
         self.value.get_or_init(|| {
             let started = std::time::Instant::now();
-            let value = Arc::new(snapshot_metadata(state)?);
+            let value = Arc::new(metadata_with_recovery(state, self.recovery.clone())?);
             if crate::trace_enabled() {
                 eprintln!(
                     "[Pi^n] [Projection] run={} events={} build_us={}",
@@ -110,6 +111,9 @@ impl std::ops::Deref for CapturedSnapshot {
 }
 
 impl CapturedSnapshot {
+    pub(crate) fn browser_wire(&self) -> Result<Value, String> {
+        full_snapshot(&self.state, self.full.recovery.clone())
+    }
     pub(crate) fn into_state(self) -> Snapshot { self.state }
     pub(crate) fn metadata(&self) -> Result<(String, Arc<Value>), String> {
         Ok((self.full.version.clone(), self.full.read(&self.state)?))
@@ -131,7 +135,7 @@ impl ProjectionCache {
         format!("{epoch}:{}", self.revision)
     }
 
-    fn slot(&self, state: &Snapshot, epoch: Uuid) -> Arc<Full> {
+    fn slot(&self, state: &Snapshot, epoch: Uuid, recovery: impl FnOnce() -> Option<DirectRecovery>) -> Arc<Full> {
         let mut full = self.full.borrow_mut();
         if let Some(entry) = full.as_ref().filter(|entry| entry.run == state.run_id) {
             return Arc::clone(entry);
@@ -140,13 +144,15 @@ impl ProjectionCache {
             run: state.run_id.clone(),
             version: self.version(epoch),
             value: OnceLock::new(),
+            recovery: recovery(),
         });
         *full = Some(Arc::clone(&entry));
         entry
     }
 
+    #[cfg(test)]
     fn read(&self, state: &Snapshot, epoch: Uuid) -> Result<Arc<Value>, String> {
-        self.slot(state, epoch).read(state)
+        self.slot(state, epoch, || None).read(state)
     }
 
     /// Return whether the client should be woken. A stream of raw bytes
@@ -234,15 +240,42 @@ impl Runtime {
         (self.epoch, self.cache.files)
     }
 
+    fn projection_slot(&self) -> Arc<Full> {
+        self.cache.slot(&self.state, self.epoch, || self.direct_recovery())
+    }
+
+    pub(crate) fn browser_wire(&self) -> Result<Value, String> {
+        full_snapshot(&self.state, self.projection_slot().recovery.clone())
+    }
+
+    /// A receipt may arrive after the old host exited. On a selected
+    /// conversation recheck only an unsettled claim, never start a worker
+    /// or convert the result to a durable recovery grant.
+    pub(crate) fn refresh_direct_recovery(&mut self) {
+        if !self.state.is_direct() { return; }
+        // A parked writer may have exited between maintenance sweeps.
+        // Revoke it before comparing the client's version, so an unchanged
+        // event cursor cannot hide the loss behind a "not modified" reply.
+        #[cfg(not(feature = "fixture"))]
+        self.reap_exited_launches();
+        let cached = self.cache.full.get_mut().as_ref()
+            .and_then(|slot| slot.recovery.as_ref())
+            .filter(|hint| matches!(hint.reason.as_str(), "verification_pending" | "host_lost"))
+            .cloned();
+        if cached.is_some() && cached != self.direct_recovery() {
+            self.update_projection(Change::Metadata);
+        }
+    }
+
     pub(crate) fn capture_snapshot(&self) -> CapturedSnapshot {
         CapturedSnapshot {
             state: self.state.clone(),
-            full: self.cache.slot(&self.state, self.epoch),
+            full: self.projection_slot(),
         }
     }
 
     pub(crate) fn browser_metadata(&self) -> Result<Arc<Value>, String> {
-        self.cache.read(&self.state, self.epoch)
+        self.projection_slot().read(&self.state)
     }
 
     pub(crate) fn browser_delta_base(&self, version: &str) -> Option<Arc<BrowserBase>> {
@@ -312,7 +345,7 @@ mod tests {
         let mut cache = ProjectionCache::default();
         let epoch = Uuid::new_v4();
         let mut state = Snapshot { run_id: "same".into(), ..Default::default() };
-        let pending = cache.slot(&state, epoch);
+        let pending = cache.slot(&state, epoch, || None);
         let before = state.clone();
         state.original_goal = "new".into();
         cache.advance(&state, Change::Durable);

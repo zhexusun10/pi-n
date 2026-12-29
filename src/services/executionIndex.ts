@@ -1,6 +1,6 @@
 import type { ChatMessage, GraphEvent, Snapshot } from "../types";
 import type { DeliveryDisplay } from "./apiContract.generated";
-import { isExecutionSteer, isSteerReceipt, recordedInputs, requestKey, requireExecutionDelivery } from "../lib/steerRecords";
+import { isExecutionSteer, isSteerReceipt, recordedInputs, requestKey, requireExecutionDelivery, requireQueuedInput } from "../lib/steerRecords";
 import type { ExecutionQueue, PlannerQueue } from "./composerDrafts";
 import { verifiedEventPrefix } from "./snapshotDelta";
 
@@ -17,7 +17,6 @@ export interface ExecutionEventIndex {
   // Mentions in log order include affected descendants, not just input owners.
   readonly byNode: Groups;
   readonly steers: Groups;
-  readonly stopped: ReadonlySet<string>;
   readonly firstTurnEdits: ReadonlyMap<string, GraphEvent>;
   readonly versionSource: ReadonlyMap<number, GraphEvent>;
   readonly serialImages: GraphEvent["images"];
@@ -67,7 +66,6 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
   const claims = new Map<string, Map<number, string>>();
   const waitingEdits = new Map<string, GraphEvent[]>();
   const steers = new Map<string, GraphEvent[]>();
-  const stopped = new Set<string>();
   const firstTurnEdits = new Map<string, GraphEvent>();
   const editRoots = new Map<number, number>();
   const latestVersion = new Map<number, GraphEvent>();
@@ -133,13 +131,13 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
       }
       case "execution_stop_requested":
         for (const id of event.execution_ids ?? []) {
-          stopped.add(id);
           append(byNode, owners.get(id), event);
         }
         break;
       case "merger_continued":
       case "node_messaged":
       case "invalidated":
+        if (type === "node_messaged") requireQueuedInput(event);
         inputs.add(event, id);
         break;
       case "conversation_edited": {
@@ -157,8 +155,8 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
         else if (previous && previous.target === event.target) versionSource.set(event.sequence, previous);
         break;
       }
-      case "routed":
-        if (!serialImages && event.plan_type === "serial" && event.images?.length) serialImages = event.images;
+      case "direct_opened":
+        serialImages = event.images;
         break;
     }
   }
@@ -212,7 +210,7 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
       return deliveries.get(requestKey(input.executionId, input.steerRequestId));
     }
   }
-  return { bySequence, byNode, executionId, steers, stopped, firstTurnEdits, versionSource, serialImages,
+  return { bySequence, byNode, executionId, steers, firstTurnEdits, versionSource, serialImages,
     planner, deliveryFor, receiptFor: input => deliveryFor(input)?.receipt,
     lookup, withdrawals, visibleEvents: withdrawals?.visibleEvents ?? events };
 }

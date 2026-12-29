@@ -172,7 +172,7 @@ test("oversized viewed snapshots keep only their versioned durable delta base un
   const runId = "large";
   const store = new RunSnapshotStore(wireSnapshot(runId));
   const snapshot: Snapshot = { ...wireSnapshot(runId, 2), phase: "running",
-    events: [{ sequence: 1, timestamp: 1, type: "node_messaged", instruction: "x".repeat(16 * 1024 * 1024) }] };
+    events: [{ sequence: 1, timestamp: 1, type: "node_messaged", queued: true, node: "task", instruction: "x".repeat(16 * 1024 * 1024) }] };
   store.finishPoll(store.beginPoll(runId)!, { version: "one", snapshot, activity: [] });
   const durable = store.latest(runId)!;
   store.updateView(view => ({ ...view, title: "preview" }));

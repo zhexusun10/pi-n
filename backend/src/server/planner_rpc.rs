@@ -162,45 +162,10 @@ fn read_candidate_graph(graph_path: &std::path::Path) -> Result<Graph, String> {
             error.kind()
         )
     })?;
-    let value: serde_json::Value = serde_json::from_str(&raw)
-        .map_err(|_| "Cannot read the current planning candidate: invalid JSON.".to_string())?;
-    let Some(obj) = value.as_object() else {
-        return Err("Cannot read the current planning candidate: invalid Graph IR structure.".into());
-    };
-    let valid_nodes = obj
-        .get("nodes")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|nodes| {
-            nodes.iter().all(|node| {
-                node.as_object().is_some_and(|item| {
-                    item.keys().all(|key| matches!(key.as_str(), "id" | "task" | "isolatedWorkspace"))
-                        && item.get("isolatedWorkspace").is_none_or(serde_json::Value::is_boolean)
-                        && item.get("id").is_some_and(serde_json::Value::is_string)
-                        && item.get("task").is_some_and(serde_json::Value::is_string)
-                })
-            })
-        });
-    let valid_edges = obj
-        .get("edges")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|edges| {
-            edges.iter().all(|edge| {
-                edge.as_object().is_some_and(|item| {
-                    item.keys()
-                        .all(|key| key == "from" || key == "to" || key == "feedback")
-                        && item.get("from").is_some_and(serde_json::Value::is_string)
-                        && item.get("to").is_some_and(serde_json::Value::is_string)
-                        && item
-                            .get("feedback")
-                            .is_some_and(serde_json::Value::is_boolean)
-                })
-            })
-        });
-    if !valid_nodes || !valid_edges {
-        return Err("Cannot read the current planning candidate: invalid Graph IR structure.".into());
-    }
-    serde_json::from_value(value).map_err(|_| {
-        "Cannot read the current planning candidate: invalid Graph IR structure.".to_string()
+    // Structural decoding belongs to Graph. Topology may still need repair.
+    serde_json::from_str(&raw).map_err(|error| {
+        let reason = if error.is_data() { "invalid Graph IR structure" } else { "invalid JSON" };
+        format!("Cannot read the current planning candidate: {reason}.")
     })
 }
 
@@ -851,7 +816,7 @@ mod tests {
         let svc = service.clone();
         let web = web_root.clone();
         let handle = thread::spawn(move || {
-            for _ in 0..6 {
+            for _ in 0..7 {
                 if let Ok(req) = srv.recv() {
                     handle_http_request(req, &svc, &web, port);
                 }
@@ -912,6 +877,15 @@ mod tests {
         assert_eq!(status, 200);
         let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(parsed["ok"], true);
+
+        // A misspelled workspace choice must not silently create a source writer.
+        let (status, _) = send(
+            &[("Authorization", &auth_header)],
+            r#"{"nodes":[{"id":"beta","task":"Build beta","isolated_workspace":true}]}"#,
+            "/internal/planner/edit_graph",
+        );
+        assert_eq!(status, 400);
+        assert_eq!(read_candidate_graph(&graph_path).unwrap().nodes.len(), 1);
 
         // 4. An overview returns the candidate node summary; selecting the
         //    node returns its complete task. Unknown IDs are errors.

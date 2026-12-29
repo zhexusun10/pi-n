@@ -31,6 +31,20 @@ fn opening() -> Vec<E> {
     ]
 }
 
+fn direct_opening(origin: crate::model::DirectOrigin) -> E {
+    E::DirectOpened {
+        goal: "work".into(),
+        config: serde_json::from_value(json!({"repository":"repo","model":"mock/one"})).unwrap(),
+        origin,
+        images: None,
+        literal_slash: false,
+    }
+}
+
+fn direct_running() -> Vec<E> {
+    vec![direct_opening(crate::model::DirectOrigin::Standalone), worker().remove(0)]
+}
+
 fn worker() -> Vec<E> {
     let execution = serde_json::from_value(json!({
         "id":"e", "node":"task", "sessionId":"s", "revision":1, "attempt":1, "status":"running",
@@ -44,6 +58,7 @@ fn worker() -> Vec<E> {
             fresh_restart: false,
         },
         E::NodeMessaged {
+            identity: Some(crate::model::InputIdentity::fixture(crate::model::InputAction::Intervene)),
             node: "task".into(),
             literal_slash: false,
             instruction: "follow-up".into(),
@@ -186,6 +201,74 @@ fn answer(id: &str) -> E {
 }
 
 #[test]
+fn direct_entry_owns_the_first_dispatch_without_a_proposal() {
+    use crate::model::DirectOrigin::*;
+    assert!(!check_all_cuts(&[]).execution_admitted());
+    let graph = check_all_cuts(&opening());
+    assert!(!graph.execution_admitted());
+    assert!(graph.approvable_draft());
+    assert_eq!(graph.graph.nodes[0].id, "task");
+    for origin in [Standalone, HomePrompt, HomePrepared, Imported] {
+        let mut events = vec![direct_opening(origin)];
+        let state = check_all_cuts(&events);
+        assert_eq!(state.direct_origin(), Some(origin));
+        assert_eq!(state.plan_type(), Some("serial"));
+        assert!(state.execution_admitted() && !state.approved());
+        assert_eq!(state.phase, RunPhase::Running);
+        assert_eq!(state.nodes["task"].status, "waiting");
+        assert_eq!(state.isolated_workspaces, Some(false));
+        assert!(state.executions.is_empty() && state.plan.is_some());
+        assert!(state.planning.is_none() && state.planning_id.is_none());
+        assert!(state.planning_turns.is_empty() && state.approval_sequence().is_none());
+        assert!(!state.approvable_draft() && !state.editable_draft());
+        let wire = snapshot_metadata(&state).unwrap();
+        assert!(wire.get("approved").is_none() && wire.get("approvalSequence").is_none());
+        assert_eq!(wire["turnOutcome"], json!({"status":"pending"}));
+        let actions = &wire["capabilities"];
+        for key in ["approve", "reject", "editGraph", "addManualNode", "continuePlanner", "editPlanner"] {
+            assert_eq!(actions[key]["allowed"], false, "{key}");
+        }
+        assert_eq!(actions["pause"]["allowed"], true);
+        assert!(RunDecision::DirectDispatch.is_current(&state, 0));
+        events.extend([E::Paused { paused: true }, E::StopRequested]);
+        let paused = check_all_cuts(&events);
+        assert!(paused.paused_direct_task() && paused.can_resume_node("task"));
+        assert!(!RunDecision::DirectDispatch.is_current(&paused, 0));
+        events.push(E::Paused { paused: false });
+        let resumed = check_all_cuts(&events);
+        assert_eq!(resumed.phase, RunPhase::Running);
+        assert!(resumed.execution_admitted() && !resumed.stop_requested);
+        assert!(!RunDecision::DirectDispatch.is_current(&resumed, 0));
+    }
+}
+
+#[test]
+fn imported_reply_is_silent_until_a_real_followup() {
+    let mut events = vec![direct_opening(crate::model::DirectOrigin::Imported)];
+    events.extend(worker().into_iter().filter(|e| !matches!(e, E::NodeMessaged { .. })));
+    events.push(E::ConversationBranched {
+        execution_id: "e".into(),
+        planner_history_bytes: None,
+        lineage: vec![],
+        opening_timestamp: None,
+        base_title: "parent".into(),
+    });
+    let state = check_all_cuts(&events);
+    assert_eq!(snapshot_metadata(&state).unwrap()["turnOutcome"],
+        json!({"status":"completed","sequence":12}));
+    let mut second = worker();
+    let E::Started { execution, .. } = &mut second[0] else { unreachable!() };
+    execution.id = "second".into();
+    execution.attempt = 2;
+    let E::Finished { execution_id, .. } = &mut second[2] else { unreachable!() };
+    *execution_id = "second".into();
+    events.extend(second.into_iter().filter(|e| !matches!(e, E::NodeMessaged { .. })));
+    let state = check_all_cuts(&events);
+    assert_eq!(snapshot_metadata(&state).unwrap()["turnOutcome"]["notification"]["source"],
+        json!({"kind":"execution","executionId":"second"}));
+}
+
+#[test]
 fn durable_turn_matrix() {
     let mut completed = delivery(false);
     let mut cases = vec![
@@ -203,8 +286,7 @@ fn durable_turn_matrix() {
         config.auto_approve = auto;
         cases.push((if auto { "auto" } else { "manual" }, proposal));
     }
-    let mut direct = completed[..4].to_vec();
-    direct[1] = E::Routed { plan_type: "serial".into(), images: None };
+    let mut direct = direct_running();
     direct.push(E::ExecutionStopRequested { execution_ids: vec!["e".into()] });
     cases.push(("draining", direct.clone()));
     direct.push(E::Failed {
@@ -244,7 +326,7 @@ fn durable_turn_matrix() {
             "empty" | "draining" | "cut" | "stop" => ("pending", None, None),
             "draft" | "auto" => ("awaiting_approval", Some(3), None),
             "manual" => ("awaiting_approval", Some(3), Some("p")),
-            "failure" => ("failed", Some(21), None),
+            "failure" => ("failed", Some(15), None),
             "completed" | "review" => ("completed", Some(18), Some("e")),
             "publication" | "renamed" | "duplicate" => ("completed", Some(24), Some("e")),
             "answer" => ("completed", Some(33), Some("old")),
@@ -425,8 +507,7 @@ fn missing_workspace_changes_admission_not_replayed_permissions() {
 #[test]
 fn typed_stop_and_failed_signal_are_not_interchangeable() {
     use crate::model::{ExecutionFailure, FailureKind};
-    let mut direct = delivery(false)[..4].to_vec();
-    direct[1] = E::Routed { plan_type: "serial".into(), images: None };
+    let mut direct = direct_running();
     direct.extend([E::Paused { paused: true }, E::StopRequested,
         E::ExecutionStopRequested { execution_ids: vec!["e".into()] }]);
     let pending = check_all_cuts(&direct);
@@ -442,7 +523,7 @@ fn typed_stop_and_failed_signal_are_not_interchangeable() {
             error: ExecutionFailure::new(kind, "stopped by user"), output_bytes: 0, metrics: None,
         });
         let data = snapshot_metadata(&check_all_cuts(&events)).unwrap();
-        assert_eq!(data["turnOutcome"], json!({"status":expected, "sequence":24}));
+        assert_eq!(data["turnOutcome"], json!({"status":expected, "sequence":18}));
         assert_eq!(data["nodes"]["task"]["failureKind"], json!(kind));
     }
 }

@@ -22,7 +22,7 @@ export function createPlanningStream(
   ): Promise<WireSnapshot> {
     const { revisionRunId, mode } = request;
     let owner: PlannerAdmission = { runId: revisionRunId };
-    const direct = mode === "serial";
+    if (mode !== undefined && mode !== "graph") throw new Error("Expected Compile opening");
     let following = false;
     // A checked receipt settles ownership before a cancellable projection
     // read. It grants neither Pi delivery nor a live queue.
@@ -35,16 +35,16 @@ export function createPlanningStream(
       if (!wireId(runId) || (planningId != null && !wireId(planningId))) throw new Error("Invalid planning receipt Run or attempt");
       const previous = owner.started;
       owner = admitPlanner(owner, "run_started", { runId, planningId });
-      if (owner.started === previous || (direct && previous)) return;
+      if (owner.started === previous) return;
       accepted();
-      onEvent({ type: "run_started", runId, ...(!direct && planningId && { planningId }) });
+      onEvent({ type: "run_started", runId, ...(planningId && { planningId }) });
     };
     const follow = (runId?: string, planningId?: string) => {
       signal?.throwIfAborted();
       if (runId != null || planningId != null) start(runId, planningId);
       signal?.throwIfAborted();
       // A silent pending receipt can still follow an exact start seen on SSE.
-      if (following || direct || !owner.runId || !owner.planningId) return;
+      if (following || !owner.runId || !owner.planningId) return;
       following = true;
       onEvent({ type: "planning_recovery", runId: owner.runId, planningId: owner.planningId });
     };
@@ -61,7 +61,7 @@ export function createPlanningStream(
       // A failed receipt can be the first evidence of an admitted turn.
       if ((status || owner.started !== "attempt") && failed.runId && failed.planningId) follow(failed.runId, failed.planningId);
       signal?.throwIfAborted();
-      const details = { planningId: direct ? undefined : failed.planningId ?? body.planningId, summary: body.summary };
+      const details = { planningId: failed.planningId ?? body.planningId, summary: body.summary };
       onEvent({ type: "error", error: body.error, ...details });
       throw Object.assign(error, details);
     };
@@ -78,9 +78,12 @@ export function createPlanningStream(
         switch (frame.event) {
           case "run_started":
             start(data?.runId, data?.planningId);
-            if (direct || owner.started === "attempt") transport.admitted();
+            if (owner.started === "attempt") transport.admitted();
             break;
-          case "route_decision": onEvent({ type: "route_decision", planType: data.planType }); break;
+          case "route_decision":
+            if (data?.planType !== "graph") throw new Error("Invalid Planner route");
+            onEvent({ type: "route_decision", planType: "graph" });
+            break;
           case "graph_preview": onEvent({ type: "graph_preview", graph: data.graph }); break;
           case "planner": onEvent({ type: "planner", raw: data.raw, event: data.event }); break;
           case "error": fail(data ?? {}); break;
@@ -110,6 +113,7 @@ export function createPlanningStream(
             throw new Error("Invalid Planner Run result");
           }
           original = validateRunSnapshot(result.snapshot);
+          if (original.planType !== "graph") throw new Error("Invalid Planner receipt");
           const admission = admitPlanner(owner, "complete", original);
           if (admission.planningId !== undefined && !wireId(admission.planningId)) throw new Error("Invalid planning receipt attempt");
           completed = admission;
@@ -120,6 +124,7 @@ export function createPlanningStream(
           // A later revision may have a different attempt, never an earlier cursor.
           if (!completed.runId) throw new Error("Missing Planner receipt Run");
           snapshot = validateRunSnapshot(await snapshotForRun(completed.runId, signal), completed.runId);
+          if (snapshot.planType !== "graph") throw new Error("Invalid Planner receipt");
           if (original) checkSnapshotOrder(original, snapshot);
         }
       } catch (error) {
@@ -131,7 +136,7 @@ export function createPlanningStream(
         settle();
       }
       signal?.throwIfAborted();
-      onEvent({ type: "complete", snapshot, completedPlanningId: direct ? undefined : completed.planningId });
+      onEvent({ type: "complete", snapshot, completedPlanningId: completed.planningId });
       return snapshot;
     }
     throw new Error(t("规划连接已结束，但未收到完成结果。请刷新检查规划记录后重试。"));

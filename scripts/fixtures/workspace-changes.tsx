@@ -160,17 +160,20 @@ function Fixture() {
     : [execution];
   const preview: Snapshot = {
     ...emptySnapshot, runId: "changes-run", config, planType: mode === "serial" ? "serial" : "graph",
-    approved: true, phase: running ? livePhase : "completed",
+    ...(mode !== "serial" && { approved: true }), phase: running ? livePhase : "completed",
     originalGoal: params.get("goal") ?? "Review the file changes in this conversation.", graph: { nodes: [{ id: "worker", task: "Implement the preview component." }], edges: [] },
     nodes: { worker: { canResume: false, status: mode === "waiting" ? "waiting" : running && livePhase !== "completed" ? "running" : "completed", revision: 1, head: null, instruction: "", error: null } },
     executions: mode === "planner" || mode === "merger" || mode === "waiting" ? [] : attempts,
     mergers: mode === "merger" ? [{ ...execution, id: "merger-execution", node: "merger" }] : [],
     fileChangesOmitted: true,
-    events: [{ sequence: revision + 1, timestamp: 1, type: "test_projection_changed" }],
+    events: mode === "serial"
+      ? [{ sequence: 1, timestamp: 1, type: "direct_opened" }, { sequence: revision + 2, timestamp: 2, type: "test_projection_changed" }]
+      : [{ sequence: revision + 1, timestamp: 1, type: "test_projection_changed" }],
   };
   // Both saved and streaming Planner card tests edit a draft during the toggle.
   const state = cardsMode && (!running || mode === "planner")
-    ? { ...preview, ...runFixture(preview.runId, revision + 1, running ? planningActivity : undefined) }
+    ? { ...preview, ...runFixture(preview.runId, preview.events.at(-1)!.sequence,
+      mode === "serial" ? { direct: "none" } : running ? planningActivity : undefined) }
     : preview;
   (window as any).changesAudit = {
     settle: () => setRunning(false), empty: () => setEmpty(true),
@@ -186,7 +189,7 @@ function Fixture() {
         stage: running ? "planning" : "completed", items: cardsMode ? plannerItems : [] } : workbenchDefaults.plannerStream}
       config={config}
       onOpenFile={request => { openRequests.push(request); }}
-      active={running} locked={false} pendingRequest={false} publishing={false} publicationFailed={false}
+      locked={false} pendingRequest={false}
       nodes={[]} edges={[]} nodeTypes={{}} edgeTypes={{}} tokens={tokens} />
   </div>;
 }

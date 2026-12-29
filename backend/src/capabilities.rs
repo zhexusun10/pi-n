@@ -40,7 +40,7 @@ pub(crate) struct RunCapabilities<'a> {
     #[ts(type = "number")]
     version: i64,
     scheduling: bool,
-    active: bool,
+    pub(crate) active: bool,
     live: bool,
     pub(crate) approve: RunAction,
     pub(crate) reject: RunAction,
@@ -79,6 +79,8 @@ impl Snapshot {
         use CapabilityReason::*;
         if !self.has_version() {
             Some(NoRun)
+        } else if self.is_direct() {
+            Some(WrongMode)
         } else if activity.planner_running {
             Some(Planning)
         } else if self.pending_planner_edit().is_some() {
@@ -91,7 +93,7 @@ impl Snapshot {
     }
 
     pub(crate) fn editable_draft(&self) -> bool {
-        !self.approved
+        matches!(self.entry, crate::model::RunEntry::Compile { approved: false })
             && self.has_version()
             && (matches!(self.phase, RunPhase::Rejected | RunPhase::AwaitingApproval)
                 || (self.phase == RunPhase::Completed && self.graph.nodes.is_empty()))
@@ -105,7 +107,7 @@ impl Snapshot {
         if self.result_writer_active() {
             return Some((Running, "Wait for the published result execution to finish"));
         }
-        if !self.approved {
+        if !self.execution_admitted() {
             return Some((NotApproved, "Approve the graph first"));
         }
         if !paused
@@ -129,7 +131,7 @@ impl Snapshot {
 
     fn manual_node_conflict(&self) -> Option<Block> {
         use CapabilityReason::*;
-        if !self.has_version() || self.plan_type.as_deref() == Some("serial") {
+        if !self.has_version() || self.plan_type() != Some("graph") {
             return Some((WrongMode, "Manual nodes require an existing Graph run"));
         }
         if self.result_writer_active() {
@@ -151,7 +153,7 @@ impl Snapshot {
                 "Wait for publication or the active follow-up to finish before adding a node",
             ));
         }
-        if !self.approved && !self.editable_draft() {
+        if !self.approved() && !self.editable_draft() {
             return Some((
                 NotDraft,
                 "Only an unapproved graph draft can be edited in place",
@@ -234,21 +236,20 @@ impl Snapshot {
     }
 
     pub(crate) fn run_projection(&self) -> RunProjection<'_> {
-        let planner = self.planner_projection();
         let activity = self.activity_facts();
         let approval_sequence = self.approval_sequence();
         let (can_resume, resumable) = self.recovery_hints_for(activity);
-        let capabilities = self.capabilities(activity, &planner, can_resume, approval_sequence);
+        let capabilities = self.capabilities(activity, can_resume, approval_sequence);
         RunProjection { activity, approval_sequence, can_resume, resumable, capabilities }
     }
 
     fn capabilities(
-        &self, activity: RunActivityFacts, planner: &PlannerProjection<'_>, can_resume: bool,
-        approval_sequence: Option<i64>,
+        &self, activity: RunActivityFacts, can_resume: bool, approval_sequence: Option<i64>,
     ) -> RunCapabilities<'_> {
         use CapabilityReason::*;
         let phase = self.phase;
-        let graph = self.plan_type.as_deref() == Some("graph");
+        let graph = self.plan_type() == Some("graph");
+        let planner: Option<PlannerProjection<'_>> = graph.then(|| self.planner_projection());
         let scheduling = self.graph_scheduling();
         let publication = phase.owns_publication();
         let writers = activity.has_active_executions();
@@ -268,7 +269,7 @@ impl Snapshot {
         };
         let planning =
             (activity.planner_running || phase == RunPhase::Planning).then_some(Planning);
-        let pending = self.pending_planner_edit().is_some().then_some(PendingEdit);
+        let pending = (graph && self.pending_planner_edit().is_some()).then_some(PendingEdit);
         let draft = self.draft_blocker(activity, approval_sequence);
         let retry = if phase != RunPhase::PublicationFailed || self.publication.is_none() {
             Some(NoPublication)
@@ -309,14 +310,15 @@ impl Snapshot {
             retry_publication: action(planning.or(pending).or(retry)),
             continue_planner: action(
                 planning
+                    .or((!graph).then_some(WrongMode))
                     .or(pending)
-                    .or(planner.continuation.is_err().then_some(NoPlanner)),
+                    .or(planner.is_some_and(|p| p.continuation.is_err()).then_some(NoPlanner)),
             ),
             edit_graph: action(
                 editable
                     .or(pending)
                     .or(active.then_some(Running))
-                    .or((!self.approved && !self.editable_draft()).then_some(NotDraft)),
+                    .or((!self.approved() && !self.editable_draft()).then_some(NotDraft)),
             ),
             add_manual_node: action(
                 planning

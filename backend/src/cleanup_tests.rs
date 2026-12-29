@@ -10,6 +10,10 @@ use uuid::Uuid;
 mod bench;
 
 fn setup() -> (tempfile::TempDir, PathBuf, Runtime) {
+    setup_run(false)
+}
+
+fn setup_run(direct: bool) -> (tempfile::TempDir, PathBuf, Runtime) {
     let temp = tempfile::tempdir().unwrap();
     let source = temp.path().join("source");
     fs::create_dir(&source).unwrap();
@@ -20,8 +24,12 @@ fn setup() -> (tempfile::TempDir, PathBuf, Runtime) {
     )
     .unwrap();
     let mut runtime = Runtime::open(&temp.path().join("data")).unwrap();
-    runtime.create(graph(), config).unwrap();
-    runtime.set_route("serial").unwrap();
+    if direct {
+        runtime.open_direct_fixture("test".into(), config, None).unwrap();
+    } else {
+        runtime.create(graph(), config).unwrap();
+        runtime.set_route("graph").unwrap();
+    }
     // This fixture allocates its current-format workspaces under its own temp
     // parent. Record that ownership explicitly before testing deletion/restart.
     runtime
@@ -39,9 +47,32 @@ fn setup() -> (tempfile::TempDir, PathBuf, Runtime) {
     (temp, source, runtime)
 }
 
+fn completed_graph() -> (tempfile::TempDir, PathBuf, Runtime) {
+    let (temp, source, mut runtime) = setup();
+    let id = Uuid::new_v4().to_string();
+    runtime.emit_outputs(vec![
+        EventKind::Approved { base: String::new() },
+        EventKind::Started {
+            execution: execution(&runtime, &id),
+            message_sequences: None,
+            fresh_restart: false,
+        },
+        EventKind::Finished {
+            execution_id: id,
+            head: String::new(),
+            output: String::new(),
+            output_bytes: 0,
+            metrics: None,
+        },
+        EventKind::Settled,
+    ]).unwrap();
+    assert_eq!(runtime.state.phase, "completed");
+    (temp, source, runtime)
+}
+
 #[test]
 fn deferred_cleanup_preserves_generation_source_and_active_writer_guards() {
-    let (temp, _source, mut runtime) = setup();
+    let (temp, _source, mut runtime) = setup_run(true);
     let workspace = temp
         .path()
         .join(".pi-n-worktrees")
@@ -609,7 +640,7 @@ fn deleting_a_run_releases_a_snapshot_only_completed_runs_still_record() {
 fn missing_source_cleans_recorded_workspaces_and_preserves_retired_layouts() {
     for moved in [false, true] {
         for operation in ["delete", "clear", "reset"] {
-            let (temp, source, mut runtime) = setup();
+            let (temp, source, mut runtime) = completed_graph();
             let id = runtime.state.run_id.clone();
             let mut owned = Vec::new();
             let mut unrelated = Vec::new();
@@ -794,7 +825,7 @@ fn committed_deletion_keeps_cleanup_on_failure_and_retries_after_restart() {
 
 #[test]
 fn failed_completed_run_cleanup_is_durable_and_stale_generations_are_cancelled() {
-    let (temp, _source, mut runtime) = setup();
+    let (temp, _source, mut runtime) = completed_graph();
     runtime
         .emit(EventKind::PublicationCompleted {
             head: "published".into(),
@@ -2175,30 +2206,7 @@ fn serial_runs_do_not_record_shadow_repo_ownership_when_shadow_exists() {
         "maxParallel": 1
     }))
     .unwrap();
-    runtime
-        .emit(EventKind::PlanningStarted {
-            goal: "direct question".into(),
-            config: cfg.clone(),
-            plan_type: None,
-            planning: crate::model::PlanningSummary::default(),
-        })
-        .unwrap();
-    runtime
-        .emit(EventKind::Routed {
-            plan_type: "serial".into(),
-            images: None,
-        })
-        .unwrap();
-    runtime
-        .emit(EventKind::Created {
-            goal: String::new(),
-            graph: graph(),
-            config: cfg,
-            planning_id: None,
-            planning: None,
-        })
-        .unwrap();
-    runtime.emit(EventKind::Approved { base: "".into() }).unwrap();
+    runtime.open_direct_fixture("direct question".into(), cfg, None).unwrap();
 
     let owned = runtime
         .store
@@ -2211,10 +2219,10 @@ fn serial_runs_do_not_record_shadow_repo_ownership_when_shadow_exists() {
         "serial run must not record Target::Shadow ownership: {owned:?}"
     );
 
-    // Batched serial creation (`emit_outputs`) must also observe `Routed("serial")`
-    // within the same batch before recording targets for `Created`/`Approved`.
+    // Opening and all later Direct bookkeeping must stay source-only.
+    assert!(!owned.iter().any(|target| matches!(target, Target::Workspace { .. })));
     drop(runtime);
-    let mut batched = Runtime::open(&root).unwrap();
+    let mut batched = Runtime::open_lazy(&root).unwrap();
     batched.state.run_id = Uuid::new_v4().to_string();
     let batched_cfg: Config = serde_json::from_value(serde_json::json!({
         "repository": source.to_string_lossy(),
@@ -2224,24 +2232,14 @@ fn serial_runs_do_not_record_shadow_repo_ownership_when_shadow_exists() {
     .unwrap();
     batched
         .emit_outputs(vec![
-            EventKind::PlanningStarted {
+            EventKind::DirectOpened {
                 goal: "batched direct".into(),
-                config: batched_cfg.clone(),
-                plan_type: None,
-                planning: crate::model::PlanningSummary::default(),
-            },
-            EventKind::Routed {
-                plan_type: "serial".into(),
+                config: batched_cfg.into(),
                 images: None,
+                literal_slash: false,
+                origin: crate::model::DirectOrigin::Standalone,
             },
-            EventKind::Created {
-                goal: String::new(),
-                graph: graph(),
-                config: batched_cfg,
-                planning_id: None,
-                planning: None,
-            },
-            EventKind::Approved { base: "".into() },
+            EventKind::Paused { paused: true },
         ])
         .unwrap();
     let batched_owned = batched

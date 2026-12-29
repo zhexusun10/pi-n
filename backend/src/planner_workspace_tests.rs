@@ -659,9 +659,9 @@ fn save_config_does_not_auto_approve_draft_while_planner_is_active() {
     let (_temp, _repo, service, mut config) = setup(false);
     let run_id = {
         let mut runtime = service.runtime.lock().unwrap();
-        runtime.state.approved = false;
+        runtime.state.entry = crate::model::RunEntry::Compile { approved: false };
         runtime.state.phase = "awaiting_approval".into();
-        runtime.state.plan_type = Some("graph".into());
+        runtime.state.entry = crate::model::RunEntry::Compile { approved: runtime.state.approved() };
         runtime.state.run_id.clone()
     };
     config.auto_approve = true;

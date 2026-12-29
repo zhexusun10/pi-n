@@ -1,4 +1,4 @@
-//! Create and bind a Run, then record the selected execution route.
+//! Compile creation. Only a graph can be a proposal for approval.
 use super::*;
 use crate::model::RunPhase;
 
@@ -15,6 +15,14 @@ impl From<String> for CreationError {
 
 impl From<&str> for CreationError {
     fn from(message: &str) -> Self { Self::Invalid(message.into()) }
+}
+
+impl CreationError {
+    fn message(self) -> String {
+        match self {
+            Self::Invalid(message) | Self::Commit(message) => message,
+        }
+    }
 }
 
 enum Creation<'a> {
@@ -51,9 +59,29 @@ impl Runtime {
             planning_id,
             planning,
             Creation::Planned,
-        ).map_err(|error| match error {
-            CreationError::Invalid(message) | CreationError::Commit(message) => message,
-        })
+        ).map_err(CreationError::message)
+    }
+
+    pub(crate) fn commit_initial_plan(
+        &mut self,
+        graph: Graph,
+        config: Config,
+        summary: &crate::model::PlanningSummary,
+    ) -> Result<(), String> {
+        if self.state.phase != RunPhase::Planning
+            || self.state.planning_id.as_ref() != Some(&summary.planning_id)
+            || self.state.plan_type() != summary.plan_type.as_deref()
+        {
+            return Err("Initial planning attempt changed before commit".into());
+        }
+        self.create_run(
+            self.state.original_goal.clone(),
+            graph,
+            config,
+            Some(summary.planning_id.clone()),
+            Some(summary.clone()),
+            Creation::Planned,
+        ).map_err(CreationError::message)
     }
 
     pub(crate) fn create_manual_graph(
@@ -91,19 +119,18 @@ impl Runtime {
             && self.state.planning_id == planning_id;
         if completing_planning {
             if let Some(frozen) = &self.state.config {
-                config.feedback_enabled = frozen.feedback_enabled;
-                config.isolated_workspaces_enabled = frozen.isolated_workspaces_enabled;
+                config.apply_workspace_preferences(frozen);
             }
         } else {
             self.apply_graph_settings(&mut config)?;
         }
         graph.normalize_workspaces(config.isolated_workspaces_enabled);
         Self::validate_feedback_additions(&graph, None, config.feedback_enabled)?;
-        crate::compiler::compile_for_route(
-            &graph,
-            planning.as_ref().and_then(|p| p.plan_type.as_deref()),
-        )
-        .map_err(|errors| serde_json::to_string(&errors).unwrap_or_default())?;
+        if planning.as_ref().and_then(|p| p.plan_type.as_deref()).is_some_and(|route| route != "graph") {
+            return Err("Only Compile can create a draft".into());
+        }
+        crate::compiler::compile_for_route(&graph, Some("graph"))
+            .map_err(|errors| serde_json::to_string(&errors).unwrap_or_default())?;
         #[cfg(feature = "fixture")]
         if !known_engine(&config.engine) {
             return Err("Unknown test actuator".into());
@@ -192,37 +219,20 @@ impl Runtime {
     }
 
     pub fn set_route(&mut self, plan_type: &str) -> Result<(), String> {
-        self.set_route_with_images(plan_type, None)
-    }
-
-    pub fn set_route_with_images(
-        &mut self,
-        plan_type: &str,
-        images: Option<Vec<ImageAttachment>>,
-    ) -> Result<(), String> {
-        let valid_phase = self.state.phase == RunPhase::AwaitingApproval
-            || (plan_type == "graph"
-                && !self.state.approved
-                && self.state.graph.nodes.is_empty()
-                && self.state.phase == RunPhase::Completed);
-        if !valid_phase
-            || !matches!(plan_type, "serial" | "graph")
-            || (plan_type == "serial"
-                && !(self.state.graph.nodes.len() == 1 && self.state.graph.nodes[0].id == "task"))
+        if plan_type != "graph" || self.state.plan_type() != Some("graph")
+            || !(self.state.awaiting_approval()
+                || (!self.state.approved() && self.state.graph.nodes.is_empty()
+                    && self.state.phase == RunPhase::Completed))
         {
             return Err("Invalid execution route or routing phase".into());
         }
         #[cfg(not(feature = "fixture"))]
-        if plan_type == "graph" && self.state.isolated_workspaces.is_none() {
+        if self.state.isolated_workspaces.is_none() {
             crate::native::require_graph_execution()?;
         }
-        let images = images.filter(|imgs| !imgs.is_empty());
-        if self.state.plan_type.as_deref() == Some(plan_type) && images.is_none() {
+        if self.state.events.iter().any(|event| matches!(event.kind, EventKind::Routed { .. })) {
             return Ok(());
         }
-        self.emit(EventKind::Routed {
-            plan_type: plan_type.into(),
-            images,
-        })
+        self.emit(EventKind::Routed { plan_type: "graph".into(), images: None })
     }
 }

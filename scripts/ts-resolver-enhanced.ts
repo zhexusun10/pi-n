@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { registerHooks } from "node:module";
+import { piOutputBinding } from "./pi-baseline.mjs";
 import { extname, resolve, sep, dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -48,8 +49,11 @@ function loadPiAliases(): SourceAlias[] {
 	return piAliases;
 }
 
+const outputBinding = piOutputBinding();
 registerHooks({
 	resolve(specifier, context, nextResolve) {
+		const output = outputBinding(specifier, context.parentURL);
+		if (output) return { url: output, shortCircuit: true };
 		// Frontend-only tests can resolve local imports without a Pi source checkout.
 		if (specifier.startsWith("@earendil-works/")) {
 			let matchedPattern: string | undefined;

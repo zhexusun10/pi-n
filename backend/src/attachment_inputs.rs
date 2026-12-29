@@ -421,23 +421,33 @@ pub(crate) fn referenced_unscoped_ids(
     ids
 }
 
-/// Record cleanup ownership for any unscoped pre-run attachments referenced by
-/// a newly created Run's goal or tasks, plus the Run's own attachment directory.
+/// Resolve ownership before taking the database write lock. An opening can
+/// then publish attachment ownership in the same transaction as the Run.
+pub(crate) fn adoption_targets<'a>(
+    root: &Path,
+    run_id: &str,
+    texts: impl IntoIterator<Item = &'a str>,
+) -> BTreeSet<Target> {
+    let mut targets = BTreeSet::new();
+    if Uuid::parse_str(run_id).is_ok() {
+        for text in texts {
+            for id in referenced_unscoped_ids(root, run_id, text) {
+                targets.insert(Target::data(BUCKET, &id));
+            }
+        }
+    }
+    targets
+}
+
+/// Record cleanup ownership for unscoped pre-run attachments referenced
+/// by an existing Run or a new graph's goal and tasks.
 pub(crate) fn adopt_for_run(
     root: &Path,
     store: &Store,
     run_id: &str,
     texts: &[&str],
 ) -> Result<(), String> {
-    if Uuid::parse_str(run_id).is_err() {
-        return Ok(());
-    }
-    let mut targets = BTreeSet::new();
-    for text in texts {
-        for id in referenced_unscoped_ids(root, run_id, text) {
-            targets.insert(Target::data(BUCKET, &id));
-        }
-    }
+    let targets = adoption_targets(root, run_id, texts.iter().copied());
     if !targets.is_empty() {
         store.remember_cleanup_targets(run_id, &targets)?;
     }

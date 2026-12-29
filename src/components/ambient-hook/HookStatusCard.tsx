@@ -5,7 +5,7 @@ import { locale, t } from "../../i18n";
 import { CollapsibleCardBody } from "../CollapsibleCardBody";
 import type { HookActivity, HookArtifacts, HookListenerRuntime } from "../../services/ambientHook";
 import { HOOK_GUIDE_SEPARATOR, HOOK_MESSAGE_PREFIX } from "../../services/ambientHookMessage";
-import { ComposerModels } from "../../services/composerCommands";
+import { ComposerModels } from "../../features/conversation/composerModels";
 import { ambientApi } from "../../services/backend/ambient";
 
 interface Props {

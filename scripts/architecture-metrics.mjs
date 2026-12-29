@@ -15,6 +15,7 @@ const rel = file => relative(root, file).replaceAll('\\', '/');
 export const bindings = [
   'engine/pi-compat.ts', 'engine/pi-provider-compat.ts', 'engine/pi-storage-compat.ts', 'engine/pi-session-compat.ts',
   'engine/pi-transcript-compat.ts', 'engine/pi-history-compat.ts', 'engine/pi-cli-compat.ts', 'engine/pi-host-urls.ts',
+  'engine/pi-output-compat.ts',
 ];
 const moduleRoots = ['engine', 'src'];
 const localPath = file => moduleRoots.some(dir => file === dir || file.startsWith(dir + '/'));

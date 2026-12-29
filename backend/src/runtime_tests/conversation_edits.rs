@@ -3,9 +3,7 @@ use super::*;
 #[test]
 fn node_edit_reserves_the_marker_before_touching_pi_and_recovers_the_same_writer() {
     for route in ["serial", "graph"] {
-        let (_temp, _, mut runtime) = setup(true, single());
-        runtime.set_route(route).unwrap();
-        runtime.approve().unwrap();
+        let (_temp, _, mut runtime) = setup_admitted(route, single());
         let mut first = runtime.jobs().unwrap().remove(0);
         prepare_edit_job(&mut runtime, &mut first);
         finish_retained_turn(&mut runtime, &first);
@@ -65,9 +63,7 @@ fn node_edit_reserves_the_marker_before_touching_pi_and_recovers_the_same_writer
 
 #[test]
 fn editing_an_earlier_serial_turn_branches_pi_and_supersedes_later_executions() {
-    let (_temp, source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let (_temp, source, mut runtime) = setup_direct(true);
     let first = runtime.jobs().unwrap().remove(0);
     record_session(&runtime, &first.execution);
     runtime
@@ -151,9 +147,7 @@ fn editing_a_repeated_steer_uses_its_log_cursor_and_can_reedit_the_retained_pref
     for route in ["serial", "graph"] {
         let mut graph = single();
         graph.nodes[0].isolated_workspace = Some(false);
-        let (_temp, _source, mut runtime) = setup(true, graph);
-        runtime.set_route(route).unwrap();
-        runtime.approve().unwrap();
+        let (_temp, _source, mut runtime) = setup_admitted(route, graph);
         let mut first = runtime.jobs().unwrap().remove(0);
         prepare_edit_job(&mut runtime, &mut first);
         let time = first.execution.started_at;
@@ -198,6 +192,7 @@ fn editing_a_repeated_steer_uses_its_log_cursor_and_can_reedit_the_retained_pref
         for request_id in ["earlier", "later"] {
             runtime
                 .emit(EventKind::Steered {
+                    identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                     execution_id: first.execution.id.clone(),
                     node: "task".into(),
                     instruction: "继续 中文🚀".into(),
@@ -367,9 +362,7 @@ fn editing_a_repeated_steer_uses_its_log_cursor_and_can_reedit_the_retained_pref
 #[test]
 fn reordered_execution_edits_keep_only_prior_deliveries_after_replay() {
     use serde_json::json;
-    let (_temp, _, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let (_temp, _, mut runtime) = setup_direct(true);
     let job = runtime.jobs().unwrap().remove(0);
     let e = &job.execution;
     let start = runtime.state.events.iter().find(|event| matches!(
@@ -380,6 +373,7 @@ fn reordered_execution_edits_keep_only_prior_deliveries_after_replay() {
     // timestamps, even after Pi's rewrite, cannot distinguish these rows.
     for id in ["later", "selected", "second", "withdrawn", "first"] {
         runtime.emit(EventKind::Steered {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
             execution_id: e.id.clone(), node: e.node.clone(), request_id: id.into(),
             instruction: "same".into(), images: None,
         }).unwrap();
@@ -482,6 +476,7 @@ fn inherited_edits_cut_the_delivery_log_and_only_move_the_current_writer() {
     let mut submissions = BTreeMap::new();
     for id in ["later", "selected", "kept"] {
         rt.emit(EventKind::Steered {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
             execution_id: original.id.clone(),
             node: "task".into(),
             request_id: id.into(),
@@ -706,9 +701,7 @@ fn inherited_edits_cut_the_delivery_log_and_only_move_the_current_writer() {
 #[test]
 fn previous_node_version_is_owned_by_its_edit_not_the_next_fresh_start() {
     use serde_json::{json, Value};
-    let (_temp, _, mut rt) = setup(true, single());
-    rt.set_route("serial").unwrap();
-    rt.approve().unwrap();
+    let (_temp, _, mut rt) = setup_direct(true);
     let job = rt.jobs().unwrap().remove(0);
     let first = &job.execution;
     let file = feedback_workspace::history(&rt, &job, &job.task);
@@ -756,9 +749,7 @@ fn previous_node_version_is_owned_by_its_edit_not_the_next_fresh_start() {
 
 #[test]
 fn a_text_only_edit_scans_only_the_retained_prefix() {
-    let (_temp, _source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let (_temp, _source, mut runtime) = setup_direct(true);
     let first = runtime.jobs().unwrap().remove(0);
     let time = first.execution.started_at;
     let session_dir = runtime.root.join("sessions").join(&first.execution.id);
@@ -838,9 +829,7 @@ fn editing_a_consumed_steer_keeps_the_opening_task_and_branches_at_the_steer() {
         for running in [true, false] {
             let mut graph = single();
             graph.nodes[0].isolated_workspace = Some(false);
-            let (_temp, _source, mut runtime) = setup(true, graph);
-            runtime.set_route(route).unwrap();
-            runtime.approve().unwrap();
+            let (_temp, _source, mut runtime) = setup_admitted(route, graph);
             let mut first = runtime.jobs().unwrap().remove(0);
             prepare_edit_job(&mut runtime, &mut first);
             let mut retained = Vec::new();
@@ -849,6 +838,7 @@ fn editing_a_consumed_steer_keeps_the_opening_task_and_branches_at_the_steer() {
                 let request = Uuid::new_v4().to_string();
                 runtime
                     .emit(EventKind::Steered {
+                        identity: crate::model::InputIdentity::fixture(crate::model::InputAction::Steer),
                         execution_id: first.execution.id.clone(),
                         node: "task".into(),
                         instruction: instruction.into(),
@@ -947,9 +937,7 @@ fn editing_a_consumed_steer_keeps_the_opening_task_and_branches_at_the_steer() {
 #[cfg(not(feature = "fixture"))]
 #[test]
 fn editing_a_node_turn_retires_the_runs_parked_serial_shell() {
-    let (_temp, _source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let (_temp, _source, mut runtime) = setup_direct(true);
     let first = runtime.jobs().unwrap().remove(0);
     let session_dir = runtime.root.join("sessions").join(&first.execution.id);
     fs::create_dir_all(&session_dir).unwrap();
@@ -1012,7 +1000,7 @@ fn editing_an_execution_opened_by_queued_node_messaged_replaces_that_claimed_eve
     prepare_edit_job(&mut runtime, &mut u1);
     // Queue a NodeMessaged turn on `worker` while it waits on `upstream`.
     assert!(runtime
-        .queue_waiting_node_message("worker", "queued follow-up", None, None, false)
+        .queue_waiting_node_message("worker", "queued follow-up", None, None)
         .unwrap());
     let queued_seq = runtime.state.events.last().unwrap().sequence;
     finish_retained_turn(&mut runtime, &u1);
@@ -1056,9 +1044,7 @@ fn editing_an_execution_opened_by_queued_node_messaged_replaces_that_claimed_eve
 
 #[test]
 fn editing_a_running_node_stops_its_execution_and_branches_from_the_start() {
-    let (_temp, source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let (_temp, source, mut runtime) = setup_direct(true);
     let first = runtime.jobs().unwrap().remove(0);
     record_session(&runtime, &first.execution);
     runtime
@@ -1174,9 +1160,8 @@ fn editing_serial_slash_turns_uses_the_selected_pi_entry_not_the_command_spellin
     ] {
         let mut graph = single();
         graph.nodes[0].task = text.into();
-        let (_temp, source, mut runtime) = setup(true, graph);
-        runtime.set_route("serial").unwrap();
-        runtime.approve().unwrap();
+        let (_temp, source, mut runtime, config) = runtime_fixture(true, &graph);
+        runtime.open_direct_fixture(text.into(), config, None).unwrap();
         let first = runtime.jobs().unwrap().remove(0);
         runtime.finish(&first.execution, Ok((String::new(), "done".into()))).unwrap();
         let session = runtime.root.join("sessions").join(&first.execution.id);
@@ -1195,9 +1180,7 @@ fn editing_serial_slash_turns_uses_the_selected_pi_entry_not_the_command_spellin
 
 #[test]
 fn editing_serial_initial_turn_updates_goal_without_replacing_the_run() {
-    let (_temp, source, mut runtime) = setup(true, single());
-    runtime.set_route("serial").unwrap();
-    runtime.approve().unwrap();
+    let (_temp, source, mut runtime) = setup_direct(true);
     let first = runtime.jobs().unwrap().remove(0);
     runtime
         .finish(

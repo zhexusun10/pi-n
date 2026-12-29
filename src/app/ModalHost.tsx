@@ -6,7 +6,7 @@ import { AnimatePresence } from "motion/react";
 import type { ConversationIndex } from "../features/conversation/conversationIndex";
 import type { RunSnapshotStore } from "../services/runSnapshotStore";
 import type { ConfirmModalState } from "../components/modals/ConfirmModal";
-import type { Config } from "../types";
+import type { Config, PlanMode } from "../types";
 import { editableGraphDraft } from "../services/snapshotOrdering";
 import { capabilityReason, runPermissions } from "../lib/runCapabilities";
 import { workspaceKey } from "../services/workspaceConversations";
@@ -42,6 +42,7 @@ type Props = {
   repositoryBlocked: boolean;
   setError: (message: string) => void;
   currentRunId: string;
+  currentRunMode?: PlanMode;
   dataPath: string;
   previousDataPath?: string;
   onDismissDataNotice: () => void;
@@ -56,7 +57,7 @@ type Props = {
 
 export const ModalHost = memo(function ModalHost({
   modal, setModal, confirmModal, setConfirmModal, index, config, busy, repositoryBlocked, setError,
-  snapshots, currentRunId, dataPath, previousDataPath, onDismissDataNotice, envOverrides, focusUpdate, onCloseSettings, onSaveConfig, onSaveGraph,
+  snapshots, currentRunId, currentRunMode, dataPath, previousDataPath, onDismissDataNotice, envOverrides, focusUpdate, onCloseSettings, onSaveConfig, onSaveGraph,
   onApprove, onSelectMatch,
 }: Props) {
   useEffect(() => {
@@ -94,6 +95,7 @@ export const ModalHost = memo(function ModalHost({
         {modal === "settings" && (
           <SettingsModal key="settings-modal" isOpen onClose={onCloseSettings} config={config}
             dataPath={dataPath} envOverrides={envOverrides} conversationScoped={!!currentRunId}
+            directConversation={!!currentRunId && currentRunMode === "serial"}
             focusUpdate={focusUpdate} onSaveConfig={onSaveConfig} />
         )}
         {modal === "editor" && state && (

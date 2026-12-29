@@ -91,6 +91,8 @@ export interface PromptBoxProps
   onSubmit?: SubmitMessage;
   placeholder?: string;
   disabled?: boolean;
+  /** Keep the local draft editable when this Run can no longer accept input. */
+  draftOnly?: boolean;
   isBusy?: boolean;
   compact?: boolean;
   isWorking?: boolean;

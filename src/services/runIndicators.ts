@@ -1,5 +1,5 @@
-import type { ConversationSummary, RuntimeActivity, WireSnapshot } from "../types";
-import { plannerRunning, runHasActiveExecutions, runHasLiveWork, summaryHasWriter } from "../lib/runPhase";
+import type { ConversationModelConfig, ConversationSummary, RuntimeActivity, WireSnapshot } from "../types";
+import { plannerRunning, runHasActiveExecutions } from "../lib/runPhase";
 import { runCompletionEvidence, sameCompletion, type RunCompletionEvidence } from "./runCompletion";
 
 export interface RunIndicator {
@@ -14,12 +14,12 @@ export interface RunIndicator {
 // Prefer the actual running models over future role settings. Retain the
 // providers at settlement, when completed executions no longer look active.
 function usageProviders(snapshot: WireSnapshot, previous?: readonly string[], completed?: RunCompletionEvidence["source"]) {
-  const config = snapshot.modelConfig ?? snapshot.config;
+  const config: ConversationModelConfig | null = snapshot.modelConfig ?? snapshot.config;
   const providers = new Set<string>();
   const add = (model?: string) => {
     if (model?.includes("/")) providers.add(model.split("/", 1)[0]);
   };
-  if (plannerRunning(snapshot) || snapshot.phase === "planning" || completed?.kind === "planning") {
+  if (snapshot.planType === "graph" && (plannerRunning(snapshot) || snapshot.phase === "planning" || completed?.kind === "planning")) {
     add(snapshot.planning?.roles?.planner?.model || config?.roleModels?.planner?.model || config?.model);
   }
   const worker = config?.roleModels?.nodeAgent?.model || config?.model;
@@ -67,14 +67,14 @@ interface Entry extends RunIndicator {
   observedSequence?: number;
 }
 type Entries = Record<string, Entry>;
-type Summary = Pick<ConversationSummary, "runId" | "phase" | "hasActiveExecutions" | "plannerRunning" | "lastSequence">;
+type Summary = Pick<ConversationSummary, "runId" | "phase" | "live" | "hasActiveExecutions" | "plannerRunning" | "lastSequence">;
 
 export function mergeSummaryIndicators(previous: Entries, summaries: Iterable<Summary>, local: ReadonlySet<string>) {
   let next = previous;
   for (const summary of summaries) {
     const { runId, phase } = summary;
     if (!runId || !phase) continue;
-    const durableWorking = runHasLiveWork(phase) || summaryHasWriter(summary);
+    const durableWorking = summary.live === true;
     const working = durableWorking || local.has(runId);
     const current = next[runId];
     // Only the initial index establishes history. Refreshing the sidebar

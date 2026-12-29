@@ -156,6 +156,7 @@ fn log_failure_drains_tools_but_never_invents_a_consumption_cursor() {
         .lock()
         .unwrap()
         .emit(EventKind::PlannerSteerSubmitted {
+            identity: crate::model::InputIdentity::fixture(crate::model::InputAction::SteerPlanner),
             receipt_in_metadata: true,
             planning_id: planning_id.clone(),
             request_id: id.clone(),

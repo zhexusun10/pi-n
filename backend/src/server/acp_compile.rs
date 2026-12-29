@@ -214,7 +214,7 @@ fn bind_turn(
     let selected = runtime.store.selected_run()?;
     if let Some(id) = &selected {
         if *id != runtime.state.run_id
-            || runtime.state.plan_type.as_deref() != Some("graph")
+            || runtime.state.plan_type() != Some("graph")
             || !runtime.state.config.as_ref().is_some_and(|current| {
                 current.repository == config.repository
                     || crate::path_identity::same_repository_binding(

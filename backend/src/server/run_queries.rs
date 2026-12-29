@@ -251,6 +251,27 @@ pub(super) fn cold_snapshot(
         }
     }
     let Projection { state, revision, .. } = versioned_projection(primary, &reader, id)?;
+    // A selected, interrupted Direct conversation needs a current check
+    // of the exact owner. A history preview never enters this path. Avoid
+    // giving a waiting projection a history version that will never expire.
+    if state.is_direct() && (state.paused || state.can_resume_node("task")) {
+        if polling { return Ok(None); }
+        let owner = service_for_run(primary, id, false)?;
+        let mut runtime = owner.runtime.lock()?;
+        if runtime.state.run_id != id { return Err(ApiError::lookup_busy()); }
+        runtime.refresh_direct_recovery();
+        let mut projected = if metadata {
+            Arc::unwrap_or_clone(runtime.browser_metadata().map_err(ApiError::internal)?)
+        } else {
+            runtime.browser_wire().map_err(ApiError::internal)?
+        };
+        if body["compact"] == true {
+            if let Some(events) = projected["events"].as_array_mut() {
+                events.retain(|event| event["type"] != "output");
+            }
+        }
+        return if versioned { reply(runtime.snapshot_version(), Some(projected)) } else { Ok(Some(projected)) };
+    }
     // An orphaned writer must still go through serialized crash recovery. Its
     // output can advance without changing the business-event watermark.
     if needs_owner(&state) {

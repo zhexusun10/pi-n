@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { runFixture } from "./fixtures/run-snapshot.ts";
-import { wireSnapshot } from "./fixtures/wire-snapshot.ts";
+import { directSnapshot, wireSnapshot } from "./fixtures/wire-snapshot.ts";
 
 test("a newer authoritative attempt owns Continue even with an old local failure", async () => {
   const { plannerContinuation } = await import("../src/services/planningRecovery.ts");
@@ -314,27 +314,67 @@ test("workbench remount does not replay an unconfirmed selection", async () => {
 
 test("Planner launch destinations exclude conflicting wire selectors and local previews", async () => {
   const { plannerRequest } = await import("../src/features/planner/application/launch.ts");
-  const { defaultConfig: config } = await import("../src/types.ts");
+  const { defaultConfig } = await import("../src/types.ts");
+  const config = { ...defaultConfig, repository: "/repo", model: "test/base", feedbackEnabled: true,
+    postTaskReview: true, isolatedWorkspacesEnabled: true, autoApprove: true,
+    roleModels: { nodeAgent: { model: "test/node", thinkingLevel: "high" as const }, planner: { model: "test/planner" } },
+  };
+  const direct = { repository: "/repo", model: "test/base", thinkingLevel: config.thinkingLevel,
+    roleModels: { nodeAgent: { model: "test/node", thinkingLevel: "high" } } };
   const images = [{ type: "image" as const, mimeType: "image/png", data: "local preview" }];
   const workbench = { workbenchSessionId: "home:selected", sessionBinding: "binding" };
   const input = { goal: " /goal ", options: { images, literalSlash: true } };
   const opening = { instance: workbench.workbenchSessionId, sessionBinding: workbench.sessionBinding,
     ticket: "ticket", goal: "/goal" };
-  const target = { kind: "new", mode: "serial", workbench } as const;
-  assert.deepEqual(plannerRequest({ ...input, target, options: { ...input.options, opening } }, config),
-    { goal: "/goal", mode: "serial", config, images, literalSlash: true, ...workbench, openingTicket: "ticket" });
-  assert.throws(() => plannerRequest({ ...input, target: { ...target, workbench: undefined },
-    options: { ...input.options, opening } }, config), /another workbench/);
+  const { directRequest } = await import("../src/features/direct/application/launch.ts");
+  const prepared = { ...input, options: { ...input.options, opening } };
+  assert.deepEqual(directRequest({ ...prepared, workbench }, config),
+    { goal: "/goal", config: direct, images, literalSlash: true, ...workbench, openingTicket: "ticket" });
+  assert.throws(() => directRequest(prepared, config), /another workbench/);
+  assert.throws(() => directRequest({ ...prepared, workbench: { ...workbench, sessionBinding: "stale" } }, config),
+    /another workbench/);
+  assert.deepEqual(directRequest(input, config), { goal: "/goal", config: direct, images, literalSlash: true });
+  assert.deepEqual(directRequest({ ...input, workbench }, config),
+    { goal: "/goal", config: direct, images, literalSlash: true, ...workbench });
   const base = { goal: "/goal", mode: "graph", config };
-  assert.throws(() => plannerRequest({ ...input, target,
-    options: { ...input.options, opening: { ...opening, sessionBinding: "stale" } } }, config), /another workbench/);
   for (const [target, expected] of [
-    [{ kind: "new", mode: "serial" }, { mode: "serial", images, literalSlash: true }],
-    [{ kind: "new", mode: "serial", workbench }, { mode: "serial", images, literalSlash: true, ...workbench }],
+    [{ kind: "new", mode: "graph" }, { images, literalSlash: true }],
+    [{ kind: "new", mode: "graph", workbench }, { images, literalSlash: true, ...workbench }],
     [{ kind: "revision", runId: "r" }, { revisionRunId: "r", images, literalSlash: true }],
     [{ kind: "continue", runId: "r", planningId: "p" }, { revisionRunId: "r", continuePlanningId: "p" }],
     [{ kind: "replacement", runId: "r", editSequence: 12 }, { revisionRunId: "r", editSequence: 12 }],
   ] as const) {
     assert.deepEqual(plannerRequest({ ...input, target }, config), { ...base, ...expected });
   }
+});
+
+test("Direct provisional views and wire snapshots carry only the source and Node settings", async () => {
+  const { defaultConfig } = await import("../src/types.ts");
+  const { openingView } = await import("../src/features/conversation/application/openingLifecycle.ts");
+  const { directConfig } = await import("../src/services/configFields.ts");
+  const { validateSnapshot, applySnapshotDelta } = await import("../src/services/snapshotDelta.ts");
+  const config = { ...defaultConfig, repository: "/direct", model: "test/base",
+    roleModels: { planner: { model: "test/planner" } }, autoApprove: true,
+    isolatedWorkspacesEnabled: true, feedbackEnabled: true, postTaskReview: true };
+  const expected = { repository: "/direct", model: "test/base", thinkingLevel: config.thinkingLevel };
+  const msg = { id: "turn", role: "user" as const, text: "open" };
+  assert.deepEqual(openingView("pending-1", "serial", config, msg.text, msg).state.config, expected);
+  assert.equal(openingView("pending-2", "graph", config, msg.text, msg).state.config, config);
+  assert.deepEqual(directConfig(config), expected);
+  const direct = validateSnapshot({ ...directSnapshot("direct"), config: expected });
+  const graph = validateSnapshot({ ...wireSnapshot("compile"), config });
+  assert.deepEqual(graph.config, config);
+  assert.throws(() => validateSnapshot({ ...graph, config: expected }), /snapshot/);
+  const delta = { baseVersion: "a", version: "b", afterSequence: 1, events: [], removed: [] };
+  for (const field of ["maxParallel", "maxFeedback", "autoApprove", "postTaskReview",
+    "feedbackEnabled", "isolatedWorkspacesEnabled", "environment"]) {
+    const mixed = { ...expected, [field]: false };
+    assert.throws(() => validateSnapshot({ ...direct, config: mixed }), /snapshot/);
+    assert.throws(() => applySnapshotDelta(direct, "a", "b", { ...delta, set: { config: mixed } }), /snapshot/);
+  }
+  const planner = { model: "test/base", thinkingLevel: "off", roleModels: config.roleModels };
+  assert.throws(() => validateSnapshot({ ...direct, config: { ...expected, ...planner } }), /snapshot/);
+  assert.throws(() => validateSnapshot({ ...direct, modelConfig: planner }), /snapshot/);
+  assert.throws(() => validateSnapshot({ ...direct, isolatedWorkspaces: false }), /snapshot/);
+  assert.deepEqual(config.roleModels.planner, { model: "test/planner" });
 });

@@ -578,7 +578,7 @@ test('original image caches evict by bytes and recency without retiring a mounte
   const session = (sessionOriginalKey: string) => readOriginalImage({ sessionOriginalKey }, read);
   assert.equal(await session(key), null);
   assert.equal((await session(second))?.size, 60 * 1024 * 1024);
-  indexOriginalImagePathsFromEvents([{ type: 'node_messaged', sequence: 1, timestamp: 1, images: [other] }], 'run');
+  indexOriginalImagePathsFromEvents([{ type: 'node_messaged', queued: true, node: 'task', instruction: '', sequence: 1, timestamp: 1, images: [other] }], 'run');
   invalidateOriginalImages('run');
   assert.equal(await session(second), null);
 });
@@ -587,13 +587,13 @@ test('a managed original path takes precedence over a matching compressed previe
   t.after(() => invalidateOriginalImages());
   const preview = { type: 'image' as const, mimeType: 'image/png', data: 'same-preview' };
   const sessionOriginalKey = rememberSessionOriginalImage(preview, new Blob(['first original']));
-  indexOriginalImagePathsFromEvents([{ type: 'node_messaged', sequence: 1, timestamp: 1, images: [preview] }], 'first');
+  indexOriginalImagePathsFromEvents([{ type: 'node_messaged', queued: true, node: 'task', instruction: '', sequence: 1, timestamp: 1, images: [preview] }], 'first');
   const managed = new Blob(['second original']);
   const target = { sessionOriginalKey, originalPath: '/root/attachment-inputs/second/id/file.png' };
   assert.equal(await readOriginalImage(target, async () => managed), managed);
   assert.equal(await readOriginalImage(target, async () => { throw new Error('expected cache hit'); }), managed);
   const attached = { ...preview, originalPath: target.originalPath };
-  indexOriginalImagePathsFromEvents([{ type: 'node_messaged', sequence: 2, timestamp: 2, images: [attached] }], 'second');
+  indexOriginalImagePathsFromEvents([{ type: 'node_messaged', queued: true, node: 'task', instruction: '', sequence: 2, timestamp: 2, images: [attached] }], 'second');
   assert.equal(resolveOriginalImagePath(preview, 'first'), undefined);
   assert.equal(resolveOriginalImagePath(preview, 'second'), target.originalPath);
   assert.equal(await readOriginalImage({ sessionOriginalKey, runId: 'second' }, async () => managed), null);
@@ -612,7 +612,7 @@ test('matching previews in different Runs retain independent managed paths, incl
   t.after(() => invalidateOriginalImages());
   const preview = { type: 'image' as const, mimeType: 'image/png', data: 'same-preview' };
   const index = (path: string, run?: string) => indexOriginalImagePathsFromEvents([
-    { type: 'node_messaged', sequence: 1, timestamp: 1, images: [{ ...preview, originalPath: path }] },
+    { type: 'node_messaged', queued: true, node: 'task', instruction: '', sequence: 1, timestamp: 1, images: [{ ...preview, originalPath: path }] },
   ], run);
   index('/first.png', 'first');
   index('/second.png', 'second');
@@ -634,7 +634,7 @@ test('replaying another conversation cannot claim an unsent original by thumbnai
   const image = { type: 'image' as const, mimeType: 'image/png', data: 'same-preview' };
   const original = new Blob(['private draft']);
   const sessionOriginalKey = rememberSessionOriginalImage(image, original);
-  indexOriginalImagePathsFromEvents([{ type: 'node_messaged', sequence: 1, timestamp: 1, images: [{ ...image }] }], 'unrelated');
+  indexOriginalImagePathsFromEvents([{ type: 'node_messaged', queued: true, node: 'task', instruction: '', sequence: 1, timestamp: 1, images: [{ ...image }] }], 'unrelated');
   const read = (runId?: string) => readOriginalImage({ sessionOriginalKey, runId }, async () => original);
   assert.equal(await read('unrelated'), null);
   assert.equal(await read(), original);
@@ -643,7 +643,7 @@ test('replaying another conversation cannot claim an unsent original by thumbnai
 test('original image deletion fences in-flight loads and leaves other Runs cached', async t => {
   t.after(() => invalidateOriginalImages());
   const image = { type: 'image' as const, mimeType: 'image/png', data: 'small', originalPath: '/pre-run/image' };
-  indexOriginalImagePathsFromEvents([{ type: 'node_messaged', sequence: 1, timestamp: 1, images: [image] }], 'run');
+  indexOriginalImagePathsFromEvents([{ type: 'node_messaged', queued: true, node: 'task', instruction: '', sequence: 1, timestamp: 1, images: [image] }], 'run');
   const target = { originalPath: image.originalPath, sessionOriginalKey: imageAttachmentFingerprint(image) };
   const other = { originalPath: '/other', runId: 'other' };
   const read = async () => new Blob(['image']);

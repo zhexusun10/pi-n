@@ -12,19 +12,18 @@ fn lost_workbench_input_cannot_restart_as_text_before_started() {
     for kind in [WorkbenchInput::Prepared, WorkbenchInput::Prompt] {
         let graph = single();
         let (_tmp, _, mut rt, config) = runtime_fixture(true, &graph);
-        let plan = PlanningSummary {
-            planning_id: Uuid::new_v4().to_string(),
-            plan_type: Some("serial".into()),
-            workbench_input: Some(kind),
-            ..Default::default()
+        let origin = match kind {
+            WorkbenchInput::Prompt => DirectOrigin::HomePrompt,
+            WorkbenchInput::Prepared => DirectOrigin::HomePrepared,
         };
-        rt.create_with_planning("opening".into(), graph, config, Some(plan.planning_id.clone()), Some(plan)).unwrap();
-        rt.set_route("serial").unwrap();
-        rt.approve().unwrap();
+        rt.state.run_id = Uuid::new_v4().to_string();
+        rt.emit(EventKind::DirectOpened {
+            goal: "opening".into(), config: config.into(), origin, images: None, literal_slash: false,
+        }).unwrap();
         rt.pause(true).unwrap();
         let id = rt.state.run_id.clone();
         let mut recovered = rt.open_run(&id).unwrap();
-        assert_eq!(recovered.state.planning.as_ref().unwrap().workbench_input, Some(kind));
+        assert_eq!(recovered.state.direct_origin().unwrap().workbench_input(), Some(kind));
         let cursor = recovered.state.event_cursor();
         assert!(recovered.resume_node("task").unwrap_err().contains("original Pi host"));
         assert!(recovered.intervene("task", "additional input").unwrap_err().contains("original Pi host"));
@@ -42,10 +41,7 @@ fn direct() -> (TempDir, Runtime, PathBuf) {
     let graph = single();
     let (tmp, _source, mut rt, mut config) = runtime_fixture(true, &graph);
     config.model = OLD.into();
-    rt.create_with_goal(graph.nodes[0].task.clone(), graph, config)
-        .unwrap();
-    rt.set_route("serial").unwrap();
-    rt.approve().unwrap();
+    rt.open_direct_fixture(graph.nodes[0].task.clone(), config, None).unwrap();
     let first = rt.jobs().unwrap().remove(0);
     finish_retained_turn(&mut rt, &first);
     rt.jobs().unwrap();
@@ -94,6 +90,7 @@ fn saved_opening_claim_survives_checkpoints_but_never_restores_a_launch() {
     let session_id = rt.state.latest_attempt("task").unwrap().session_id.clone();
     let request_id = Uuid::new_v4().to_string();
     rt.emit(EventKind::Invalidated {
+        identity: Some(crate::model::InputIdentity::fixture(crate::model::InputAction::Intervene)),
         replaces_sequence: None,
         target: "task".into(), nodes: vec!["task".into()], instruction: "/native".into(),
         request_id: Some(request_id.clone()), prepared_session: Some(session_id.clone()),
@@ -227,6 +224,12 @@ fn mismatched_receipt_never_authorizes_replay_or_an_empty_continue() {
         let bytes = format!("{history}{row}\n");
         fs::write(&file, &bytes).unwrap();
         rt.state = rt.store.load(&rt.state.run_id).unwrap();
+        let before = rt.state.event_cursor();
+        assert_eq!(rt.direct_recovery().unwrap().action, DirectRecoveryAction::Wait);
+        assert!(rt.check_direct_delivery().is_err());
+        assert_eq!(rt.state.event_cursor(), before);
+        // Force the internal scheduling path too. It must independently fail
+        // even when a caller bypasses the public recovery command.
         rt.resume_node("task").unwrap();
         let err = rt.jobs().err().expect("ambiguous input must not dispatch");
         assert!(err.contains("Cannot verify Pi input delivery"), "{err}");
@@ -593,8 +596,11 @@ fn provider_switch_replays_unread_input_and_edits_the_original_claim() {
         "task",
         text,
         Some(vec![image]),
-        Some(Uuid::new_v4().to_string()),
-        true,
+        Some((Uuid::new_v4().to_string(), InputIdentity {
+            literal_slash: true,
+            branch_sequence: Some(rt.state.event_cursor()),
+            ..InputIdentity::fixture(InputAction::Intervene)
+        })),
     )
     .unwrap();
     let claim = rt.state.events.last().unwrap().sequence;
@@ -681,10 +687,7 @@ fn editing_an_unread_rejection_keeps_the_exact_previous_tip() {
 fn an_unread_opening_can_be_edited_with_only_a_pi_header() {
     let graph = single();
     let (_tmp, _source, mut rt, config) = runtime_fixture(true, &graph);
-    rt.create_with_goal(graph.nodes[0].task.clone(), graph, config)
-        .unwrap();
-    rt.set_route("serial").unwrap();
-    rt.approve().unwrap();
+    rt.open_direct_fixture(graph.nodes[0].task.clone(), config, None).unwrap();
     let job = rt.jobs().unwrap().remove(0);
     let e = &job.execution;
     let dir = rt.node_session_directory(e).unwrap();

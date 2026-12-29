@@ -40,7 +40,7 @@ export function completedDownstream(state: Snapshot, target: string): ManualNode
   });
 }
 
-export function CreateNodeForm({ state, feedbackEnabled = state.config?.feedbackEnabled ?? false, busy, manual, saving = false, onCancel, onSave, onRequestConfirmation }: {
+export function CreateNodeForm({ state, feedbackEnabled = !!state.config && "feedbackEnabled" in state.config && !!state.config.feedbackEnabled, busy, manual, saving = false, onCancel, onSave, onRequestConfirmation }: {
   state: Snapshot;
   feedbackEnabled?: boolean;
   busy: boolean;

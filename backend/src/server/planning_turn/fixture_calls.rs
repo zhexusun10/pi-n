@@ -26,12 +26,6 @@ pub(in crate::server) fn fixture_graph(goal: String, config: Config) -> FixtureP
     }
 }
 
-pub(in crate::server) fn fixture_direct(goal: String, config: Config) -> FixturePlan {
-    let mut plan = fixture_graph(goal, config);
-    plan.request.mode = Some("serial".into());
-    plan
-}
-
 impl FixturePlan {
     pub(in crate::server) fn revision(mut self, run: Option<String>) -> Self {
         self.request.revision_run_id = run;
@@ -40,11 +34,6 @@ impl FixturePlan {
 
     pub(in crate::server) fn continuation(mut self, planning: Option<&str>) -> Self {
         self.request.continue_planning_id = planning.map(str::to_owned);
-        self
-    }
-
-    pub(in crate::server) fn images(mut self, images: Option<Vec<ImageAttachment>>) -> Self {
-        self.request.images = images;
         self
     }
 

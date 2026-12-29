@@ -1,19 +1,28 @@
-import type { RunActivityFacts, RunCapabilities, Snapshot, TurnOutcome } from "../../src/services/apiContract.generated.ts";
+import type { Config, DirectConfig, RunActivityFacts, RunCapabilities, Snapshot, TurnOutcome } from "../../src/services/apiContract.generated.ts";
 import { runCapabilitiesFixture } from "./run-capabilities.ts";
 
 type Action = Exclude<keyof RunCapabilities, "runId" | "version" | "active" | "live" | "scheduling">;
-type Observation = Pick<Snapshot, "runId" | "eventCursor" | "activityFacts" | "capabilities" |
+type Observation = Pick<Snapshot, "workbench" | "runId" | "eventCursor" | "activityFacts" | "capabilities" |
   "canResume" | "canContinuePlanner" | "approvalSequence" | "turnOutcome">;
 type Scenario = Partial<Pick<Observation, "canResume" | "canContinuePlanner" | "approvalSequence" | "turnOutcome">> &
   Partial<Pick<RunCapabilities, "active" | "live" | "scheduling">> & {
     allow?: Action[];
+    direct?: "resume" | "wait" | "new" | "reinvoke" | "none";
+    workbench?: Partial<Snapshot["workbench"]>;
     activity?: (keyof RunActivityFacts)[];
   };
 
-export function fixtureConfig(fields: Partial<NonNullable<Snapshot["config"]>> & { repository: string }): NonNullable<Snapshot["config"]> {
+export function fixtureConfig(fields: Partial<Config> & { repository: string }): Config {
   return { model: "test/model", thinkingLevel: "off", maxParallel: 2, maxFeedback: 3, autoApprove: false, ...fields };
 }
 
+// Match the Direct wire allowlist independently of the application mapper.
+export function fixtureDirectConfig(fields: Partial<DirectConfig> & { repository: string }): DirectConfig {
+  const { repository, model = "test/model", thinkingLevel = "off", roleModels } = fields;
+  return { repository, model, thinkingLevel, ...(roleModels?.nodeAgent && { roleModels: { nodeAgent: roleModels.nodeAgent } }) };
+}
+
+const idleWorkbench = { blocksEdits: false, sourceFollowup: false, resumingPausedWork: false, hasOtherFailures: false };
 const idle: RunActivityFacts = {
   plannerRunning: false, executionRunning: false, nodeRunning: false,
   mergerRunning: false, resultRunning: false, publishing: false,
@@ -26,8 +35,8 @@ export function homeFixture(): Snapshot & { runId: ""; eventCursor: 0 } {
   }
   return {
     runId: "", phase: "", graph: { nodes: [], edges: [] }, nodes: {}, executions: [], mergers: [], events: [],
-    originalGoal: "", config: null, plan: null, approved: false, paused: false, base: "", feedbackCounts: {},
-    eventCursor: 0, capabilities, activityFacts: { ...idle },
+    originalGoal: "", config: null, plan: null, paused: false, base: "", feedbackCounts: {},
+    eventCursor: 0, capabilities, workbench: { ...idleWorkbench }, activityFacts: { ...idle },
     canResume: false, canContinuePlanner: false, turnOutcome: { status: "pending" },
   };
 }
@@ -42,7 +51,11 @@ export function runFixture(runId: string, eventCursor: number, scenario: Scenari
   for (const key of allow) capabilities[key] = { allowed: true };
   const activityFacts = { ...idle };
   for (const key of activity) activityFacts[key] = true;
-  return { runId, eventCursor, capabilities, activityFacts, approvalSequence, canResume, canContinuePlanner, turnOutcome };
+  const direct = scenario.direct;
+  return { runId, eventCursor, capabilities, activityFacts, ...(!direct && { approvalSequence }),
+    canResume, canContinuePlanner, turnOutcome, workbench: { ...idleWorkbench,
+      ...(direct && { directRecovery: { action: direct, reason: "fixture", recoverySequence: eventCursor } }),
+      ...scenario.workbench } };
 }
 
 // Explicit live observations. Activity is never a grant.

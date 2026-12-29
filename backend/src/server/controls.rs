@@ -1,5 +1,5 @@
 //! Node and Planner controls, steer delivery and conversation edits.
-use crate::model::RunPhase;
+use crate::model::{InputAction, InputIdentity, RunPhase};
 use super::*;
 use crate::api_contract::{ControlAction, ControlRequest, StreamingBehavior};
 use crate::engine::mailbox::{InputSlot, Reservation};
@@ -31,17 +31,15 @@ impl ControlAction {
     }
 }
 
-/// Normalize once, before a receipt lookup or an interrupt. The wire lane
-/// and literal-slash behavior are not a second identity for a retry.
+/// Freeze the observed target and effective delivery intent before resolving
+/// a live writer. A retry must carry the same business identity even after IPC.
 struct Input {
     action: ControlAction,
-    command_instance: Option<String>,
+    identity: InputIdentity,
     run_id: String,
     request_id: String,
     instruction: String,
     images: Option<Vec<ImageAttachment>>,
-    literal_slash: bool,
-    behavior: StreamingBehavior,
 }
 
 impl Input {
@@ -65,15 +63,31 @@ impl Input {
                 _ if action.is_planner_input() => "Enter a planning message",
                 _ => "Enter a steering message",
             })?;
+        let intent = match action {
+            ControlAction::Intervene => InputAction::Intervene,
+            ControlAction::Steer => InputAction::Steer,
+            ControlAction::InterruptSteer => InputAction::InterruptSteer,
+            ControlAction::ContinueMerger => InputAction::ContinueMerger,
+            ControlAction::SteerPlanner => InputAction::SteerPlanner,
+            ControlAction::InterruptSteerPlanner => InputAction::InterruptSteerPlanner,
+            _ => return Err(ApiError::invalid("Expected an input action")),
+        };
+        let follow_up = matches!(intent, InputAction::Intervene | InputAction::Steer | InputAction::SteerPlanner)
+            && matches!(request.streaming_behavior, Some(StreamingBehavior::FollowUp));
         Ok(Self {
             action,
-            command_instance: request.command_instance,
+            identity: InputIdentity {
+                action: intent,
+                execution_id: request.execution_id,
+                branch_sequence: request.branch_sequence,
+                command_instance: request.command_instance,
+                literal_slash: request.literal_slash.unwrap_or_default() && instruction.starts_with('/'),
+                follow_up,
+            },
             run_id,
             request_id,
             instruction: instruction.into(),
             images,
-            literal_slash: request.literal_slash.unwrap_or_default(),
-            behavior: request.streaming_behavior.unwrap_or_default(),
         })
     }
 
@@ -82,8 +96,8 @@ impl Input {
     }
 
     fn queued(&self, slot: InputSlot, message: &str, rework: Option<&str>) -> Reservation {
-        let lane = if self.interrupt() { StreamingBehavior::Steer } else { self.behavior };
-        slot.queued_with_context(message, self.literal_slash, self.images.as_deref(), lane, rework)
+        let lane = if self.identity.follow_up { StreamingBehavior::FollowUp } else { StreamingBehavior::Steer };
+        slot.queued_with_context(message, self.identity.literal_slash, self.images.as_deref(), lane, rework)
     }
 
     fn runtime<'a>(&self, service: &'a Service) -> ApiResult<MutexGuard<'a, Runtime>> {
@@ -94,9 +108,76 @@ impl Input {
         Ok(runtime)
     }
 
-    fn matches(&self, text: &str, images: Option<&[ImageAttachment]>) -> bool {
-        text == self.instruction
-            && images.unwrap_or_default() == self.images.as_deref().unwrap_or_default()
+    /// Look up the immutable submission, never infer its target from a current
+    /// execution or from a later delivery of the same queued turn.
+    fn recorded(&self, state: &Snapshot, owner: &str) -> ApiResult<bool> {
+        let Some(event) = state.recorded_input(self.action.is_planner_input(), &self.request_id)
+            .map_err(ApiError::conflict)? else { return Ok(false) };
+        let conflict = || ApiError::conflict("Input request ID was already used for another message or target");
+        let (identity, target, text, images, writer) = match &event.kind {
+            EventKind::PlannerSteerSubmitted { identity, planning_id, instruction, images, .. } =>
+                (identity, planning_id, instruction, images, None),
+            EventKind::MergerContinued { identity, node, previous_execution_id, instruction, images, .. }
+                if identity.execution_id.as_ref() == Some(previous_execution_id) =>
+                (identity, node, instruction, images, None),
+            EventKind::Steered { identity, execution_id, node, instruction, images, .. }
+                if identity.execution_id.as_ref().is_none_or(|id| id == execution_id) =>
+                (identity, node, instruction, images, Some(execution_id)),
+            EventKind::NodeMessaged { identity: Some(identity), node, instruction, images, queued: true, .. }
+            | EventKind::Invalidated { identity: Some(identity), target: node, instruction, images, human: true, .. } =>
+                (identity, node, instruction, images, None),
+            _ => return Err(conflict()),
+        };
+        if target != owner || text != &self.instruction
+            || images.as_deref().unwrap_or_default() != self.images.as_deref().unwrap_or_default()
+            || (identity != &self.identity && !self.claimed_intervention(state, owner, event, identity))
+        {
+            return Err(conflict());
+        }
+        if let Some(id) = writer {
+            if let Some(error) = DeliveryTarget::Execution(id.as_str()).request(&self.request_id).failure(state) {
+                return Err(ApiError::conflict(error));
+            }
+        }
+        Ok(true)
+    }
+
+    /// A Compile queue entry can also be queried at its exact Started claim.
+    /// Direct's observed branch and a prepared call's original owner cannot be
+    /// replaced by this proof, nor can a retry inherit a later attempt.
+    fn claimed_intervention(
+        &self,
+        state: &Snapshot,
+        node: &str,
+        event: &crate::model::Event,
+        original: &InputIdentity,
+    ) -> bool {
+        if state.plan_type() != Some("graph") || original.action != InputAction::Intervene
+            || original.execution_id.is_some() || original.branch_sequence.is_some()
+            || original.command_instance.is_some()
+            || !matches!(event.kind, EventKind::NodeMessaged { queued: true, .. }
+                | EventKind::Invalidated { human: true, .. })
+        {
+            return false;
+        }
+        let Some(id) = &self.identity.execution_id else { return false };
+        let Some((_, start)) = state.turn_admission(id) else { return false };
+        let at_claim = InputIdentity { execution_id: Some(id.clone()), ..original.clone() };
+        self.identity == at_claim && start.sequence > event.sequence && matches!(&start.kind,
+            EventKind::Started { execution, message_sequences: Some(ids), .. }
+                if execution.node == node && ids.contains(&event.sequence))
+    }
+
+    fn check_branch(&self, state: &Snapshot, node: &str) -> ApiResult<()> {
+        if self.action != ControlAction::Intervene || self.identity.execution_id.is_some() {
+            return Ok(());
+        }
+        match self.identity.branch_sequence {
+            Some(seen) if state.observed(&self.run_id, seen)
+                && RunDecision::NodeEdit(node).is_current(state, seen) => Ok(()),
+            None if !state.is_direct() => Ok(()),
+            _ => Err(ApiError::conflict("Conversation branch changed; review the current conversation before sending")),
+        }
     }
 }
 
@@ -121,6 +202,7 @@ impl ControlRequest {
             planning_id: None,
             streaming_behavior: None,
             literal_slash: None,
+            branch_sequence: None,
             draft_sequence: None,
             recovery_sequence: None,
             direct_start_index: None,
@@ -130,7 +212,7 @@ impl ControlRequest {
 
     fn send_input(mut self, mut command: RunCommand<'_>) -> ApiResult<CapturedSnapshot> {
         let planner = self.action.is_planner_input();
-        let execution = self.execution_id.take();
+        let execution = self.execution_id.clone();
         let owner = if planner {
             if self.node.is_some() || execution.is_some() {
                 return Err(ApiError::invalid("Inconsistent Planner input owner"));
@@ -150,18 +232,26 @@ impl ControlRequest {
         let input = Input::normalize(self)?;
         let gate = input_gate(&input.run_id, planner, &input.request_id)?;
         let _guard = gate.lock()?;
-        // A Merger continuation has the same (Run, node, execution) address
-        // as a steer. Validate it before either intent or receipt lookup.
+        // Keep the business gate until receipt publication. A replay, conflict
+        // or stale branch must not reserve Pi or create an external intent.
         let service = command.service;
         let runtime = command.acquire(Some(&input.run_id), |_| Ok(()))?;
+        if input.recorded(&runtime.state, &owner)? {
+            return Ok(runtime.capture_snapshot());
+        }
+        if !planner && input.action != ControlAction::ContinueMerger {
+            input.check_branch(&runtime.state, &owner)?;
+            return input.send_node(command, runtime, owner);
+        }
+        if runtime.state.is_direct() {
+            return Err(ApiError::conflict("Direct has no Planner or Merger input target"));
+        }
         command.intent(&runtime, ExternalEffect::DeliverInput)?;
         drop(runtime);
         if planner {
             input.send_planner(service, owner)
-        } else if input.action == ControlAction::ContinueMerger {
-            input.continue_merger(service, owner, execution.ok_or("Missing merger execution identity")?)
         } else {
-            input.send_node(service, owner, execution)
+            input.continue_merger(service, owner, execution.ok_or("Missing merger execution identity")?)
         }
     }
 }
@@ -271,6 +361,12 @@ pub(super) fn control_with_request_id(
     };
     use ControlAction::*;
     match action {
+        Intervene if request.execution_id.is_none() => {
+            let runtime = service.runtime.lock()?;
+            if runtime.state.is_direct() {
+                request.branch_sequence = Some(runtime.state.event_cursor());
+            }
+        }
         StopPlanner => {
             let runtime = service.runtime.lock()?;
             request.planning_id = active_planning_id(&runtime)?;
@@ -311,8 +407,16 @@ pub(super) fn dispatch_control(
 impl RunCommand<'_> {
     pub(in crate::server) fn control(self, request: ControlRequest) -> ApiResult<CapturedSnapshot> {
         use ControlAction::*;
-        let owner = request.run_id.as_deref().filter(|id| !id.trim().is_empty())
-            .ok_or_else(|| ApiError::invalid("Missing Run identity"))?;
+        if request.run_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+            return Err(ApiError::invalid("Missing Run identity"));
+        }
+        if let Some(seen) = request.branch_sequence {
+            if request.action != Intervene || request.execution_id.is_some()
+                || !(1..=9_007_199_254_740_991).contains(&seen)
+            {
+                return Err(ApiError::invalid("Invalid intervention branch selector"));
+            }
+        }
         match request.action {
             StopPlanner | StopMerger | Stop | Cancel => self.stop(request),
             _ if request.direct_start_index.is_some() || request.direct_start_sequence.is_some() => {
@@ -322,18 +426,6 @@ impl RunCommand<'_> {
             | RetryPublication | Pause => self.transition(&request),
             _ if request.draft_sequence.is_some() || request.recovery_sequence.is_some() => {
                 Err(ApiError::invalid("Inconsistent control version"))
-            }
-            MessageNode => {
-                let (Some(node), None, None) = (request.node.as_deref(), request.execution_id, request.planning_id) else {
-                    return Err(ApiError::invalid("Expected a completed node, not a live attempt"));
-                };
-                let runtime = self.acquire(Some(owner), |_| Ok(()))?;
-                let message = runtime.completed_node_message(
-                    node,
-                    request.instruction.as_deref().unwrap_or_default(),
-                    request.images,
-                )?;
-                self.publish(runtime, vec![message], AfterCommit::Return)
             }
             SteerPlanner | InterruptSteerPlanner | Steer | InterruptSteer | Intervene | ContinueMerger => {
                 request.send_input(self)
@@ -439,7 +531,7 @@ mod tests {
         let runtime = service.runtime.lock().unwrap();
         assert_eq!(runtime.state.run_id, run_b);
         assert!(
-            !runtime.state.approved,
+            !runtime.state.approved(),
             "switching Runs while approve waited on source_lock must never approve the new Run"
         );
     }

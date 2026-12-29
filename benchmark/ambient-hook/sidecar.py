@@ -52,7 +52,7 @@ class Backend:
         return self.api('ambient_hook_draft', repository=str(repo), modelCatalog=True, **binding)
 
     def start(self, repo, goal):
-        return self.api('plan_goal', goal=goal, config={'repository': str(repo), **PROFILE}, mode='serial')['runId']
+        return self.api('start_direct', goal=goal, config={'repository': str(repo), **PROFILE})['runId']
 
     def settled(self, run):
         def terminal():

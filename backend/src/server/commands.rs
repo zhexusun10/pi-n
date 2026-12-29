@@ -52,6 +52,7 @@ const WITHDRAWAL: RequestPolicy = RequestPolicy {
 enum Route {
     Primary,
     NewRun,
+    DirectOpening,
     Run,
     RunOrNew,
     ExplicitRun,
@@ -217,12 +218,43 @@ impl Command {
         self.identity(body) == Ok(RequestIdentity::ConnectionToken)
     }
 
+    /// Opening a cold Runtime can settle interrupted work. Reject a selector
+    /// for the wrong mode before that side effect. Only the locked command
+    /// can authorize a write, including checks against the current writer.
+    fn check_cold_entry(&self, reader: &crate::store::Store, run: &str, body: &Value) -> ApiResult<()> {
+        use crate::api_contract::ControlAction::*;
+        let direct = match self.input {
+            Input::SaveGraph | Input::AddNode | Input::PlannerEdit | Input::UpdateTask => false,
+            Input::ModelSelection if body["role"] == "planner" => false,
+            Input::ControlRequest => {
+                let action = crate::api_contract::ControlAction::deserialize(&body["action"])
+                    .map_err(|error| ApiError::invalid(error.to_string()))?;
+                match action {
+                    Stop | StopMerger | StopPlanner | Cancel =>
+                        decode_request::<ControlRequest>(body)?.stop_requires_direct()?,
+                    Approve | Reject | SteerPlanner | InterruptSteerPlanner | ContinueMerger
+                    | Resolve | RetryPublication => false,
+                    _ => return Ok(()),
+                }
+            }
+            _ => return Ok(()),
+        };
+        if reader.direct_entry(run).map_err(ApiError::internal)? != direct {
+            return Err(ApiError::conflict("Command target does not match the Run mode"));
+        }
+        Ok(())
+    }
+
     pub(super) fn service(&self, primary: &Arc<Service>, body: &Value) -> ApiResult<Arc<Service>> {
+        let existing = |run: &str| checked_run_service(primary, run, |reader| {
+            self.check_cold_entry(reader, run, body)
+        });
         let new_run = || service_for_run(primary, &Uuid::new_v4().to_string(), true);
         match self.route {
-            Primary => return Ok(primary.clone()),
+            // Direct must acquire Home before it can select a unique child.
+            Primary | DirectOpening => return Ok(primary.clone()),
             NewRun => return new_run(),
-            ExplicitRun => return service_for_run(primary, explicit_run(body)?, false),
+            ExplicitRun => return existing(explicit_run(body)?),
             _ => {}
         }
         if let Some(id) = body["runId"].as_str() {
@@ -234,7 +266,7 @@ impl Command {
             {
                 return Ok(hot_child_service(primary, id)?.unwrap_or_else(|| primary.clone()));
             }
-            return service_for_run(primary, id, false);
+            return existing(id);
         }
         match self.route {
             RunOrNew if body.get("runId").is_none() && body.get("draftSequence").is_none() => new_run(),
@@ -407,7 +439,11 @@ fn projection_error(error: ApiError) -> ApiError {
 
 fn project_capture(state: CapturedSnapshot, metadata: bool, compact: bool) -> ApiResult<Value> {
     if metadata { return run_queries::captured_metadata(&state).map_err(ApiError::internal); }
-    project_snapshot(state.into_state(), false, compact)
+    let mut result = state.browser_wire().map_err(ApiError::internal)?;
+    if compact {
+        self::compact(&mut result);
+    }
+    Ok(result)
 }
 
 fn project_snapshot(state: Snapshot, metadata: bool, strip_output: bool) -> ApiResult<Value> {
@@ -563,6 +599,12 @@ static COMMANDS: &[Command] = &[
         let target: WorkspaceTarget = decode_request(&r.body)?;
         value(delete_workspace(target.repository, r.service)?)
     }).with_receipt(ReceiptPolicy::Cleanup),
+    json("start_direct", DirectOpening, MUTATE, Input::DirectRequest, Shape::Snapshot, |r| {
+        let input = decode_request::<crate::api_contract::DirectRequest>(&r.body)?;
+        let (metadata, compact) = (r.metadata(), r.compact());
+        let snapshot = direct::start(r.service, input, r.receipt)?;
+        project_capture(snapshot, metadata, compact).map_err(projection_error)
+    }),
     json("plan_goal", NewRun, MUTATE, Input::PlanOpening, Shape::Snapshot, |r| {
         project_capture(api_transport::plan_opening(&r.body, r.service)?, r.metadata(), r.compact())
     }),

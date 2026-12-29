@@ -15,7 +15,7 @@ import { translate } from "../src/i18n/index.ts";
 import { dispatchTiming, markTextPaint, timingPercentiles } from "../src/services/turnTiming.ts";
 import { createPlannerTurn } from "../src/features/planner/domain/plannerTurn.ts";
 import { summarizeActivityGroup } from "../src/services/activitySummary.ts";
-import { extractHydratedCardPatches } from "../src/services/cardHydration.ts";
+import { applyHydratedCardPatches, extractHydratedCardPatches } from "../src/services/cardHydration.ts";
 import {
   applyPlannerAssistantMessageEnd,
   applyPlannerCompaction,
@@ -430,19 +430,37 @@ test("background Code Mode forks discard unfinished snapshots and count a caught
   }
 });
 
-test("Code Mode and MCP preserve Pi truncation warnings in Planner, replay and hydration", () => {
+test("only the tool-reported flag marks truncation in Planner, replay and hydration", () => {
   const warning = "Warning: truncated output (original token count: 80000)\nTotal output lines: 1\n\n...";
-  for (const toolName of ["codemode", "mcp__docs__search"]) {
+  for (const toolName of ["codemode", "mcp__docs__search", "bash", "read"]) {
     const prefix = toolName === "codemode" ? "Script completed\nWall time 0.1 seconds\nOutput:\n" : "";
-    for (const details of [{}, { truncation: { truncated: false } }]) {
+    for (const details of [{}, { truncation: { truncated: false } }, { truncation: { truncated: true } }]) {
+      const expected = details.truncation?.truncated === true;
       const event = { type: "tool_execution_end" as const, isError: false, toolName, toolCallId: "call", result: { details,
-        content: [{ type: "text", text: prefix + warning + "\n\n[Full output: full.txt (read with offset/limit)]" }] } };
+        content: [{ type: "text", text: expected ? "plain" : prefix + warning + "\n[Output truncated]\n[Full output: full.txt (read with offset/limit)]" }] } };
       const live = createPlannerTurn()({ type: "planner", event }, true).stream!(initialPlannerStream);
-      const expected = !("truncation" in details);
       assert.equal(live.items[0].truncated, expected);
       assert.equal(parse([event]).currentItems[0].truncated, expected);
       assert.equal(extractHydratedCardPatches(line(event), []).get("tool:call")?.truncated, expected);
     }
+  }
+});
+
+test("receipt, body replacement and hydration do not decide terminal truncation", () => {
+  const call = { toolName: "bash", toolCallId: "output", isError: false };
+  const receipt = { type: "tool_execution_end", ...call,
+    result: { details: { backgroundStatus: "launched", truncation: { truncated: true } } } };
+  assert.equal(parse([receipt]).currentItems[0].truncated, false);
+  for (const truncated of [false, true]) {
+    const result = { details: { truncation: { truncated } } };
+    const end = { type: "tool_execution_end", ...call, result, piNBodyOmitted: true, piNRawRange: [10, 50] };
+    const replacement = { type: "message_end", message: { ...call, role: "toolResult", piNResultBody: true,
+      content: [{ type: "text", text: "[Showing lines 1-2 of 3]" }] } };
+    const shell = parse([receipt, end]).currentItems;
+    assert.equal(shell[0].truncated, truncated);
+    const patch = new Map([["tool:output", { result: "body", truncated: !truncated }]]);
+    assert.equal(applyHydratedCardPatches(shell, patch)[0].truncated, truncated);
+    assert.equal(parse([receipt, end, replacement]).currentItems[0].truncated, truncated);
   }
 });
 

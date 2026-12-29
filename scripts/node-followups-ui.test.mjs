@@ -8,7 +8,7 @@ import { registerFrontendAudit, deferred, waitFor, catalog } from "./fixtures/fr
 
 const { ui } = registerFrontendAudit(import.meta.url);
 
-test("node follow-ups keep records expanded and completed nodes continue instead of leaving notes", { timeout: 45_000 }, async () => {
+test("node follow-ups keep records expanded and continue completed nodes", { timeout: 45_000 }, async () => {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const execution = attempt => ({ id: `record-${attempt}`, node: "task", status: "completed", revision: attempt, attempt,
     sessionId: "same-session", worktree: "/a", before: "", after: "", startedAt: attempt * 1000, completedAt: attempt * 1000 + 1,
@@ -40,7 +40,7 @@ test("node follow-ups keep records expanded and completed nodes continue instead
       case "control": {
         const index = controls.length;
         controls.push(body);
-        assert.equal(body.action, "intervene", "a completed node resumes execution, not message_node record-only delivery");
+        assert.equal(body.action, "intervene", "a completed node resumes execution through intervention");
         assert.equal(body.node, "task");
         assert.equal(body.runId, current.runId);
         await gates[index].promise;
@@ -133,12 +133,13 @@ for (const [planType, publicationPhase] of [["graph", null], ["serial", null], [
     const first = { id: "queue-first", node: "task", status: publicationPhase ? "paused" : "completed", revision: 1, attempt: 1, sessionId: "same-session", worktree: publicationPhase ? "/private/task" : "/a", before: "", after: "", startedAt: 1, completedAt: 2, output: output("Initial queue result") };
     const publishing = { active: true, live: true, activity: ["publishing"] };
     const executing = publicationPhase ? { ...workerActivity, activity: [...workerActivity.activity, "publishing"] } : workerActivity;
-    let current = { ...runFixture("queue-run", 1, publicationPhase ? publishing : {}), config, planType, approved: true, paused: false, phase: publicationPhase ?? "completed",
+    let current = { ...runFixture("queue-run", 2, publicationPhase ? publishing : {}), config, planType, ...(planType === "graph" && { approved: true }), paused: false, phase: publicationPhase ?? "completed",
       ...(publicationPhase ? { publication: { repository: "/a", heads: ["other-node-head"], status: publicationPhase, startedAt: 3 } } : {}),
       originalGoal: "Queue goal", graph: { nodes: [{ id: "task", task: "Queue task" }], edges: [] },
       nodes: { task: { status: first.status, revision: 1, head: "", instruction: "", error: null, pendingMessages: [] } },
       executions: [first], plan: null,
-      events: [{ type: "started", sequence: 1, timestamp: 1, execution: first, message_sequences: [] }],
+      events: [{ type: planType === "serial" ? "direct_opened" : "created", sequence: 1, timestamp: 1 },
+        { type: "started", sequence: 2, timestamp: 1, execution: first, message_sequences: [] }],
       base: "", feedbackCounts: {} };
     const empty = homeFixture();
     const actions = [], errors = [];
@@ -164,6 +165,7 @@ for (const [planType, publicationPhase] of [["graph", null], ["serial", null], [
           actions.push(body.action);
           const sequence = current.events.length + 1;
           if (body.action === "intervene") {
+            if (planType === "serial") assert.equal(body.branchSequence, current.eventCursor);
             const event = { type: "invalidated", sequence, timestamp: sequence + 2, target: "task", nodes: ["task"], human: true, request_id: body.requestId, instruction: body.instruction };
             current = { ...current, ...runFixture(current.runId, sequence, publicationPhase ? publishing : { active: true, live: true }), phase: publicationPhase ?? "running", events: [...current.events, event],
               nodes: { task: { ...current.nodes.task, status: "dirty", pendingMessages: [...current.nodes.task.pendingMessages, { sequence, instruction: body.instruction }] } } };
@@ -211,9 +213,9 @@ for (const [planType, publicationPhase] of [["graph", null], ["serial", null], [
       assert.equal(current.nodes.task.pendingMessages.length, 2);
       assert.equal(await page.getByText("Repeated queued instruction", { exact: true }).count(), 2);
       const batch = { ...first, id: "queue-batch", attempt: 2, revision: 2, status: "running", startedAt: 10, completedAt: null, output: output("Combined batch response") };
-      current = { ...current, ...runFixture(current.runId, 4, executing), executions: [...current.executions, batch],
+      current = { ...current, ...runFixture(current.runId, 5, executing), executions: [...current.executions, batch],
         nodes: { task: { ...current.nodes.task, status: "running", pendingMessages: [] } },
-        events: [...current.events, { type: "started", sequence: 4, timestamp: 10, execution: batch, message_sequences: [2, 3] }] };
+        events: [...current.events, { type: "started", sequence: 5, timestamp: 10, execution: batch, message_sequences: [3, 4] }] };
       await page.getByText("Combined batch response", { exact: true }).waitFor();
       assert.equal(await page.locator('[data-execution-id="queue-batch"]').count(), 1);
       const batchOrder = await page.evaluate(() => {
@@ -266,11 +268,12 @@ for (const planType of ["graph", "serial"]) {
       output: output("assistant", "Original agent response") + output("user", instruction, earlierId) + output("assistant", "Earlier steer reply") +
         JSON.stringify({ type: "tool_execution_start", toolCallId: "retained-tool", toolName: "bash", args: { command: "echo retained" } }) + "\n" +
         JSON.stringify({ type: "tool_execution_end", toolCallId: "retained-tool", toolName: "bash", result: { content: [{ type: "text", text: "Retained tool output" }] } }) + "\n" };
-    let current = { ...runFixture("edit-steer-run", 2, workerActivity), config, planType, approved: true, paused: false, phase: "running",
+    let current = { ...runFixture("edit-steer-run", 3, workerActivity), config, planType, ...(planType === "graph" && { approved: true }), paused: false, phase: "running",
       originalGoal: "Original goal", graph: { nodes: [{ id: "task", task: "Original task" }], edges: [] },
       nodes: { task: { status: "running", revision: 1, head: "", instruction: "", error: null, pendingMessages: [] } },
-      executions: [live], plan: null, events: [{ type: "started", sequence: 1, timestamp: 1, execution: live, message_sequences: [] },
-        { type: "steered", sequence: 2, timestamp: 2, node: "task", execution_id: live.id, request_id: earlierId, instruction }],
+      executions: [live], plan: null, events: [{ type: planType === "serial" ? "direct_opened" : "created", sequence: 1, timestamp: 1 },
+        { type: "started", sequence: 2, timestamp: 1, execution: live, message_sequences: [] },
+        { type: "steered", sequence: 3, timestamp: 2, node: "task", execution_id: live.id, request_id: earlierId, instruction }],
       base: "", feedbackCounts: {} };
     const empty = homeFixture();
     const gate = deferred(), editGate = deferred(), controls = [], edits = [], errors = [];
@@ -305,9 +308,9 @@ for (const planType of ["graph", "serial"]) {
           controls.push(body);
           assert.equal(body.action, "steer");
           await gate.promise;
-          current = { ...current, ...runFixture(current.runId, 4, workerActivity), events: [...current.events, { type: "steered", sequence: 3, timestamp: 3,
+          current = { ...current, ...runFixture(current.runId, 5, workerActivity), events: [...current.events, { type: "steered", sequence: 4, timestamp: 3,
             node: "task", execution_id: live.id, request_id: body.requestId, instruction: body.instruction },
-            { type: "node_steer_status", sequence: 4, timestamp: 4, execution_id: live.id, request_id: body.requestId, status: "queued" }] };
+            { type: "node_steer_status", sequence: 5, timestamp: 4, execution_id: live.id, request_id: body.requestId, status: "queued" }] };
           result = current; break;
         case "edit_node": {
           edits.push(body);
@@ -321,8 +324,8 @@ for (const planType of ["graph", "serial"]) {
           current = { ...current, ...runFixture(current.runId, sequence + 1, workerActivity), supersededExecutionIds: current.executions.map(item => item.id),
             executions: [...current.executions.map(item => ({ ...item, status: "paused", completedAt: sequence, outputBytes: Buffer.byteLength(item.output) })), replacement],
             events: [...current.events,
-              { type: "conversation_edited", retained_steer_sequences: edits.length === 2 ? [2] : [], sequence, timestamp: sequence, target: "task", nodes: ["task"], instruction: body.instruction,
-                old_instruction: body.oldText, from_execution_id: live.id, from_event_sequence: 1, from_output_offset: body.userTurnOffset, first_turn: false },
+              { type: "conversation_edited", retained_steer_sequences: edits.length === 2 ? [3] : [], sequence, timestamp: sequence, target: "task", nodes: ["task"], instruction: body.instruction,
+                old_instruction: body.oldText, from_execution_id: live.id, from_event_sequence: 2, from_output_offset: body.userTurnOffset, first_turn: false },
               { type: "started", sequence: sequence + 1, timestamp: sequence + 1, execution: replacement, message_sequences: [] }] };
           result = current; break;
         }
@@ -343,7 +346,7 @@ for (const planType of ["graph", "serial"]) {
       await composer.fill(instruction); await composer.press("Enter");
       await waitFor(() => controls.length === 1);
       await page.waitForFunction(() => document.querySelector(".pane-bottom-chat textarea")?.value === "");
-      assert.equal(current.events.length, 2, "the input clears without waiting for the backend acknowledgement");
+      assert.equal(current.events.length, 3, "the input clears without waiting for the backend acknowledgement");
       const pending = page.locator(".chat-message-row.user.planner-follow-up", { hasText: "Consumed steer" });
       await pending.waitFor();
       await page.waitForTimeout(100);
@@ -352,8 +355,8 @@ for (const planType of ["graph", "serial"]) {
       gate.resolve();
       await page.waitForFunction(() => !document.querySelector(".pane-bottom-chat textarea")?.disabled);
       const { requestId } = controls[0];
-      current = { ...current, ...runFixture(current.runId, 5, workerActivity), executions: [{ ...live, output: live.output + output("user", instruction, requestId) + output("assistant", "Steer reply") }],
-        events: [...current.events, { type: "node_steer_status", sequence: 5, timestamp: 5, execution_id: live.id, request_id: requestId, status: "consumed" }] };
+      current = { ...current, ...runFixture(current.runId, 6, workerActivity), executions: [{ ...live, output: live.output + output("user", instruction, requestId) + output("assistant", "Steer reply") }],
+        events: [...current.events, { type: "node_steer_status", sequence: 6, timestamp: 5, execution_id: live.id, request_id: requestId, status: "consumed" }] };
       const rows = page.locator('[data-execution-id="steer-live"] .chat-message-row.user', { hasText: "Consumed steer" });
       const inline = rows.last();
       await page.waitForFunction(() => [...document.querySelectorAll('[data-execution-id="steer-live"] .chat-message-row.user')].filter(row => row.textContent.includes("Consumed steer")).length === 2);
@@ -390,7 +393,7 @@ for (const planType of ["graph", "serial"]) {
       });
       assert.ok(ordered, "earlier turns and the edited instruction precede its replacement response");
       assert.equal(edits.length, 2);
-      assert.deepEqual(edits[1], { runId: current.runId, branchSequence: 5, node: "task", executionId: live.id, oldText: instruction,
+      assert.deepEqual(edits[1], { runId: current.runId, branchSequence: 6, node: "task", executionId: live.id, oldText: instruction,
         instruction: `${attachment} Replacement steer`, userTurnOffset: Buffer.byteLength(live.output), compact: true, detail: "metadata" });
       assert.equal(current.originalGoal, "Original goal");
       assert.equal(current.graph.nodes[0].task, "Original task");
@@ -427,7 +430,7 @@ async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavi
   const current = { ...runFixture("pause-steer-run", 1, {
     ...workerActivity, allow: canPause ? ["pause"] : [],
     activity: merger ? [...workerActivity.activity, "mergerRunning"] : workerActivity.activity,
-  }), config, planType: direct ? "serial" : "graph", approved: true, paused: false, phase: "running",
+  }), config, planType: direct ? "serial" : "graph", ...(!direct && { approved: true }), paused: false, phase: "running",
     originalGoal: "Pause steer goal", graph: { nodes: nodes.map(id => ({ id, task: "Task " + id })), edges: [] },
     nodes: Object.fromEntries(nodes.map(id => [id, { status: "running", revision: 1, head: "", instruction: "", error: null, pendingMessages: [] }])),
     executions: nodes.map(node => attempt(node, "exec-" + node)), mergers: merger ? [attempt(merger, "merge-exec")] : [],
@@ -440,8 +443,10 @@ async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavi
     const entry = { type, sequence, timestamp: sequence, ...fields };
     current.events.push(entry);
     current.eventCursor = current.capabilities.version = sequence;
+    if (current.workbench.directRecovery) current.workbench.directRecovery.recoverySequence = sequence;
     return entry;
   };
+  if (direct) event("direct_opened", {});
   for (const execution of current.executions) event("started", { execution: { ...execution }, message_sequences: [] });
   for (const execution of current.mergers) event("merger_started", { execution: { ...execution } });
   const receipt = ({ execution_id, request_id }, status) => event("node_steer_status", { execution_id, request_id, status });
@@ -578,7 +583,9 @@ test(`an image edit cannot resume a later pause observed during conversion (init
     event("paused", { paused: true });
   }
   const seen = current.eventCursor;
-  Object.assign(current, runFixture(current.runId, seen, initiallyPaused ? { allow: ["resume"] } : { turnOutcome: completed(settled) }));
+  if (initiallyPaused) current.nodes.task.canResume = true;
+  Object.assign(current, runFixture(current.runId, seen, initiallyPaused
+    ? { direct: "resume", canResume: true, allow: ["resume"] } : { turnOutcome: completed(settled) }));
   const edits = [];
   await watchAttempts(page, current);
   await page.route("**/api/edit_node", async route => {
@@ -609,7 +616,7 @@ test(`an image edit cannot resume a later pause observed during conversion (init
   Object.assign(current.nodes.task, { status: "dirty", canResume: true });
   event("invalidated", { nodes: ["task"], target: "task", human: true, instruction: "Another turn" });
   event("paused", { paused: true });
-  Object.assign(current, runFixture(current.runId, current.eventCursor, { canResume: true, allow: ["resume"] }));
+  Object.assign(current, runFixture(current.runId, current.eventCursor, { canResume: true, direct: "resume", allow: ["resume"] }));
   await page.getByRole("button", { name: "Continue this agent (without adding a message)" }).waitFor();
   await page.evaluate(() => window.convert());
   await waitFor(() => edits.length === 1);
@@ -1277,12 +1284,12 @@ test("a partially loaded transcript never rolls back a repeated consumed steer",
 
 test("late node sends and edits cannot overwrite another workspace or its composer draft", { timeout: 45_000 }, async () => {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
-  const base = { plan: null, events: [], approved: true, paused: false, phase: "completed", base: "", feedbackCounts: {} };
+  const base = { plan: null, events: [], paused: false, phase: "completed", base: "", feedbackCounts: {} };
   const snapshots = {
-    a: { ...base, ...settledFixture("a", 1), config, planType: "serial", originalGoal: "Alpha original", graph: { nodes: [{ id: "task", task: "Alpha original" }], edges: [] },
+    a: { ...base, ...settledFixture("a", 2), config, planType: "serial", originalGoal: "Alpha original", graph: { nodes: [{ id: "task", task: "Alpha original" }], edges: [] },
       nodes: { task: { status: "completed", revision: 1, head: null, instruction: "", error: null } },
       executions: [{ id: "exec-a", node: "task", status: "completed", revision: 1, attempt: 1, sessionId: "s", worktree: "/a", before: "", after: "", output: "", startedAt: 1, completedAt: 2 }] },
-    b: { ...base, ...settledFixture("b", 1), config: { ...config, repository: "/b" }, planType: "graph", originalGoal: "Beta original", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] },
+    b: { ...base, ...settledFixture("b", 1), approved: true, config: { ...config, repository: "/b" }, planType: "graph", originalGoal: "Beta original", graph: { nodes: [], edges: [] }, nodes: {}, executions: [] },
   };
   const empty = homeFixture();
   const info = path => ({ path, name: path === "/a" ? "Alpha" : "Beta", branch: "main", head: "", clean: true });
@@ -1319,14 +1326,14 @@ test("late node sends and edits cannot overwrite another workspace or its compos
         assert.equal(body.runId, "a");
         if (controls === 1) { await route.fulfill({ status: 400, json: { error: "Intervention rejected" } }); return; }
         await sendGate.promise;
-        result = { ...snapshots.a, ...runFixture("a", 2, { active: true, live: true }), phase: "running" };
+        result = { ...snapshots.a, ...runFixture("a", 3, { active: true, live: true }), phase: "running" };
         sendReplied = true;
         break;
       case "edit_node":
         edits += 1;
         assert.equal(body.runId, "a");
         await editGate.promise;
-        result = { ...snapshots.a, ...runFixture("a", 2, { active: true, live: true }), originalGoal: "Edited Alpha", graph: snapshots.a.graph, phase: "running" };
+        result = { ...snapshots.a, ...runFixture("a", 3, { active: true, live: true }), originalGoal: "Edited Alpha", graph: snapshots.a.graph, phase: "running" };
         editReplied = true;
         break;
       default:

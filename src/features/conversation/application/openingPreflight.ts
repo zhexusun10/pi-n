@@ -5,9 +5,12 @@ import type { ProviderCatalog } from "../../../services/providerAuth";
 
 /** Validation is synchronous: no draft, navigation or request ownership is
  * claimed until the selected repository and required roles pass together. */
-export function plannerPreflight(config: Config, mode: PlanMode, env: Record<string, string>,
+export function openingPreflight(config: Config, mode: PlanMode, env: Record<string, string>,
   status: { repository: string; valid: boolean; error?: string | null } | undefined,
   catalog: ProviderCatalog | null | undefined): { error: string; settings?: boolean } | undefined {
+  if (mode === "serial" && config.environment) {
+    return { error: t("Direct 仅支持源项目。要使用托管环境，请选择 Compile。") };
+  }
   if (!config.repository) return { error: t("请先在左侧工作区选择工作文件夹") };
   if (status?.repository === config.repository && !status.valid) {
     return { error: status.error || t("正在确认项目绑定，请稍后重试。") };

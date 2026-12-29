@@ -1,5 +1,6 @@
 import { useConversationEdits } from "../../hooks/useConversationEdits";
-import type { usePlannerLifecycle } from "../../hooks/usePlannerLifecycle";
+import type { StartPlanner } from "../planner/application/launch";
+import type { StartDirect } from "../direct/application/launch";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { t, localizeError } from "../../i18n";
 import { canDispatchFrom, captureDecision, currentObservation, sameVisit, type Decision } from "../../lib/runCapabilities";
@@ -31,14 +32,14 @@ interface MessageInputs extends RunContext {
 }
 
 export function useMessageActions(state: Snapshot, inputs: MessageInputs, planner: PlannerSession,
-  session: ConversationSession, startPlanGoal: ReturnType<typeof usePlannerLifecycle>["startPlanGoal"], isBootstrapReady: boolean) {
+  session: ConversationSession, startPlanGoal: StartPlanner, startDirect: StartDirect, isBootstrapReady: boolean) {
   const { config, snapshots, conversation, index } = inputs;
   const { run, setError, foregroundGeneration, runNavigation } = inputs.foreground;
   const { repositoryBlocked, repositoryStatus, requireRepository } = inputs.repository;
   const { resumeAcceptedConversation, publishRunReceipt } = inputs.receipts;
   const { beginLocalWork, endLocalWork } = snapshots.indicators;
   const { noteRunMessage } = index;
-  const { setGoal, routeType, selected, selectedMergerId, setSelectedMergerId, publishing, publicationFailed,
+  const { setGoal, routeType, selected, selectedMergerId, setSelectedMergerId,
     isPlanning, backendPlanning, plannerRunning, active } = planner;
   const { sessionEntries, setSessionEntries, effectiveMessages, messagesByRunRef,
     revertPlannerSteer, handleCancelEditMessage } = session;
@@ -70,13 +71,15 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
     if (destination.kind === "continue" || (destination.kind === "steer" && destination.role === "merger")) {
       const latest = view.mergers?.filter(item => item.node === node).at(-1);
       return routeType === "graph" && merger === node && latest?.id === destination.target.executionId &&
-        latest.status === (destination.kind === "continue" ? "failed" : "running");
+        executionDestination(view, "merger", node, latest)?.kind === destination.kind;
     }
     if (merger || node !== (routeType === "serial" ? view.graph.nodes[0]?.id : selected)) return false;
     const latest = indexConversationBranch(view).byNode.get(node)?.executions.at(-1);
-    if (destination.kind === "intervene") return Object.hasOwn(view.nodes, node) &&
-      view.nodes[node].status !== "running" && latest?.id === destination.previousId;
-    return latest?.id === destination.target.executionId && latest.status === "running";
+    const current = executionDestination(view, "task", node, latest);
+    if (current?.kind !== destination.kind) return false;
+    return destination.kind === "intervene"
+      ? latest?.id === destination.previousId
+      : latest?.id === destination.target.executionId;
   });
 
   const handleSendMessage = (val: string, options?: ComposerSubmission): boolean | Promise<boolean> => {
@@ -86,12 +89,12 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
       setError(repositoryStatus?.error || t("正在确认项目绑定，请稍后重试。"));
       return false;
     }
-    // Programmatic Direct input (e.g. Hook authoring) starts here rather
-    // than in PromptBox. Prepared submissions never take this path.
+    // Synchronous Hook card edits start here. Slash commands and prepared
+    // inputs already carry the cursor from before their asynchronous work.
     if (!options && routeType === "serial") {
       const node = state.graph.nodes[0]?.id;
       const branch = indexConversationBranch(state);
-      const direct = executionDestination(state, branch.index.stopped, "task", node, branch.byNode.get(node)?.executions.at(-1));
+      const direct = executionDestination(state, "task", node, branch.byNode.get(node)?.executions.at(-1));
       if (direct) options = submissionId(conversationCursor(state, direct, visit));
     }
     const cursor = options?.cursor;
@@ -112,7 +115,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
     if (!text && !options.images?.length) return false;
     // Publication pins physical inputs, not the whole conversation. The
     // backend can still admit a disjoint private task or a running Merger.
-    if ((publishing || publicationFailed) && (kind === "planner" || kind === "revision" ||
+    if (state.workbench?.blocksEdits && (kind === "planner" || kind === "revision" ||
         (kind === "continue" && target.node !== "merger"))) {
       setError(t("发布期间不能介入节点，请等待发布结束或处理发布失败。"));
       return false;
@@ -160,9 +163,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
     };
     if (kind !== "planner") return run(async () => {
       const { node } = target;
-      const nodeStatus = state.nodes[node]?.status;
-      const startsWork = kind === "continue" || (kind === "intervene" && !state.paused &&
-        (nodeStatus === "completed" || nodeStatus === "failed"));
+      const startsWork = kind === "continue" || (kind === "intervene" && state.nodes[node]?.intervention === "start");
       const workToken = startsWork ? Symbol(kind) : null;
       if (workToken) beginLocalWork(workToken, runId);
       try {
@@ -194,7 +195,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
           updateBridge("remove");
           return true;
         }
-        // Passive input must not wake a paused Run. For other instructions,
+        // Queued input must not wake a paused Run. For other instructions,
         // resume is best-effort: failure cannot undo the accepted message.
         if (kind === "continue") {
           updateBridge("remove");
@@ -204,7 +205,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
           const latest = current.mergers?.filter(item => item.node === node).at(-1);
           if (accepted && accepted.execution_id !== latest?.id) return true;
         }
-        const resume = kind === "continue" || (accepted && !(accepted.type === "node_messaged" && accepted.queued));
+        const resume = kind === "continue" || (accepted && accepted.type !== "node_messaged");
         const snapshot = resume && cursor.resume && cursor.recoverySequence
           ? await resumeAcceptedConversation(receipt, generation, { runId, recoverySequence: cursor.recoverySequence }, cursor.resume) : receipt;
         if (kind === "continue" && isCurrent() && selectedMergerId === target.executionId) {
@@ -281,7 +282,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs, planne
       if (session.target.kind === "node") return !merger && selected === session.target.selector.node;
       return session.target.kind === "unavailable" || !selected;
     },
-    setSessionEntries, setGoal, setError, cancelEdit: handleCancelEditMessage, startPlanGoal, run,
+    setSessionEntries, setGoal, setError, cancelEdit: handleCancelEditMessage, startPlanGoal, startDirect, run,
     requireRepository, repository: config.repository, repositoryBlocked, repositoryError: repositoryStatus?.error,
     isBootstrapReady, plannerRunning,
     active: active || isPlanning || backendPlanning, foregroundGeneration, publishRunReceipt, resumeAcceptedConversation,

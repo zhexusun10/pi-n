@@ -3357,7 +3357,6 @@ test("pinning the top running conversation keeps its title steady and remembers 
       const style = getComputedStyle(el);
       return {
         color: style.backgroundColor,
-        size: [style.width, style.height],
         glow: style.boxShadow,
         animation: style.animation,
       };
@@ -3411,7 +3410,7 @@ test("pinning the top running conversation keeps its title steady and remembers 
     await expect(blueDot).toHaveCSS("background-color", swatchColor);
     const pinPulse = await blueDot.evaluate(pulseStyle);
     assert.match(pinPulse.animation, /\bpin-pulse-glow\b/);
-    assert.deepEqual(pinPulse.size, ["7px", "7px"]);
+    await expect(blueDot).toHaveCSS("scale", "0.9");
     assert.notEqual(pinPulse.glow, "none");
     const headingOffsets = await page.evaluate(() => {
       const [pinned, today] = document.querySelectorAll('.run-group-heading');
@@ -3928,6 +3927,7 @@ test("ambienthook wakes join Today and the clock slides aside for the running pu
     const unread = card.locator(".run-dot.is-unread");
     await expect(unread).toBeVisible();
     await expect.poll(() => center(clock)).toBeCloseTo(idle - 18, 1);
+    await expect.poll(async () => (await unread.boundingBox())?.width).toBeCloseTo(6.3, 1);
     await unread.evaluate(dot => {
       const slot = dot.closest(".run-dot-slot");
       window.unreadFrames = [];

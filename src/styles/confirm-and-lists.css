@@ -660,6 +660,10 @@
   box-shadow: 0 0 5px 1px color-mix(in srgb, var(--pin-glow, var(--running-pulse-glow)) 25%, transparent);
 }
 
+.run-dot-slot :is(.run-pin-dot, .is-unread) {
+  scale: 0.9;
+}
+
 .run-dot.run-pin-dot.is-working {
   box-shadow: 0 0 6px var(--pin-glow, rgba(24, 24, 27, 0.35));
   animation: pin-pulse-glow 2s infinite ease-in-out;

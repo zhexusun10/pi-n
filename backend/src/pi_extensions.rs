@@ -334,8 +334,7 @@ pub fn request(body: Value) -> crate::api_contract::ApiResult<(Value, bool)> {
         && fast_default(&agent_dir).is_ok_and(|mode| body["enabled"] == mode.is_some());
     let mut command = discovery_command(&root, &agent_dir)?;
     crate::process_control::configure_command(&mut command);
-    let mut child = command
-        .spawn()
+    let mut child = crate::process_control::spawn_child(&mut command)
         .map_err(|error| format!("Cannot start Pi extension discovery: {error}"))?;
     let tree = crate::process_control::track(&child).inspect_err(|_error| {
         let _ = child.kill();

@@ -487,6 +487,16 @@ test("Direct Markdown exports a queued input once from the worker without a Plan
   assert.deepEqual((await render(run, "trace")).logs.map(row => row.id), ["worker"]);
 });
 
+test("Direct Markdown hides managed paths inside a recalled message without changing the trace", async t => {
+  const render = await exportFixture(t);
+  const path = "/Users/private/attachment-inputs/11111111-1111-4111-8111-111111111111/my file.txt";
+  const instruction = `Existing draft\n\n@${JSON.stringify(path)} Check [notes](./notes.txt)`;
+  const run = { planType: "serial", graph: { nodes: [{ id: "task", task: "Start" }], edges: [] },
+    events: [{ type: "direct_opened" }, { type: "node_messaged", queued: true, node: "task", instruction }] };
+  assert.deepEqual(await render(run), ["U: Start", "U: Existing draft\n\nCheck [notes](./notes.txt)"]);
+  assert.equal((await render(run, "trace")).snapshot.events[1].instruction, instruction);
+});
+
 test("Markdown chronology pairs repeated requests with their own replies after Pi rewrites", async t => {
   const render = await exportFixture(t);
   const execution = { id: "e", node: "task", startedAt: 10, status: "completed" };

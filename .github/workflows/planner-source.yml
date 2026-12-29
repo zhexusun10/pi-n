@@ -22,7 +22,9 @@ jobs:
   planner-source:
     name: Planner source / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # Intel audits run the full prewarm matrix, build the fixture test binary
+    # and exercise three additional native suites on the same runner.
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -125,7 +127,9 @@ jobs:
       - name: Verify prewarm and shared native runtime acceptance
         # Linux covers all admission scenarios on every change. Keep native
         # lifecycle cases on desktop pushes/PRs and the full matrix on audits.
-        timeout-minutes: ${{ runner.os == 'Linux' && 20 || 35 }}
+        timeout-minutes: >-
+          ${{ runner.os == 'Linux' && 20 ||
+          runner.os == 'macOS' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 50 || 35 }}
         run: >-
           npm run ${{ runner.os != 'Linux' && (github.event_name == 'push' || github.event_name == 'pull_request')
           && 'test:prewarm:desktop' || 'test:prewarm' }}
@@ -136,6 +140,12 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: '"PI_N_ENV_TEST_PARENT=C:\g-env-tests" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append'
+      # Unlike Linux, macOS runs test:backend on a different runner. A cold
+      # Intel fixture build can exhaust the six-minute measurement step.
+      - name: Build the macOS dependency probe binary
+        if: runner.os == 'macOS' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        timeout-minutes: 12
+        run: node scripts/cargo.mjs test --manifest-path backend/Cargo.toml --no-default-features --features fixture --lib --no-run
       # Component cost evidence only on explicit/weekly runs; no release/publication
       # dependency and no timing threshold. Correctness stays in the Rust suites,
       # and missing uv fails the probe rather than falling back to a synthetic pass.

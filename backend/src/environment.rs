@@ -2143,8 +2143,7 @@ fn capture_controlled_output(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     configure(&mut command);
-    let mut child = command
-        .spawn()
+    let mut child = crate::process_control::spawn_child(&mut command)
         .map_err(|e| format!("Native environment process could not start: {e}"))?;
     let tree = match crate::process_control::track(&child) {
         Ok(tree) => tree,

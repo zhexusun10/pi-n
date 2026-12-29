@@ -5,7 +5,7 @@ import { plannerBranch, plannerInputActive, plannerLogEnd, plannerTurnIds, type 
 import type { ExecutionEventIndex } from "./executionIndex";
 import { freshSegmentState } from "./planningSegments";
 import type { TranscriptWindow } from "./transcriptWindow";
-import { stripLeadingAttachmentPrefix } from "../utils/attachmentPath";
+import { stripManagedAttachmentMentions } from "../utils/attachmentPath";
 import { getTauriInvoke } from "./desktopPlatform";
 import { indexConversationBranch, type ConversationBranch, type ConversationExecution } from "./conversationBranch";
 import { ambientHookSummary } from "./ambientHookMessage";
@@ -55,7 +55,7 @@ function compare(a: Position, b: Position) {
 }
 
 function user(messages: Message[], at: Position, body?: string) {
-  const text = stripLeadingAttachmentPrefix(body ?? "");
+  const text = stripManagedAttachmentMentions(body ?? "");
   if (text) messages.push({ at, user: true, text: ambientHookSummary(text) });
 }
 

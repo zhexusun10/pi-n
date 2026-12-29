@@ -161,7 +161,7 @@ impl RuntimeKeySession {
         bind_trusted_git(&mut command)?;
         crate::process_control::configure_command(&mut command);
         let (mut child, tree) = crate::process_control::with_owner("native-runtime", || {
-            let mut child = command.spawn().map_err(|error| {
+            let mut child = crate::process_control::spawn_child(&mut command).map_err(|error| {
                 format!("Cannot start native runtime preparation with Node: {error}")
             })?;
             let tree = crate::process_control::track(&child).inspect_err(|_error| {
@@ -396,7 +396,7 @@ fn run_runtime_preparation(
     // Shared preparation is backend-owned, not cancelled with one particular
     // Run. Track its copier/Git descendants so exit cannot leave them writing.
     let output = crate::process_control::with_owner("native-runtime", || {
-        let mut child = command.spawn().map_err(|error| {
+        let mut child = crate::process_control::spawn_child(&mut command).map_err(|error| {
             format!("Cannot start native runtime preparation with Node: {error}")
         })?;
         let tree = crate::process_control::track(&child).inspect_err(|_error| {

@@ -86,8 +86,7 @@ impl Bridge {
 
     fn spawn(command: &mut Command) -> Result<Self, String> {
         crate::process_control::configure_command(command);
-        let mut child = command
-            .spawn()
+        let mut child = crate::process_control::spawn_child(command)
             .map_err(|_| "Cannot start Provider/Auth Adapter. Run npm run pi:setup.")?;
         // Shared credential/login transport is backend-owned, even on a cold
         // miss initiated inside a Run. Cancelling that Run must not kill it.

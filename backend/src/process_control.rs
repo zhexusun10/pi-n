@@ -749,6 +749,18 @@ pub fn configure_command(command: &mut Command) {
     }
 }
 
+/// On macOS std creates each pipe and sets FD_CLOEXEC in separate syscalls.
+/// A concurrent spawn in that window can inherit a sibling's pipe writer,
+/// keeping e.g. Git stderr open for the lifetime of an unrelated Pi worker.
+/// Serialize only spawn, never registration, I/O or waiting for the child.
+pub(crate) fn spawn_child(command: &mut Command) -> std::io::Result<Child> {
+    #[cfg(target_os = "macos")]
+    static SPAWN: Mutex<()> = Mutex::new(());
+    #[cfg(target_os = "macos")]
+    let _guard = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    command.spawn()
+}
+
 pub fn track(child: &Child) -> Result<ProcessTree, String> {
     track_process(child, None).map_err(ExecutionFailure::into_message)
 }
@@ -767,8 +779,7 @@ pub(crate) fn spawn_tracked_typed(
     session: Option<&str>,
 ) -> Result<(Child, ProcessTree), ExecutionFailure> {
     check_current_owner_stop_typed()?;
-    let mut child = command
-        .spawn()
+    let mut child = spawn_child(command)
         .map_err(|error| format!("Cannot start Execution Instance Engine: {error}"))?;
     let tree = track_process(&child, session).inspect_err(|_| {
         let _ = child.kill();

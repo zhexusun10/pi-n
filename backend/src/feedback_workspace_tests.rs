@@ -163,9 +163,11 @@ fn history_file(runtime: &crate::runtime::Runtime, e: &Execution) -> PathBuf {
 
 pub(super) fn history(runtime: &crate::runtime::Runtime, job: &Job, text: &str) -> PathBuf {
     let file = history_file(runtime, &job.execution);
+    // Match Pi's process.cwd(), even when TMPDIR uses a symlink such as /var.
+    let cwd = crate::session_branch::session_cwd(Path::new(&job.execution.worktree)).unwrap();
     fs::create_dir_all(file.parent().unwrap()).unwrap();
     fs::write(&file, format!("{}\n{}\n",
-        serde_json::json!({"type":"session", "version":3, "piNFormat":1, "piNRunId":runtime.state.run_id, "id":job.execution.session_id, "cwd":job.execution.worktree}),
+        serde_json::json!({"type":"session", "version":3, "piNFormat":1, "piNRunId":runtime.state.run_id, "id":job.execution.session_id, "cwd":cwd}),
         serde_json::json!({"type":"message", "id":"user", "parentId":null, "message":{"role":"user", "content":text, "timestamp":job.execution.started_at,"piNTurnId":job.turn_id()}}))).unwrap();
     file
 }

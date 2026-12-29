@@ -95,12 +95,12 @@ fn run(mut command: Command, object: &str, expected: &str) -> Result<(), String>
         // child to its owner before it can execute or start descendants.
         command.creation_flags(0x0800_0000 | 0x0000_0200 | 0x0000_0004);
     }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = OwnedChild {
-        process: command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+        process: crate::process_control::spawn_child(&mut command)
             .map_err(|error| format!("Cannot start Git blob reader: {error}"))?,
         tree: None,
         reaped: false,

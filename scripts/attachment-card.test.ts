@@ -134,6 +134,25 @@ test("parseMessageAttachmentsAndText extracts and strips external managed attach
   assert.deepEqual(parsedQuoted.attachments, [{ name: "quarterly data.csv", type: "file" }]);
 });
 
+test("distinct managed files with the same name keep their cards after reload", () => {
+  const a = "@/data/attachment-inputs/11111111-1111-4111-8111-111111111111/report.pdf";
+  const b = "@/data/attachment-inputs/22222222-2222-4222-8222-222222222222/report.pdf";
+  const raw = `${a} Compare with ${b} and recheck ${a}`;
+  const file = { name: "report.pdf", type: "file" };
+  const local = { ...file, size: 123 };
+  assert.deepEqual(parseMessageAttachmentsAndText(raw).attachments, [file, file]);
+  assert.deepEqual(parseMessageAttachmentsAndText(raw, [local]).attachments, [local, file]);
+  assert.deepEqual(parseMessageAttachmentsAndText(raw, [local, file]).attachments, [local, file]);
+});
+
+test("a managed file stays visible alongside a separate inline image", () => {
+  const raw = "@/data/attachment-inputs/11111111-1111-4111-8111-111111111111/raw.png";
+  const image = { type: "image" as const, mimeType: "image/png", data: "abc", name: "shot.png" };
+  const file = { name: "raw.png", type: "application/octet-stream", size: 123 };
+  assert.deepEqual(parseMessageAttachmentsAndText(raw, [file], [image]).attachments, [file]);
+  assert.deepEqual(parseMessageAttachmentsAndText(raw, [], [image]).attachments, [{ name: "raw.png", type: "image" }]);
+});
+
 test("managed mentions inside the body and queued messages render as cards, not storage paths", () => {
   const path = "/data/attachment-inputs/22222222-2222-4222-8222-222222222222/quarterly data.csv";
   const mention = "@" + JSON.stringify(path);

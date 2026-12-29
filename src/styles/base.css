@@ -4,7 +4,7 @@
   --shell-card-shadow: 0 0 4px rgb(var(--shadow-rgb) / 0.04);
   --floating-card-shadow: 0 0 8px rgb(var(--shadow-rgb) / 0.04);
   --workbench-divider-shadow: 0 0 5px rgb(var(--shadow-rgb) / 0.05);
-  --sidebar-divider-shadow: var(--workbench-divider-shadow);
+  --sidebar-shadow-rgb: var(--shadow-rgb);
   --composer-bottom-inset: 14px;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
   color: var(--text-primary);
@@ -17,7 +17,7 @@
 
 :root.dark {
   --workbench-divider-shadow: 0 0 5px rgb(255 255 255 / 0.05);
-  --sidebar-divider-shadow: 0 0 5px rgb(255 255 255 / 0.04);
+  --sidebar-shadow-rgb: 255 255 255;
 }
 
 * {
@@ -292,6 +292,26 @@ h3 {
   border-radius: var(--window-radius) 0 0 var(--window-radius);
 }
 
+/* Measure from the same contour along the straight edge and both quarter
+   circles. The three tiles meet at the tangents without overlapping. */
+.sidebar:not(.is-collapsed)::before {
+  --shadow-fade:
+    transparent var(--window-radius),
+    rgb(var(--sidebar-shadow-rgb) / 50%) var(--window-radius),
+    rgb(var(--sidebar-shadow-rgb) / 20%) calc(var(--window-radius) + 2px),
+    transparent calc(var(--window-radius) + 5px);
+  content: "";
+  position: absolute;
+  inset: 0 calc(-1 * var(--window-radius)) 0 auto;
+  width: calc(var(--window-radius) + 5px);
+  background:
+    radial-gradient(circle at right bottom, var(--shadow-fade)) top / 100% var(--window-radius) no-repeat,
+    linear-gradient(to left, var(--shadow-fade)) center / 100% calc(100% - 2 * var(--window-radius)) no-repeat,
+    radial-gradient(circle at right top, var(--shadow-fade)) bottom / 100% var(--window-radius) no-repeat;
+  opacity: 0.04;
+  pointer-events: none;
+}
+
 /* In drawer mode the divider moves with the sidebar, not the workspace. */
 @media (max-width: 720px) {
   .sidebar:not(.is-collapsed)::after {
@@ -303,8 +323,6 @@ h3 {
     width: var(--window-radius);
     border: var(--sidebar-divider-width) solid var(--border-default);
     border-right: 0;
-    box-shadow: var(--sidebar-divider-shadow);
-    clip-path: inset(0 0 0 -8px);
     pointer-events: none;
     z-index: 0;
   }
@@ -317,7 +335,7 @@ h3 {
   }
 
   .app-shell > .sidebar:not(.is-collapsed) ~ .main {
-    box-shadow: 0 0 0 var(--sidebar-divider-width) var(--border-default), var(--sidebar-divider-shadow);
+    box-shadow: 0 0 0 var(--sidebar-divider-width) var(--border-default);
   }
 }
 

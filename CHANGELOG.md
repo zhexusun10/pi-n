@@ -7,8 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.1] - 2026-12-30
+
+### Changed
+
+- The sidebar divider shadow now fades evenly around the workbench corners and uses 4% opacity in both themes. Conversation cards also pulse more subtly.
+
 ### Fixed
 
+- Conversations now keep separate cards for same-named uploads after reopening and no longer hide external files alongside inline images. Markdown exports hide managed attachment paths inside user messages, including recalled drafts.
+- On macOS, parallel Graph launches no longer fail when a Pi worker inherits another node’s Git output pipe and keeps it open.
 - Interrupting a foreground Bash command to send a queued message now shows Cancelled instead of Failed. Replacement tools can no longer mark a failure as a host cancellation.
 - If a confirmed queued send loses its response, the workbench briefly waits for the same message’s delivery record without resending it.
 - The Radius folder picker asks you to select the folder again if its path resolves to a different directory before you add it.
@@ -3163,7 +3171,8 @@ Baseline release. The changelog is restarted from the current codebase at v1.1.0
   - **Configurable**: Can be toggled on/off in Settings (`postTaskReview`, enabled by default).
   - **Loop engineering**: When combined with Auto Approve, creates a robust, closed-loop engineering cycle that autonomously plans, executes, verifies, and iterates until the Planner concludes.
 
-[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v3.0.1...HEAD
+[3.0.1]: https://github.com/zhexusun10/pi-n/compare/v3.0.0...v3.0.1
 [3.0.0]: https://github.com/zhexusun10/pi-n/compare/v2.9.1...v3.0.0
 [2.9.1]: https://github.com/zhexusun10/pi-n/compare/v2.9.0...v2.9.1
 [2.9.0]: https://github.com/zhexusun10/pi-n/compare/v2.8.9...v2.9.0

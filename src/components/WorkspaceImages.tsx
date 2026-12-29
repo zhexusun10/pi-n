@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, type ReactNode, type RefObject } from "react";
+import { throwIfAborted } from "../services/requestTimeout";
 import { imageApi } from "../services/backend/images";
 import { registerImageBlobUrl, unregisterImageBlobUrl } from "../services/originalImagePreview";
 import { isTranscriptPinned, notifyTranscriptContentGrowth, transcriptScrollParent, TRANSCRIPT_SCROLL_ADJUSTED_EVENT } from "../services/transcriptScroll";
@@ -30,7 +31,7 @@ export async function loadImage(signal: AbortSignal, load: () => Promise<string>
     });
   }
   try {
-    signal.throwIfAborted();
+    throwIfAborted(signal);
     return await load();
   } finally {
     // Transfer the slot directly; a new caller must not take it before the

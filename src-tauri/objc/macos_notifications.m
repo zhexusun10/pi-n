@@ -48,6 +48,12 @@ static int32_t map_authorization_status(UNAuthorizationStatus status) {
     }
 }
 
+// ARC needs a typed selector even when building with a pre-Sonoma SDK.
+// Check the actual NSApplication instance before sending it.
+@protocol PiNApplicationActivation
+- (void)activate;
+@end
+
 @interface PiNNotificationDelegate : NSObject <UNUserNotificationCenterDelegate>
 + (instancetype)sharedDelegate;
 @end
@@ -93,10 +99,9 @@ didReceiveNotificationResponse:(UNNotificationResponse *)response
         // Avoid `@available(...)`, which emits `___isPlatformVersionAtLeast` from
         // `libclang_rt.osx.a` and fails to link under Rust's `-nodefaultlibs`.
 #pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wunguarded-availability-new"
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
         if ([NSApp respondsToSelector:@selector(activate)]) {
-            [NSApp activate];
+            [(id<PiNApplicationActivation>)NSApp activate];
         } else {
             [NSApp activateIgnoringOtherApps:YES];
         }
@@ -128,6 +133,12 @@ static UNUserNotificationCenter *safe_notification_center(void) {
             exception.reason ? exception.reason.UTF8String : "unknown exception"
         );
         return nil;
+    }
+}
+
+int32_t pi_n_macos_major_version(void) {
+    @autoreleasepool {
+        return (int32_t)[NSProcessInfo processInfo].operatingSystemVersion.majorVersion;
     }
 }
 

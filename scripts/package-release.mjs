@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { isCliEntry } from './cli-entry.mjs';
 import { root } from './pi-baseline.mjs';
 import { acpPackages } from './bundled-extensions.mjs';
+import { assertMacosArchitecture } from './desktop-payload.mjs';
 
 const host = { darwin: 'macos', linux: 'linux', win32: 'windows' }[process.platform];
 const docsUrl = 'https://github.com/zhexusun10/pi-n/tree/main/docs';
@@ -213,11 +214,8 @@ export function packageRelease(platform, arch, artifact, options = {}) {
     cpSync(join(dirname(backend), acp), join(destination, acp));
     if (platform !== 'windows') chmodSync(join(destination, acp), 0o755);
     if (macosCrossArch && arch !== process.arch) {
-      const lipo = execFileSync('lipo', ['-info', executablePath], { encoding: 'utf8' }).trim();
-      const expectedArch = arch === 'arm64' ? 'arm64' : 'x86_64';
-      if (!lipo.includes(expectedArch)) {
-        throw new Error(`Packaged macOS binary does not match ${expectedArch}: ${lipo}`);
-      }
+      assertMacosArchitecture(executablePath, arch);
+      assertMacosArchitecture(join(destination, acp), arch);
     }
     cpSync(join(root, 'dist'), join(destination, 'dist'), {
       recursive: true,

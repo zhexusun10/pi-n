@@ -1,4 +1,6 @@
-import { defineConfig, normalizePath } from "vite";
+import { defineConfig, normalizePath, type Plugin } from "vite";
+import MagicString from "magic-string";
+import ts from "typescript";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { fileURLToPath, URL } from "node:url";
@@ -8,8 +10,54 @@ const isDesktopDev = Boolean(
   process.env.TAURI_ENV_PLATFORM || process.env.PI_N_DESKTOP_DEV === "1",
 );
 
+// WebKit added .at, Object.hasOwn and :focus-visible in Safari 15.4.
+// esbuild's syntax target can't supply these. Adapt calls in the browser
+// module graph (including shared wire validators and Markdown dependencies)
+// without mutating globals or touching Node's copies of the same modules.
+function montereyWebKit(): Plugin {
+  return {
+    name: "pi-n-monterey-webkit",
+    transform(code, id) {
+      // Vite serves prebundled dependencies from deps/ in development.
+      if (!/\.[cm]?[jt]sx?(?:\?|$)/.test(id) ||
+          !/Object\.hasOwn\(|\.at\(-[123]\)|:focus-visible/.test(code)) return;
+      if (!/\/(?:src|engine\/contracts)\//.test(id) &&
+          !/\/node_modules\/(?:marked|dom-serializer|domhandler|domutils|htmlparser2|@xyflow\/react)\//.test(id) &&
+          !/\/deps\/(?:marked|sanitize-html|@xyflow_react)\./.test(id)) return;
+      const source = ts.createSourceFile(id, code, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+      const output = new MagicString(code);
+      function visit(node: ts.Node) {
+        if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression)) {
+          const member = node.expression;
+          const arg = node.arguments[0];
+          if (member.getText(source) === "Object.hasOwn") {
+            output.overwrite(member.getStart(source), member.end, "Object.prototype.hasOwnProperty.call");
+          } else if (member.name.text === "at" && node.arguments.length === 1 && /^-[123]$/.test(arg.getText(source))) {
+            // Evaluate the receiver once. Only supply missing Array.at; keep
+            // custom methods and don't silently accept array-like wire objects.
+            const n = arg.getText(source).slice(1);
+            const receiver = ts.isOptionalChain(member) ? "a?." : "a.";
+            output.appendLeft(node.getStart(source),
+              `(a => Array.isArray(a) && a.at === undefined ? (a.length >= ${n} ? a[a.length - ${n}] : undefined) : ${receiver}at(-${n}))(`);
+            output.overwrite(member.expression.end, node.end, ")");
+          } else if ((member.name.text === "matches" || member.name.text === "querySelector") &&
+              arg && ts.isStringLiteral(arg) && arg.text.includes(":focus-visible")) {
+            // Unknown pseudo-classes throw in DOM queries (including React Flow's onFocus).
+            const fallback = arg.text.replaceAll(":focus-visible", ":focus");
+            output.overwrite(arg.getStart(source), arg.end,
+              `CSS.supports("selector(:focus-visible)") ? ${arg.getText(source)} : ${JSON.stringify(fallback)}`);
+          }
+        }
+        ts.forEachChild(node, visit);
+      }
+      visit(source);
+      if (output.hasChanged()) return { code: output.toString(), map: output.generateMap({ hires: true }).toString() };
+    },
+  };
+}
+
 export default defineConfig({
-  plugins: [react(), tailwindcss(), {
+  plugins: [react(), tailwindcss(), montereyWebKit(), {
     name: "pi-n-api-contract",
     generateBundle() {
       this.emitFile({ type: "asset", fileName: "api-media-type.txt", source: BROWSER_API_MEDIA_TYPE });

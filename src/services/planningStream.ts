@@ -1,4 +1,5 @@
 import { t } from "../i18n";
+import { throwIfAborted } from "./requestTimeout";
 import { admitPlanner, type PlannerAdmission } from "../lib/plannerAdmission";
 import type { ApiRequest } from "./apiTypes";
 import type { PlanStreamEvent, PlanningSummary, Snapshot, WireSnapshot } from "../types";
@@ -40,9 +41,9 @@ export function createPlanningStream(
       onEvent({ type: "run_started", runId, ...(planningId && { planningId }) });
     };
     const follow = (runId?: string, planningId?: string) => {
-      signal?.throwIfAborted();
+      throwIfAborted(signal);
       if (runId != null || planningId != null) start(runId, planningId);
-      signal?.throwIfAborted();
+      throwIfAborted(signal);
       // A silent pending receipt can still follow an exact start seen on SSE.
       if (following || !owner.runId || !owner.planningId) return;
       following = true;
@@ -60,14 +61,14 @@ export function createPlanningStream(
       if (!replayed) throw error; // An HTTP rejection before the stream is not admission.
       // A failed receipt can be the first evidence of an admitted turn.
       if ((status || owner.started !== "attempt") && failed.runId && failed.planningId) follow(failed.runId, failed.planningId);
-      signal?.throwIfAborted();
+      throwIfAborted(signal);
       const details = { planningId: failed.planningId ?? body.planningId, summary: body.summary };
       onEvent({ type: "error", error: body.error, ...details });
       throw Object.assign(error, details);
     };
 
     for await (const frame of events) {
-      signal?.throwIfAborted();
+      throwIfAborted(signal);
       if ("event" in frame && frame.event !== "complete") {
         let data;
         try { data = JSON.parse(frame.data); }
@@ -128,14 +129,14 @@ export function createPlanningStream(
           if (original) checkSnapshotOrder(original, snapshot);
         }
       } catch (error) {
-        signal?.throwIfAborted();
+        throwIfAborted(signal);
         if (error instanceof RunNotFoundError) throw error;
         if (completed) follow(completed.runId, completed.planningId);
         throw Object.assign(new CompletedWithoutResultError(error), { requestId, operationId: transport.operationId, outcomeUnknown: false });
       } finally {
         settle();
       }
-      signal?.throwIfAborted();
+      throwIfAborted(signal);
       onEvent({ type: "complete", snapshot, completedPlanningId: completed.planningId });
       return snapshot;
     }

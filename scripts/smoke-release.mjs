@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { lock } from './pi-baseline.mjs';
-import { verifyFrontend } from './desktop-payload.mjs';
+import { assertMacosArchitecture, verifyFrontend } from './desktop-payload.mjs';
 import { verifyBundledExtensions } from './bundled-extensions.mjs';
 import { bundled, declarations, privatePackages, acpPackages } from '../engine/extension-manifest.mjs';
 import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
@@ -171,12 +171,9 @@ try {
     await failClosed('old Node', launcherEnv(oldNode), /Node\.js 22\.19 or newer is required/);
   }
   if (crossArch) {
-    const expectedArch = arch === 'arm64' ? 'arm64' : 'x86_64';
-    for (const binary of [join(installation, 'pi-n'), acp]) {
-      const lipo = execFileSync('lipo', ['-info', binary], { encoding: 'utf8' }).trim();
-      assert.ok(lipo.includes(expectedArch), `Expected ${expectedArch} Mach-O binary, got: ${lipo}`);
-    }
-    console.log(`Cross-build: host CLI/Graph and Mach-O ${expectedArch} checked; native backend and ACP PENDING. On ${platform}-${arch}: node scripts/smoke-release.mjs "${artifact}" ${platform} ${arch}`);
+    assertMacosArchitecture(join(installation, 'pi-n'), arch);
+    assertMacosArchitecture(acp, arch);
+    console.log(`Cross-build: host CLI/Graph and Mach-O ${arch} checked; native backend and ACP PENDING. On ${platform}-${arch}: node scripts/smoke-release.mjs "${artifact}" ${platform} ${arch}`);
   } else {
   // Start the packaged launcher once and verify relocated asset serving,
   // launcher URL output, provider catalog, and bundled extension loading.

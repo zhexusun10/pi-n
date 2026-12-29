@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { launcherScripts, packageRelease, releaseExecutable } from './package-release.mjs';
 import { root } from './pi-baseline.mjs';
+import { assertMacosArchitecture } from './desktop-payload.mjs';
 
 const version = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
 
@@ -107,6 +108,21 @@ test('packaging locates release binaries in default or isolated Cargo targets', 
   assert.equal(releaseExecutable('macos', {}, 'aarch64-apple-darwin'), join(root, 'backend/target/aarch64-apple-darwin/release/pi-n'));
   assert.equal(releaseExecutable('linux', { CARGO_TARGET_DIR: 'isolated-target' }), resolve('isolated-target/release/pi-n'));
   assert.equal(releaseExecutable('windows', { CARGO_TARGET_DIR: 'isolated-target' }), resolve('isolated-target/release/pi-n.exe'));
+});
+
+test('macOS cross-build checks the Mach-O slices, not the archive directory name', { skip: process.platform !== 'darwin' }, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'Relocated 安装 pi-n-macos-arm64 '));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const binary = join(dir, 'pi-n');
+  // Minimal thin Intel executable header, inspected by lipo but never run.
+  const header = Buffer.alloc(32);
+  header.writeUInt32LE(0xfeedfacf);
+  header.writeUInt32LE(0x01000007, 4);
+  header.writeUInt32LE(3, 8);
+  header.writeUInt32LE(2, 12);
+  writeFileSync(binary, header);
+  assertMacosArchitecture(binary, 'x64');
+  assert.throws(() => assertMacosArchitecture(binary, 'arm64'), /Expected arm64 Mach-O binary/);
 });
 
 test('packaging rejects a target that does not match this host', () => {

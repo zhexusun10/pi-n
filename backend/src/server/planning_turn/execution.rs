@@ -85,8 +85,6 @@ fn run_planner(
     write_planning_summary(&turn.directory, &turn.running).map_err(ApiError::internal)?;
     let mut progress = PlannerProgress::new(&turn.running, &planner_config.model);
     let start = std::time::Instant::now();
-    // From here on even an error cannot prove that Pi did not receive input.
-    turn.dispatched = true;
     let result = crate::engine::run_planner_turn(
         PiRequest {
             role: PiRole::Planner,
@@ -102,7 +100,11 @@ fn run_planner(
             system_prompt: Some(&planner_system_prompt),
             images: turn.input.request.images.as_deref(),
         },
-        &turn.running.planning_id,
+        crate::engine::PlannerLaunch {
+            id: &turn.running.planning_id,
+            review: turn.input.kind == TurnKind::Review,
+            dispatched: &mut turn.dispatched,
+        },
         |text| {
             output.capture(lifecycle, &text, |event| {
                 progress.observe(lifecycle, event);

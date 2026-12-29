@@ -1,4 +1,5 @@
 import type { CommandOpening, WorkbenchSessionRef } from "../../../services/apiContract.generated";
+import { throwIfAborted } from "../../../services/requestTimeout";
 import type { ApiRequest } from "../../../services/apiTypes";
 import { workspaceKey } from "../../../services/workspaceConversations";
 import type { PlanMode, ThinkingLevel } from "../../../types";
@@ -104,7 +105,7 @@ export class WorkbenchRefs {
     this.entries.set(key, entry);
     const desired = JSON.stringify([selection, revision]);
     const task = entry.tail.then(async () => {
-      this.lifetime.throwIfAborted();
+      throwIfAborted(this.lifetime);
       if (this.entries.get(key) !== entry || !visible()) return;
       // A synchronous claim may have won since this selection was queued.
       if (entry.phase.kind === "claimed") return;
@@ -118,7 +119,7 @@ export class WorkbenchRefs {
         // can exist until the next write, even if this response was lost.
         if (!this.lifetime.aborted) this.publishLeases();
       }
-      this.lifetime.throwIfAborted();
+      throwIfAborted(this.lifetime);
       if (this.entries.get(key) !== entry || !visible()) return;
       const previous = entry.phase;
       if (previous.kind !== "open" && previous.kind !== "ready") return;

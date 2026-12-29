@@ -29,6 +29,8 @@ pub(crate) use checkout_space::{
 };
 #[cfg(test)]
 pub(crate) use collection::collection_excluded;
+#[cfg(target_os = "macos")]
+pub(crate) use collection::macos_git_aliases;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use collection::resolve_disk_relative;
 #[cfg(test)]

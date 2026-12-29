@@ -2,7 +2,7 @@ import type { GitBranchStatus } from "../types";
 import { connectionApi } from "./backend/connection";
 import { repositoryApi } from "./backend/repositories";
 import { cachedLocalChanges, cacheLocalBranch } from "./localChanges";
-import { awaitWithSignal, combineAbortSignals } from "./requestTimeout";
+import { awaitWithSignal, combineAbortSignals, throwIfAborted } from "./requestTimeout";
 import { checkoutLifetime, fetchBranchUpstream, sameUpstream } from "./workspaceGit";
 
 export type BranchSyncOperation = "refresh" | "pull";
@@ -89,7 +89,7 @@ export function observeWorkspaceBranch(
       let target = background?.local ?? view.status ?? null;
       if (operation === "refresh" && !background) {
         target = await awaitWithSignal(read(repository, signal), signal);
-        signal.throwIfAborted();
+        throwIfAborted(signal);
         update({ status: target });
       }
       if (!target?.branch || !target.upstream) return operation === "refresh" ? { status: target } : null;
@@ -99,7 +99,7 @@ export function observeWorkspaceBranch(
           current.fetching = target;
           update({ phase: "fetch" });
         }, () => current.fetching), signal);
-      signal.throwIfAborted();
+      throwIfAborted(signal);
       // A preview may already be reading newer refs when the network replies.
       if (intent) return null;
       if (next === undefined && scheduler) {
@@ -107,7 +107,7 @@ export function observeWorkspaceBranch(
         return null;
       }
       const status = next === undefined ? await awaitWithSignal(read(repository, signal), signal) : next;
-      signal.throwIfAborted();
+      throwIfAborted(signal);
       update({ status });
       return { status };
     } catch (cause) {
@@ -138,7 +138,7 @@ export function observeWorkspaceBranch(
     const readRefs = !active || (!!observed && !!active.fetching);
     try {
       const next = await awaitWithSignal(read(repository, signal, readRefs), signal);
-      signal.throwIfAborted();
+      throwIfAborted(signal);
       if (!readRefs) return IDLE_MS;
       if (active !== action || observed !== intent) return 0;
       const unchanged = sameStatus(lastLocal, next);

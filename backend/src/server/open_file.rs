@@ -239,12 +239,16 @@ fn preview_relative_path(path: &Path, root: &Path) -> Option<PathBuf> {
             return Some(relative.to_path_buf());
         }
     }
+    #[cfg(target_os = "macos")]
+    if let Some(relative) = crate::path_identity::macos_root_relative(root, path) {
+        return Some(relative);
+    }
     #[cfg(windows)]
     if let Some(relative) = preview_case_insensitive_relative(path, root) {
         return Some(relative);
     }
     // Never resolve the path's symlinks here: an external directory link into
-    // a root must stay external. Lexical matching above preserves that boundary.
+    // a root must stay external. Only match the trusted root prefix above.
     None
 }
 
@@ -444,8 +448,42 @@ pub(super) fn launch_file(target: &Path) -> ApiResult<serde_json::Value> {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_preview_keeps_execution_precedence_for_source_root_aliases() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let base = temp.path().canonicalize().unwrap();
+        let source = base.join("Café");
+        let execution = base.join("execution");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&execution).unwrap();
+        fs::write(source.join("guide.md"), "source").unwrap();
+        fs::write(execution.join("guide.md"), "execution").unwrap();
+        let roots = [execution.clone(), source.clone()];
+        let mut aliases = vec![temp.path().join("Café"), base.join("Cafe\u{301}")];
+        if crate::path_identity::case_insensitive_volume(&base) {
+            aliases.push(base.join("CAFÉ"));
+        }
+        for alias in aliases {
+            let path = alias.join("guide.md");
+            assert_eq!(
+                preview_target(&roots, path.to_str().unwrap()).unwrap(),
+                ("guide.md".into(), execution.join("guide.md")),
+                "{}",
+                path.display()
+            );
+        }
+
+        // Never consume an external symlink into a root or a link below it.
+        std::os::unix::fs::symlink(&source, base.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&source, source.join("loop")).unwrap();
+        for path in [base.join("linked/guide.md"), temp.path().join("Café/loop/guide.md")] {
+            assert!(preview_target(&roots, path.to_str().unwrap()).is_err());
+        }
+    }
 
     #[cfg(windows)]
     #[test]

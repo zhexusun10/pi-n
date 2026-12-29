@@ -17,6 +17,14 @@ export function hostPath(value) {
   return ordinaryWindowsPath(value) ?? value;
 }
 
+// Pi records the worker's process.cwd() and filters transcripts by that exact
+// spelling on macOS. Node's JS realpath resolves symlinks but can retain the
+// client's case or Unicode form. Ask Darwin for the existing directory name;
+// never fold the path or accept a missing directory as actualPath() can.
+export function workerCwd(realDirectory) {
+  return process.platform === 'darwin' ? realpathSync.native(realDirectory) : realDirectory;
+}
+
 function swapAsciiCase(value) {
   return value.replace(/[A-Za-z]/g, character =>
     character === character.toLowerCase() ? character.toUpperCase() : character.toLowerCase());

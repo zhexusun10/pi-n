@@ -239,10 +239,14 @@ fn git_project_files(dir: &Path) -> Option<Vec<String>> {
         .stdout
         .split(|byte| *byte == 0)
         .filter_map(|entry| std::str::from_utf8(entry).ok())
-        .filter(|path| !path.is_empty() && !is_excluded_project_path(path))
-        .map(str::to_owned)
-        .collect();
-    Some(files)
+        .filter(|path| !path.is_empty() && !is_excluded_project_path(path));
+    #[cfg(target_os = "macos")]
+    let files = {
+        let files: Vec<_> = files.collect();
+        let aliases = crate::workspace::macos_git_aliases(dir, files.iter().copied());
+        files.into_iter().filter(move |name| !aliases.contains_key(name))
+    };
+    Some(files.map(str::to_owned).collect())
 }
 
 pub(super) fn collect_files_from_dir(dir: &Path) -> Vec<String> {
@@ -629,6 +633,22 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_file_discovery_lists_decomposed_tracked_files_once() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        crate::workspace::git(root, &["init", "-q"]).unwrap();
+        fs::write(root.join("Cafe\u{301}.txt"), "project").unwrap();
+        crate::workspace::git(root, &["-c", "core.precomposeunicode=true", "add", "-f", "."])
+            .unwrap();
+        assert_eq!(crate::workspace::git(root, &["ls-files", "-z"]).unwrap(), "Café.txt\0");
+        fs::write(root.join("文档.txt"), "another file").unwrap();
+        let mut files = collect_files_from_dir(root);
+        files.sort();
+        assert_eq!(files, ["Cafe\u{301}.txt", "文档.txt"]);
     }
 
     #[test]

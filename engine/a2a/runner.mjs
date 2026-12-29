@@ -5,7 +5,7 @@ import { ExecutionSession, compileControl } from '../headless/session.mjs';
 import { ExecutionTurn } from '../headless/turn.mjs';
 import { claimWriter } from '../headless/lease.mjs';
 import { ref } from '../headless/catalog.mjs';
-import { pathKey } from '../path-identity.mjs';
+import { pathKey, workerCwd } from '../path-identity.mjs';
 import { turnError } from '../headless/result.mjs';
 import { DirectToolCatalog } from './catalog.mjs';
 
@@ -74,7 +74,9 @@ class PeerSession extends ExecutionSession {
   }
 }
 
-export function createRunner({ cwd, mode, model }) {
+export function createRunner({ cwd: listenerCwd, mode, model }) {
+  // Match Pi's Direct transcript without changing the listener's task-store key.
+  const cwd = mode === 'direct' ? workerCwd(listenerCwd) : listenerCwd;
   const catalog = mode === 'direct' ? new DirectToolCatalog(cwd, model) : undefined;
   const root = resolveAgentDir();
   const directory = join(root, 'a2a-sessions');

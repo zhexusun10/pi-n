@@ -9,7 +9,7 @@ import { BROWSER_API_MEDIA_TYPE, type ApiCommand, type OperationOutcome, type Op
 import { ApiRequestError, CompletedWithoutResultError, DesktopBackendError, isTransientReadError, ReadTransportError, responseError } from './apiErrors';
 import { isTauriDesktop } from './desktopPlatform';
 import { enableRuntimeEvents } from './runtimeEvents';
-import { awaitWithSignal, withRequestTimeout } from './requestTimeout';
+import { awaitWithSignal, withRequestTimeout, throwIfAborted } from './requestTimeout';
 
 export function requestContract(command: string, body: Record<string, unknown> = {}) {
   const contract = findContract(command, body);
@@ -55,7 +55,7 @@ function responseEpoch(response: Response) {
 }
 
 function observeApiResponse(response: Response, signal?: AbortSignal) {
-  signal?.throwIfAborted();
+  throwIfAborted(signal);
   if (response.status === 415) return;
   const observed = observeBackendInstance(response, responseEpoch(response));
   if (observed !== 'stale' && response.headers.get('x-pi-n-events') === '1') enableRuntimeEvents();
@@ -127,7 +127,7 @@ function requireEpoch(instance: Readonly<BackendInstance>, signal?: AbortSignal)
       const result = await fetchApi('/api/operation_epoch', {
         method: 'POST', headers, body: '{}', signal: deadline,
       });
-      deadline.throwIfAborted();
+      throwIfAborted(deadline);
       if (!result.ok) throw responseError(await result.json().catch(() => null), result.status, requestId);
       if (!isCurrentApiResponse(result) || !responseEpoch(result)) {
         throw new Error(t('后端未返回操作标识，未发送请求。请重新连接。'));
@@ -178,7 +178,7 @@ function prepareOperation(command: ApiCommand, body: Record<string, unknown>, op
   const digest = () => requestDigest(command, payload);
 
   async function send(signal?: AbortSignal) {
-    signal?.throwIfAborted();
+    throwIfAborted(signal);
     if (invalidBusinessId) throw new Error('Missing or invalid business requestId');
     if (operationId !== undefined && (!needsToken || !validToken(operationId))) throw new Error('Invalid operation token');
     if (!read && dispatched) throw new Error('Write already dispatched');
@@ -189,17 +189,17 @@ function prepareOperation(command: ApiCommand, body: Record<string, unknown>, op
     if (needsToken && !operationId && !boundToken() && !instance.epoch) {
       try { await requireEpoch(instance, signal); }
       catch (cause) {
-        signal?.throwIfAborted();
+        throwIfAborted(signal);
         throw preparationError(cause, requestId);
       }
-      signal?.throwIfAborted();
+      throwIfAborted(signal);
     }
     const token = operationId ?? boundToken();
     const original = token === undefined ? undefined : requestBinding(token);
     const conflict = () => responseError({ errorInfo: { code: 'IDEMPOTENCY_CONFLICT' } }, 409, requestId, token);
     if (original) {
       const [expected, actual] = await Promise.all([original.digest, digest()]);
-      signal?.throwIfAborted();
+      throwIfAborted(signal);
       if (expected !== actual) throw conflict();
     }
     const dispatch = () => fetchApi(`/api/${command}`, {

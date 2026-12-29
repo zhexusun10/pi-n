@@ -1,12 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { RequestTimeoutError, combineAbortSignals, withRequestTimeout } from "../src/services/requestTimeout.ts";
+import { RequestTimeoutError, combineAbortSignals, throwIfAborted, withRequestTimeout } from "../src/services/requestTimeout.ts";
 import { createUuid } from "../src/lib/uuid.ts";
 import { fileApi } from "../src/services/backend/files.ts";
 import { historyApi } from "../src/services/backend/history.ts";
 import { settingsApi } from "../src/services/backend/settings.ts";
 import { wireSnapshot } from "./fixtures/wire-snapshot.ts";
 import { fixtureFileChanges, fixtureFileChangeSummary } from "./fixtures/current-api.mjs";
+
+test("cancellation checkpoints work without AbortSignal.throwIfAborted or reason", () => {
+  const signal = { aborted: false } as AbortSignal;
+  throwIfAborted(signal);
+  throwIfAborted(undefined);
+  assert.throws(() => throwIfAborted({ aborted: true } as AbortSignal),
+    error => error instanceof DOMException && error.name === "AbortError");
+  const caller = new AbortController();
+  const reason = new Error("Conversation changed");
+  caller.abort(reason);
+  assert.throws(() => throwIfAborted(caller.signal), error => error === reason);
+});
 
 const response = (result: unknown) => new Response(JSON.stringify({ result }));
 

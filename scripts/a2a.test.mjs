@@ -980,6 +980,19 @@ test('A2A Direct restores the Pi session and the original task receipt across li
     ['first question', 'follow-up']);
 });
 
+test('macOS A2A Direct continues a context launched with a Unicode cwd alias', { skip: process.platform !== 'darwin', timeout: 30000 }, async t => {
+  const f = await fixture();
+  const project = join(f.project, 'Café');
+  mkdirSync(project);
+  const call = await launch(t, { ...f, project: project.normalize('NFD') });
+  for (const text of ['first', 'second']) {
+    const { task } = await call('send', { text, contextId: 'thread' });
+    assert.equal(task.status.state, 'TASK_STATE_COMPLETED', text);
+  }
+  assert.deepEqual(f.requests[1].messages.filter(m => m.role === 'user').map(m => m.content[0].text),
+    ['first', 'second']);
+});
+
 test('A2A Direct launches without ACP, continues context, subscribes and cancels the real Pi worker', { timeout: 90000 }, async t => {
   const f = await fixture();
   const call = await launch(t, f);

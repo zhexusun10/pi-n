@@ -1,4 +1,5 @@
 import { isProtocolMismatch, RunNotFoundError } from "./apiErrors";
+import { throwIfAborted } from "./requestTimeout";
 import type { RunSnapshotStore } from "./runSnapshotStore";
 import { runQueries } from "./backend/runs";
 import {
@@ -76,7 +77,7 @@ export function startSnapshotPolling(store: RunSnapshotStore) {
     const { signal } = controller;
     try {
       const result = await runQueries.snapshotIfChanged(ticket.version, signal, id || undefined, ticket.base?.snapshot);
-      signal.throwIfAborted();
+      throwIfAborted(signal);
       store.finishPoll(ticket, result, targets.heldRunId);
     } catch (error) {
       if (!store.current(ticket)) return;

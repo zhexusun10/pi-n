@@ -824,6 +824,7 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
             images: None,
         };
         let mut started = None;
+        let mut dispatched = false;
         assert!(planner_registration(&session).unwrap().is_none());
         let owner = match &current_execution {
             Some(id) => process_control::execution_owner(&session, "task", id),
@@ -858,13 +859,14 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
                 },
                 Some(Duration::from_secs(20)),
                 None,
-                planner.then_some(attempt.as_str()),
+                planner.then_some(PlannerLaunch { id: &attempt, review: false, dispatched: &mut dispatched }),
                 Some(LaunchBinding::Home(first)),
             )
         });
         assert!(planner_registration(&session).unwrap().is_none());
         // Surface a failed Home promotion before inspecting its parked display.
         assert_eq!(result.unwrap(), "ok");
+        assert_eq!(dispatched, planner);
         if !planner {
             let parked = json!(session_ui::for_run(&session, Some(&session)));
             assert_eq!(parked[1]["lines"][0], "ready 2");

@@ -5,10 +5,11 @@ import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
 import { declarations, privatePackages } from '../engine/extension-manifest.mjs';
-import { checkMember, compareInventory, inventory, under, verifyFrontend } from './desktop-payload.mjs';
+import { assertMacosArchitecture, checkMember, compareInventory, inventory, under, verifyFrontend } from './desktop-payload.mjs';
 import { sha256File } from './sha256-file.mjs';
 import {
   chmodSync,
+  copyFileSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -806,7 +807,7 @@ function extractNodeBinary(archivePath, target, destinationFile) {
   }
 }
 
-async function stageBundledNode(target, resourcesDir, { explicitNodeBinary, cacheDir }) {
+export async function stageBundledNode(target, resourcesDir, { explicitNodeBinary, cacheDir }) {
   const destinationFile = join(resourcesDir, target.nodeRelPath);
   mkdirSync(dirname(destinationFile), { recursive: true });
 
@@ -815,7 +816,8 @@ async function stageBundledNode(target, resourcesDir, { explicitNodeBinary, cach
     if (!existsSync(resolved) || !statSync(resolved).isFile()) {
       throw new Error(`Configured Node binary does not exist: ${resolved}`);
     }
-    cpSync(resolved, destinationFile);
+    // Materialize a PATH symlink before chmod so only the staged copy is modified.
+    copyFileSync(resolved, destinationFile);
     if (target.platform !== 'win32') chmodSync(destinationFile, 0o755);
   } else {
     const archivePath = await acquirePinnedNodeArchive(target, cacheDir);
@@ -837,11 +839,7 @@ async function stageBundledNode(target, resourcesDir, { explicitNodeBinary, cach
       );
     }
   } else if (process.platform === 'darwin' && target.platform === 'darwin') {
-    const lipo = execFileSync('lipo', ['-info', destinationFile], { encoding: 'utf8' }).trim();
-    const expectedArch = target.arch === 'arm64' ? 'arm64' : 'x86_64';
-    if (!lipo.includes(expectedArch)) {
-      throw new Error(`Staged macOS Node binary does not match ${expectedArch}: ${lipo}`);
-    }
+    assertMacosArchitecture(destinationFile, target.arch);
   }
   return { nodePath: destinationFile, nodeVersion: stagedNodeVersion };
 }

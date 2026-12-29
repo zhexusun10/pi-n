@@ -78,7 +78,7 @@ mod request;
 pub use request::{AgentKind, ExecutionBinding, PiConfig, PiModelConfig, PiRequest, PiRole, PlannerBinding};
 mod launch;
 pub use launch::run_pi;
-pub(crate) use launch::{run_pi_scoped, run_planner_turn};
+pub(crate) use launch::{run_pi_scoped, run_planner_turn, PlannerLaunch};
 #[cfg(not(feature = "fixture"))]
 pub(crate) use launch::LaunchBinding;
 pub(crate) use launch::bind_session_environment;

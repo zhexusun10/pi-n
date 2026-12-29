@@ -121,6 +121,9 @@ pub(super) fn validate_planner_continuation_history(
     let input = session_branch::planner_input_received(reader, &opening, inherited);
     reader.seek(std::io::SeekFrom::Start(start)).map_err(|e| e.to_string())?;
     if !input? {
+        if opening.dispatch.is_some_and(|d| d.channel == crate::model::PlannerChannel::Review) {
+            return Err("Cannot verify the Planner review input. Check the conversation and send a new Planner message to request another review.".into());
+        }
         return Err("Planner session is missing its original user turn or is ambiguous".into());
     }
     Ok(())

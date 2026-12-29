@@ -1,4 +1,5 @@
 import { t } from "../i18n";
+import { throwIfAborted } from "./requestTimeout";
 import { MAX_HYDRATE_RANGES, MAX_HYDRATE_RAW_BYTES } from "../lib/transcriptLimits.generated";
 import type { ExecutionOutputPage, PlanningOutputPage } from "./apiContract.generated";
 import type { TranscriptProjectionMode } from "./transcriptWindow";
@@ -47,7 +48,7 @@ async function hydrate<T extends ExecutionOutputPage | PlanningOutputPage>(
   let last: T | undefined;
   let startOffset = Infinity, nextOffset = 0;
   for (const batch of hydrationBatches(ranges)) {
-    signal?.throwIfAborted();
+    throwIfAborted(signal);
     const page = await read(batch);
     if (page.projection !== "hydrated" || page.totalBytes < nextOffset) throw new Error(t("执行记录与请求不匹配"));
     startOffset = Math.min(startOffset, page.startOffset);

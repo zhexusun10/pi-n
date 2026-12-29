@@ -286,6 +286,51 @@ test("composer model picker keeps an arrow through a slow workbench catalog and 
   assert.deepEqual(errors, []);
 });
 
+// Simulate the missing Safari 15.1 APIs in a fresh realm before the entry module;
+// this tests our production chunks (including dependencies), not WebKit itself.
+test("Monterey startup, conversation input and Markdown work without Safari 15.4 APIs", { timeout: 20_000 }, async t => {
+  const { context, page, errors } = await setupPage({ planType: "serial", twoRuns: true, math: true });
+  t.after(() => context.close());
+  page.setDefaultTimeout(5000);
+  await page.addInitScript(() => {
+    delete Object.hasOwn;
+    delete Array.prototype.at;
+    delete AbortSignal.prototype.throwIfAborted;
+    delete AbortSignal.prototype.reason;
+    delete AbortSignal.any;
+    delete window.structuredClone;
+    const supports = CSS.supports.bind(CSS);
+    CSS.supports = (...args) => !args[0].includes(":focus-visible") && supports(...args);
+    for (const name of ["matches", "querySelector"]) {
+      const original = Element.prototype[name];
+      Element.prototype[name] = function (selector) {
+        if (/:focus-visible|:has\(/.test(selector)) throw new DOMException(selector, "SyntaxError");
+        return original.call(this, selector);
+      };
+    }
+  });
+  await page.route("**/*.css", async route => {
+    const css = await route.fetch();
+    await route.fulfill({ response: css, body: (await css.text()).replace(/(\d)dvh\b/g, "$1unsupported") });
+  });
+  await page.goto(origin, { waitUntil: "networkidle" });
+  const run = page.locator('[data-run-id="other-run"]');
+  await run.focus();
+  await run.press("Enter");
+  await page.locator(".katex").first().waitFor();
+  const draft = page.locator(".pane-bottom-chat textarea");
+  await draft.fill("Follow up");
+  assert.equal(await draft.inputValue(), "Follow up");
+  await page.locator(".katex").first().evaluate(element => {
+    element.tabIndex = 0;
+    element.focus();
+  });
+  assert.equal(await page.locator(".app-background-root").evaluate(el => el.clientHeight), page.viewportSize().height);
+  assert.deepEqual(errors, []);
+  assert.equal(await page.evaluate(() => [Object.hasOwn, Array.prototype.at, AbortSignal.prototype.throwIfAborted]
+    .every(value => value === undefined)), true, "the app must not patch global built-ins");
+});
+
 test("Chinese Direct conversations download neither English nor graph code, and typeset math on demand", { timeout: 20_000 }, async () => {
   const { context, page, errors } = await setupPage({ language: "zh-CN", planType: "serial", twoRuns: true, math: true });
   const requests = [];

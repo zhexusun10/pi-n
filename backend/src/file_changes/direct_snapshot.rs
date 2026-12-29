@@ -158,7 +158,8 @@ fn capture(
         }
         let (tag, name) = entry.split_once(' ')?;
         let path = Path::new(name);
-        if excluded.is_some_and(|dir| path.starts_with(dir))
+        // Git's index spelling can differ from the excluded on-disk directory.
+        if excluded.is_some_and(|dir| crate::workspace::scope_contains_at(root, path, dir))
             || crate::path_identity::is_runtime_metadata_path(path)
             || tag == "?"
                 && (crate::workspace::is_generated_artifact(path)
@@ -171,7 +172,26 @@ fn capture(
         let unsupported = tag == "M" || (cfg!(windows) && name.contains(':'));
         *candidates.entry(name).or_default() |= unsupported;
     }
+    #[cfg(target_os = "macos")]
+    let aliases = crate::workspace::macos_git_aliases(
+        root,
+        candidates.keys().copied().take_while(|_| Instant::now() < deadline),
+    );
+    #[cfg(target_os = "macos")]
+    for (&alias, &disk) in &aliases {
+        // An unmerged index name must still prevent sampling through its alias.
+        if candidates.remove(alias) == Some(true) {
+            candidates.insert(disk, true);
+        }
+    }
     let mut capture = sample_candidates(objects, root, candidates, deadline, MAX_FILES, MAX_BYTES)?;
+    #[cfg(target_os = "macos")]
+    for (alias, disk) in aliases {
+        // Skipping the file must leave tool-log fallback available in either spelling.
+        if !capture.coverage.covers(disk) {
+            capture.coverage.skipped.insert(alias.to_owned());
+        }
+    }
     capture.ignored.extend(
         ignored
             .split_terminator('\0')
@@ -555,6 +575,56 @@ fn compare(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_direct_snapshot_excludes_git_aliases_of_the_data_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let excluded = Path::new("Cafe\u{301}");
+        crate::workspace::git(root, &["init", "-q"]).unwrap();
+        fs::create_dir(root.join(excluded)).unwrap();
+        fs::write(root.join(excluded).join("private.txt"), "private").unwrap();
+        fs::write(root.join("Café.txt"), "project").unwrap();
+        crate::workspace::git(root, &["-c", "core.precomposeunicode=true", "add", "-f", "."])
+            .unwrap();
+
+        let objects = snapshot_objects().unwrap();
+        let capture = capture(&objects, root, Some(excluded), Instant::now() + CAPTURE_TIMEOUT)
+            .unwrap();
+        let tree = objects.find_tree(capture.tree).unwrap();
+        assert!(tree.get_name("Café.txt").is_some());
+        assert_eq!(tree.len(), 1, "the index spelling must not expose the data directory");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_direct_snapshot_counts_a_decomposed_tracked_file_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let disk = "Cafe\u{301}.txt";
+        crate::workspace::git(root, &["init", "-q"]).unwrap();
+        fs::write(root.join(disk), "before\n").unwrap();
+        crate::workspace::git(root, &["-c", "core.precomposeunicode=true", "add", "-f", "."])
+            .unwrap();
+        assert_eq!(crate::workspace::git(root, &["ls-files", "-z"]).unwrap(), "Café.txt\0");
+        let objects = snapshot_objects().unwrap();
+        let deadline = Instant::now() + CAPTURE_TIMEOUT;
+        let before = capture(&objects, root, None, deadline).unwrap();
+        fs::write(root.join(disk), "after\n").unwrap();
+        let after = capture(&objects, root, None, deadline).unwrap();
+        let report = compare(&objects, before, after, BTreeMap::new(), None, "exec", deadline)
+            .unwrap();
+        assert_eq!(report.summary.files.len(), 1);
+        assert_eq!(report.summary.files[0].path, disk);
+        assert_eq!(report.summary.total_additions, 1);
+        assert_eq!(report.summary.total_deletions, 1);
+
+        fs::File::create(root.join(disk)).unwrap().set_len(MAX_FILE_BYTES + 1).unwrap();
+        let skipped = capture(&objects, root, None, deadline).unwrap();
+        assert!(!skipped.coverage.covers(disk));
+        assert!(!skipped.coverage.covers("Café.txt"));
+    }
 
     #[test]
     fn direct_snapshot_keeps_covered_changes_and_falls_back_for_skipped_files() {

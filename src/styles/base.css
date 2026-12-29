@@ -410,6 +410,7 @@ h3 {
 
 .app-background-root {
   width: 100%;
+  height: 100%; /* #root fills the viewport even before WebKit supports dvh. */
   height: 100dvh;
   min-height: 0;
   overflow: hidden;

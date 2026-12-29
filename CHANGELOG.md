@@ -132,6 +132,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Windows, the embedded terminal keeps the launcher's PATH order. Windows PowerShell opens the selected directory even when its name contains brackets or backticks.
 - Git Bash now handles Cygwin drive paths and extended Windows paths in the active workspace. Markdown file links recognize Windows relative paths, and overlapping tools no longer both claim a change to the same file under different capitalization.
 - Windows development and packaging scripts run through directory junctions. The packaged launcher starts its own executable even when the package path contains `!` or the current directory is excluded from executable search.
+- Continue can retry a post-task Planner review if launch failed before its prompt was queued. Reviews already sent to Pi still require their original receipt and draft.
+- Planner reviews and their continuations reopen the validated session even when macOS reports the same project directory under a different path, such as `/private/var` instead of `/var`.
 - The composer switches directly from Continue to Stop without flashing a spinner.
 - Planner recovery follows the current Run and attempt even after clock changes. A failure reported on disk waits for confirmation from the Run, and revising a draft hides the previous proposal's approval buttons.
 - Compile can send messages to an active Planner or continue an eligible Merger during an unrelated write-back.
@@ -279,6 +281,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Transcripts and file changes
 
+- On macOS, project search and Direct changes list a tracked file once when Git and the disk spell its name differently in Unicode. Direct snapshots also exclude the data directory under either spelling.
+- macOS Markdown previews recognize system, case and Unicode aliases of the project root without bypassing the execution workspace or following child symlinks.
 - In Direct, Continue no longer adds a blank gap above Working… or pushes earlier messages up before new output arrives.
 - Expanding and collapsing cards at fractional browser zoom keeps the card stack, reply and session details steady.
 - Collapsed Code Mode summaries append new activities in call order so existing labels stay in place as parallel tools start and finish.
@@ -290,6 +294,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 #### Integrations and desktop
 
+- On macOS, ACP can find and reopen Direct sessions and A2A can continue a Direct conversation when the client spells the same project path differently from Pi.
+- Early macOS Monterey WebKit versions no longer need newer browser APIs to open conversations, render Markdown, handle keyboard focus or cancel requests. The workbench fills the window without dynamic viewport units.
+- Notification settings open the correct pane on Monterey. The native notification bridge also builds with SDKs that predate macOS 14.
+- macOS cross-builds check the actual Mach-O architectures of Node, the backend and ACP rather than matching the package path. Staging Node from a symlink copies the executable without changing the original’s permissions.
 - Restoring an extension’s tool list revokes temporary permissions. A2A respects tool restrictions, verifies task and context IDs and does not forward credentials to another origin. ACP validates session roots and MCP transports and distinguishes cancelling queued work from stopping an active turn.
 - ACP and A2A reject contradictory Compile results. Invalid ACP preferences no longer discard valid choices. T3 setup recognizes only the current installation’s launch command.
 - Ambient Hooks use the committed turn outcome and trigger chain. Malformed cleanup requests cannot expand to all history or all resident processes.

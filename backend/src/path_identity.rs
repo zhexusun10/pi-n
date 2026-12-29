@@ -287,6 +287,20 @@ fn normalize_macos_root_firmlink_alias(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+/// Match only a live root's own components. Resolving the whole candidate
+/// could consume an external symlink into the root or hide a child link.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_root_relative(root: &Path, path: &Path) -> Option<PathBuf> {
+    let actual = actual_existing(root)?;
+    if !actual.is_dir() {
+        return None;
+    }
+    let path = normalize_macos_root_firmlink_alias(path);
+    let mut parts = path.components();
+    let prefix: PathBuf = parts.by_ref().take(actual.components().count()).collect();
+    equivalent_no_symlink_change(&actual, &prefix).then(|| parts.as_path().to_owned())
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn equivalent_no_symlink_change(actual: &Path, recorded: &Path) -> bool {
     if actual == recorded {

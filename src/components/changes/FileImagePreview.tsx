@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { throwIfAborted } from "../../services/requestTimeout";
 import { Loader2 } from "lucide-react";
 import { t } from "../../i18n";
 import { registerImageBlobUrl, unregisterImageBlobUrl } from "../../services/originalImagePreview";
@@ -46,7 +47,7 @@ export function FileImagePreview({ path, name, reloadKey, load, runId }: FileIma
     let created: string | undefined;
     void loadImage(abort.signal, async () => {
       const blob = await loadRef.current(abort.signal);
-      abort.signal.throwIfAborted();
+      throwIfAborted(abort.signal);
       const url = URL.createObjectURL(blob);
       registerImageBlobUrl(url, blob);
       created = url;

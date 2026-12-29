@@ -1016,6 +1016,90 @@ fn post_task_review_survives_a_delivered_but_aborted_revision() {
 }
 
 #[test]
+fn post_task_review_command_failure_after_binding_retries_as_a_fresh_review() {
+    let (temp, repo, service) = setup(true, false);
+    let (run, config) = seed_committed_planner_session(&repo, &service);
+    let dir = service.runtime.lock().unwrap().root.join("planner-sessions").join(&run);
+    // Fail command construction after the cursor and draft have been saved,
+    // but before the engine can enqueue anything to Pi.
+    let blocked = dir.join("system-prompt.md");
+    fs::create_dir(&blocked).unwrap();
+    drive(service.clone());
+    wait_for_driver_exit(&service);
+    let failed = {
+        let runtime = service.runtime.lock().unwrap();
+        let replay = runtime.store.load(&run).unwrap();
+        replay.mode.compile_view().planning.clone().unwrap()
+    };
+    assert!(failed.error.as_deref().unwrap().contains("system-prompt.md"));
+    assert!(failed.dispatch.is_some());
+    assert!(dir.join(format!("graph-{}.json", failed.planning_id)).is_file());
+    assert!(!temp.path().join("planner-tasks.jsonl").exists());
+    assert!(failed.review_unstarted);
+
+    fs::remove_dir(blocked).unwrap();
+    fs::write(repo.join("second.txt"), "continued").unwrap();
+    let reviewed = fixture_graph(String::new(), config)
+        .revision(Some(run))
+        .continuation(Some(&failed.planning_id))
+        .run(&service)
+        .unwrap();
+    wait_for_driver_exit(&service);
+    let review = reviewed.mode.compile_view().planning.as_ref().unwrap();
+    assert_eq!(review.status.as_deref(), Some("success"), "{:?}", review.error);
+    assert_eq!(review.review, failed.review);
+    assert_ne!(review.dispatch.unwrap().turn_id, failed.dispatch.unwrap().turn_id);
+    assert_eq!(reviewed.executions.len(), 1);
+    assert_eq!(planner_tasks(&temp), vec![POST_TASK_REVIEW_PROMPT.to_string()]);
+}
+
+#[cfg(unix)]
+#[test]
+fn post_task_review_and_continue_rebind_only_the_session_header() {
+    let (temp, repo, service) = setup(true, false);
+    let (run, config) = seed_committed_planner_session(&repo, &service);
+    let dir = service.runtime.lock().unwrap().root.join("planner-sessions").join(&run);
+    let file = dir.join(format!("original_{run}.jsonl"));
+    let cwd = crate::session_branch::session_cwd(&repo).unwrap();
+    let alias = temp.path().join("source-alias");
+    std::os::unix::fs::symlink(&cwd, &alias).unwrap();
+    let record_alias = || {
+        let history = fs::read_to_string(&file).unwrap();
+        let (header, body) = history.split_once('\n').unwrap();
+        let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+        header["cwd"] = serde_json::json!(alias);
+        fs::write(&file, format!("{header}\n{body}")).unwrap();
+        body.to_owned()
+    };
+    let read_body = || {
+        let history = fs::read_to_string(&file).unwrap();
+        let (header, body) = history.split_once('\n').unwrap();
+        let header: serde_json::Value = serde_json::from_str(header).unwrap();
+        assert_eq!(header["cwd"], serde_json::json!(cwd));
+        body.to_owned()
+    };
+
+    let original = record_alias();
+    fs::write(repo.join("fail-review"), "fail after delivery").unwrap();
+    drive(service.clone());
+    wait_for_driver_exit(&service);
+    let delivered = read_body();
+    assert!(delivered.starts_with(&original) && delivered.len() > original.len());
+    let failed = service.runtime.lock().unwrap().state.mode.compile_view().planning.clone().unwrap();
+    assert_eq!(failed.dispatch.unwrap().session_bytes, original.len() as u64);
+
+    // Continue sends no new prompt but still discovers the session by cwd.
+    assert_eq!(record_alias(), delivered);
+    fs::write(repo.join("second.txt"), "continued").unwrap();
+    fixture_graph(failed.goal.unwrap(), config)
+        .revision(Some(run))
+        .continuation(Some(&failed.planning_id))
+        .run(&service).unwrap();
+    wait_for_driver_exit(&service);
+    assert_eq!(read_body(), delivered);
+}
+
+#[test]
 fn post_task_review_approval_survives_repeated_continuation() {
     let (_temp, repo, service) = setup(true, false);
     let (run, config) = seed_committed_planner_session(&repo, &service);
@@ -1046,6 +1130,17 @@ fn post_task_review_approval_survives_repeated_continuation() {
             .join(format!("graph-{}.json", failed.planning_id));
         (path, runtime.state.event_cursor())
     };
+    // A missing review receipt cannot authorize resending the prompt,
+    // even when the original user turn is intact.
+    let session = path.with_file_name(format!("original_{run}.jsonl"));
+    let history = fs::read_to_string(&session).unwrap();
+    let (before_review, _) = history.trim_end().rsplit_once('\n').unwrap();
+    fs::write(&session, format!("{before_review}\n")).unwrap();
+    let error = retry().unwrap_err();
+    assert!(error.1.is_none() && error.0.message.contains("Cannot verify the Planner review input"));
+    assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), attempts);
+    fs::write(session, history).unwrap();
+
     let draft = fs::read(&path).unwrap();
     fs::remove_file(&path).unwrap();
     let error = retry().unwrap_err();

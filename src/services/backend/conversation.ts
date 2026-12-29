@@ -1,4 +1,5 @@
 import { createConversationCommands } from "../conversationCommands";
+import { throwIfAborted } from "../requestTimeout";
 import { request } from "./request";
 import { runQueries } from "./runs";
 import { metadata } from "./metadata";
@@ -14,7 +15,7 @@ export const conversationApi = {
     request("workbench_session", target, signal, target.operation === "select" || target.operation === "prepare" ? 310_000 : 15_000),
   async sessionUi(target: ApiRequest<"session_ui", { policy: { identity: "read" } }>, signal: AbortSignal) {
     const reply = await metadata("session_ui", target, signal);
-    signal.throwIfAborted();
+    throwIfAborted(signal);
     if (!reply || typeof reply.version !== "string" || !reply.version ||
         !Array.isArray(reply.scopes) || !reply.scopes.every(scope => typeof scope === "string" && scope) ||
         (reply.display === null ? reply.version !== target.version :

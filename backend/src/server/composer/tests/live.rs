@@ -106,7 +106,8 @@ fn start_rpc(
             }
         };
         if role == PiRole::Planner {
-            crate::engine::run_planner_turn(request, &id, observe).map_err(|error| error.into_message())
+            let planner = crate::engine::PlannerLaunch { id: &id, review: false, dispatched: &mut false };
+            crate::engine::run_planner_turn(request, planner, observe).map_err(|error| error.into_message())
         } else {
             crate::engine::run_pi(request, observe)
         }.unwrap()

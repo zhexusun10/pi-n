@@ -1,7 +1,7 @@
 import type { GitBranchStatus } from "../types";
 import { connectionApi } from "./backend/connection";
 import { repositoryApi } from "./backend/repositories";
-import { awaitWithSignal } from "./requestTimeout";
+import { awaitWithSignal, throwIfAborted } from "./requestTimeout";
 import { workspaceKey } from "./workspaceConversations";
 
 // Views and worktree scans belong to the checkout. Evicting a cached list
@@ -80,7 +80,7 @@ export async function fetchBranchUpstream(
   if (typeof pending === "number") return local;
   onPending?.();
   const next = await pending;
-  entry.signal.throwIfAborted();
+  throwIfAborted(entry.signal);
   const current = latestLocal?.() ?? local;
   return next && sameUpstream(next, current) && next.commit === current.commit ? next : undefined;
 }

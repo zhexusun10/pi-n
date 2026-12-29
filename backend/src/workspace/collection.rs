@@ -390,6 +390,40 @@ pub(crate) fn project_tracked_paths(root: &Path) -> std::collections::BTreeSet<S
         .unwrap_or_default()
 }
 
+/// With precomposition disabled, `ls-files --cached --others` can list
+/// both an index name and its decomposed on-disk spelling as "untracked".
+/// Keep the disk spelling for live views. Normalization only finds candidates:
+/// require both regular files to resolve to the same entry without child links.
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_git_aliases<'a>(
+    root: &Path,
+    names: impl Iterator<Item = &'a str>,
+) -> std::collections::HashMap<&'a str, &'a str> {
+    use std::collections::HashMap;
+    let mut seen = HashMap::new();
+    let mut aliases = HashMap::new();
+    let resolve = |name: &str| {
+        crate::path_safety::real_child_path(root, &root.join(name), true).ok().flatten()
+    };
+    for name in names.filter(|name| !name.is_ascii()) {
+        let previous = seen.entry(crate::path_identity::macos_nfd(name)).or_insert(name);
+        if *previous == name {
+            continue;
+        }
+        let Some(path) = resolve(name) else { continue };
+        if resolve(previous).as_ref() != Some(&path) {
+            continue;
+        }
+        if path.ends_with(name) {
+            aliases.insert(*previous, name);
+            *previous = name;
+        } else if path.ends_with(*previous) {
+            aliases.insert(name, *previous);
+        }
+    }
+    aliases
+}
+
 pub(crate) fn tracked_path_matches(
     root: Option<&Path>,
     tracked: &std::collections::BTreeSet<String>,

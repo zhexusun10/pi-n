@@ -4,7 +4,7 @@ import { createUuid } from "../lib/uuid";
 import type { PlanMode, ReplyCheckpoint } from "../types";
 import { WithdrawalUnconfirmed, type QueueOwner, type QueuedMessageSelection } from "./composerDrafts";
 import { ApiRequestError, CompletedWithoutResultError, hasUnknownOutcome, isTransientReadError } from "./apiErrors";
-import { RequestTimeoutError, withRequestTimeout } from "./requestTimeout";
+import { RequestTimeoutError, withRequestTimeout, throwIfAborted } from "./requestTimeout";
 import { validDirectConfig } from "./configFields";
 import { createRunControl } from "./runControls";
 import type { ApiRequest, ApiSend } from "./apiTypes";
@@ -79,7 +79,7 @@ export function createConversationCommands(request: Send) {
       // share that receipt's ID; a missed response must not claim another queue.
       const body = { operation: "recover_stopped", runId, node, executionId, requestId } as const;
       for (const delay of [0, 100, 200, 400, 800, 1600, 2000, 2000, 2000]) {
-        signal.throwIfAborted();
+        throwIfAborted(signal);
         if (delay) await new Promise<void>((resolve, reject) => {
           const cancel = () => { clearTimeout(timer); reject(signal.reason); };
           const timer = setTimeout(() => { signal.removeEventListener("abort", cancel); resolve(); }, delay);

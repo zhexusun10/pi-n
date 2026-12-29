@@ -19,6 +19,23 @@ test('ACP and A2A fixture cleanup removes unreadable Linux sandbox masks', { ski
   assert.ok(!existsSync(f.home));
 });
 
+test('macOS ACP finds Direct history using the client’s Unicode cwd spelling', { skip: process.platform !== 'darwin', timeout: 30000 }, async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const project = join(f.project, 'Café');
+  mkdirSync(project);
+  const cwd = project.normalize('NFD');
+  const api = await connect(f);
+  const { sessionId } = await api.call('session/new', { cwd, mcpServers: [] });
+  assert.equal((await ask(api, sessionId, 'hello')).stopReason, 'end_turn');
+  await api.call('session/close', { sessionId });
+
+  const { sessions } = await api.call('session/list', { cwd });
+  assert.deepEqual(sessions.map(item => item.sessionId), [sessionId]);
+  await api.call('session/load', { cwd, sessionId, mcpServers: [] });
+  await assert.rejects(api.call('session/load', { cwd: f.project, sessionId, mcpServers: [] }), { code: -32002 });
+});
+
 test('ACP metadata, replay and forks leave the original unterminated transcript untouched', { timeout: 30000 }, async t => {
   const f = await fixture();
   let api = await connect(f, 2);

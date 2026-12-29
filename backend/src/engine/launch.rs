@@ -67,20 +67,28 @@ impl LaunchBinding {
     }
 }
 
-/// Attempt identity stays in Rust; it is not part of Pi's session or prompt.
+/// Binding the attempt does not deliver it. Only the input queue can
+/// rule out a fresh retry, even if Pi later fails without a receipt.
+pub(crate) struct PlannerLaunch<'a> {
+    pub id: &'a str,
+    /// The admitted turn kind survives Continue, which carries no prompt.
+    pub review: bool,
+    pub dispatched: &'a mut bool,
+}
+
 pub(crate) fn run_planner_turn(
     request: PiRequest<'_>,
-    planning_id: &str,
+    planner: PlannerLaunch<'_>,
     on_output: impl FnMut(String),
     #[cfg(not(feature = "fixture"))] launch: Option<LaunchBinding>,
 ) -> Result<String, ExecutionFailure> {
     if request.role != PiRole::Planner
-        || planning_id.trim().is_empty()
+        || planner.id.trim().is_empty()
         || request.binding.run_id.is_none()
     {
         return Err("Expected an admitted Planner turn with a Run and planning ID".into());
     }
-    run_pi_inner(request, on_output, None, None, Some(planning_id),
+    run_pi_inner(request, on_output, None, None, Some(planner),
         #[cfg(not(feature = "fixture"))] launch,
     )
 }
@@ -116,9 +124,10 @@ pub(super) fn run_pi_inner(
     mut on_output: impl FnMut(String),
     timeout: Option<Duration>,
     operation: Option<&process_control::OperationControl>,
-    planning_id: Option<&str>,
+    planner: Option<PlannerLaunch<'_>>,
     #[cfg(not(feature = "fixture"))] launch: Option<LaunchBinding>,
 ) -> Result<String, ExecutionFailure> {
+    let planning_id = planner.as_ref().map(|p| p.id);
     crate::execution_contract::verify_binding()?;
     request.binding.validate(request.role)
         .map_err(|message| ExecutionFailure::new(FailureKind::Protocol, message))?;
@@ -200,32 +209,32 @@ pub(super) fn run_pi_inner(
     }
     // Resolve under the writer gate, before creating any directory. The
     // best-effort blank cleanup scan cannot authorize a cold start.
-    #[cfg(not(feature = "fixture"))]
     let existing_sessions = match request.session_id {
+        #[cfg(feature = "fixture")]
+        Some(id) if planner.is_none() => matching_session_files(request.session_dir, id)
+            .map(|(path, _)| path)
+            .collect(),
         Some(id) => {
             let mut existing = std::collections::BTreeSet::new();
-            if let Some((path, _, header)) =
-                crate::session_branch::find_session_file(request.session_dir, id)?
-            {
+            if let Some(session) = crate::session_branch::find_session_file(request.session_dir, id)? {
                 if request.binding.run_id.as_deref()
-                    .is_some_and(|run| header["piNRunId"] != run)
+                    .is_some_and(|run| session.2["piNRunId"] != run)
                 {
                     return Err("Pi session belongs to another Run".into());
                 }
-                crate::session_branch::validate_session_cwd(&header, request.cwd)?;
-                existing.insert(path);
+                crate::session_branch::validate_session_cwd(&session.2, request.cwd)?;
+                existing.insert(session.0.clone());
+                // Pi discovers a review by the child's cwd spelling. Only
+                // rebind the validated header under the writer gate; the
+                // already-bound input cursor counts body bytes alone.
+                if planner.as_ref().is_some_and(|p| p.review) {
+                    crate::session_branch::rebind_header(session, request.cwd)?;
+                }
             }
             existing
         }
         None => Default::default(),
     };
-    #[cfg(feature = "fixture")]
-    let existing_sessions: std::collections::BTreeSet<_> = request
-        .session_id
-        .into_iter()
-        .flat_map(|id| matching_session_files(request.session_dir, id))
-        .map(|(path, _)| path)
-        .collect();
     let resuming_existing_session = !existing_sessions.is_empty();
     if matches!(request.task, ExecutionInput::Continue) && !resuming_existing_session {
         return Err(ExecutionFailure::new(FailureKind::SessionStart,
@@ -252,7 +261,7 @@ pub(super) fn run_pi_inner(
                 LaunchBinding::Saved(opening.promote(&request, &bound.command)?)
             }
         };
-        return run_resumed(gate, promoted, &request, planning_id, on_output, timeout, launch_started);
+        return run_resumed(gate, promoted, &request, planner, on_output, timeout, launch_started);
     }
     fs::create_dir_all(request.session_dir).map_err(|error| error.to_string())?;
     // Only Direct supports reuse for an ordinary subsequent turn.
@@ -270,7 +279,7 @@ pub(super) fn run_pi_inner(
                 return Err(error.into());
             }
         }
-        return run_resumed(gate, LaunchBinding::Saved(writer), &request, planning_id, on_output, timeout, launch_started);
+        return run_resumed(gate, LaunchBinding::Saved(writer), &request, planner, on_output, timeout, launch_started);
     }
     let command::BoundCommand {
         mut command,
@@ -421,7 +430,7 @@ pub(super) fn run_pi_inner(
         let pending = PendingRpcReplies::default();
         rpc_guard = Some(host::start(
             &request,
-            planning_id,
+            planner,
             tx.clone(),
             pending.clone(),
             rpc_ui.clone(),
@@ -446,6 +455,10 @@ pub(super) fn run_pi_inner(
             | ExecutionInput::MergerTurn { text, .. } | ExecutionInput::PlannerTurn { text, note: None, .. } => text.as_bytes().to_vec(),
             input => mailbox::rpc_prompt(input).into_owned().into_bytes(),
         };
+        // Print-mode fixtures hand input to a writer instead of the RPC queue.
+        if let Some(planner) = planner {
+            *planner.dispatched = true;
+        }
         // Large tasks can fill the pipe before an unresponsive child reads stdin.
         thread::spawn(move || {
             let _ = input_sender.send(stdin.write_all(&task));
@@ -554,7 +567,7 @@ pub(super) fn run_pi_inner(
 fn begin_resumed_turn(
     host: &mut ParkedHost,
     request: &PiRequest<'_>,
-    planning_id: Option<&str>,
+    planner: Option<PlannerLaunch<'_>>,
 ) -> Result<(NodeRpcGuard, String), String> {
     if request.role == PiRole::Planner
         && request.binding.run_id.as_deref() != Some(host.run_id.as_str())
@@ -575,7 +588,7 @@ fn begin_resumed_turn(
     let initial_rpc_id = uuid::Uuid::new_v4().to_string();
     let rpc_guard = host::start(
         request,
-        planning_id,
+        planner,
         sender,
         pending,
         host.channels.rpc_ui.clone(),
@@ -592,7 +605,7 @@ fn run_resumed(
     gate: Option<std::sync::MutexGuard<'_, ()>>,
     mut resume: LaunchBinding,
     request: &PiRequest<'_>,
-    planning_id: Option<&str>,
+    planner: Option<PlannerLaunch<'_>>,
     mut on_output: impl FnMut(String),
     timeout: Option<Duration>,
     launch_started: Instant,
@@ -613,7 +626,7 @@ fn run_resumed(
     while host.channels.input_receiver.try_recv().is_ok() {}
     host.channels.parked.store(false, Ordering::Release);
     let enqueue = Instant::now();
-    let (rpc_guard, initial_rpc_id) = begin_resumed_turn(host, request, planning_id)?;
+    let (rpc_guard, initial_rpc_id) = begin_resumed_turn(host, request, planner)?;
     let from_home = matches!(resume, LaunchBinding::Home(_));
     let (host, checkout) = match resume {
         LaunchBinding::Home(first) => (*first.host, first.checkout),

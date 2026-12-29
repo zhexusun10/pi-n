@@ -318,7 +318,7 @@ sys.stdin.read()
                     system_prompt: None,
                     images: None,
                 },
-                &plan,
+                crate::engine::PlannerLaunch { id: &plan, review: false, dispatched: &mut false },
                 |line| {
                     if line.contains("tool_execution_start") {
                         let _ = ready_tx.send(());
@@ -446,7 +446,8 @@ fn delivery_identity_sdk_branch_contract() {
         scope.spawn(|| {
             let mut log = fs::File::create(attempt.join("planner.jsonl")).unwrap();
             let mut opening = Some(ready);
-            crate::engine::run_planner_turn(request, &plan, |line| {
+            let planner = crate::engine::PlannerLaunch { id: &plan, review: false, dispatched: &mut false };
+            crate::engine::run_planner_turn(request, planner, |line| {
                 let at = log.stream_position().unwrap();
                 log.write_all(line.as_bytes()).unwrap();
                 let Ok(event) = serde_json::from_str::<Value>(&line) else { return };

@@ -144,7 +144,7 @@ function StatusStrip({ statuses }: { statuses: (TextRow | NativeRow)[] }) {
     };
     const leave = (event: PointerEvent) => {
       inside = false;
-      if (event.pointerType !== "touch" && !strip.matches(":focus-visible, :has(:focus-visible)")) preview(false);
+      if (event.pointerType !== "touch" && !strip.matches(":focus-visible") && !strip.querySelector(":focus-visible")) preview(false);
     };
     const tap = (event: PointerEvent) => {
       if (event.pointerType === "touch") preview(strip.contains(event.target as Node));

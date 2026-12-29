@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { throwIfAborted } from "../services/requestTimeout";
 import { t } from "../i18n";
 import { registerImageBlobUrl, unregisterImageBlobUrl } from "../services/originalImagePreview";
 import { imageApi } from "../services/backend/images";
@@ -46,7 +47,7 @@ function Preview({ image, file, scope }: {
     let url: string | undefined;
     void loadImage(signal, async () => {
       const blob = await imageApi.getReadImage(scope.runId, snapshot, signal);
-      signal.throwIfAborted();
+      throwIfAborted(signal);
       url = registerImageBlobUrl(URL.createObjectURL(blob), blob);
       await decodeImageUrl(url, signal);
       return url;

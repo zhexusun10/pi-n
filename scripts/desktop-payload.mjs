@@ -1,5 +1,6 @@
 // Byte checks shared by staging and final-package verification. Never import
 // code from the inspected tree. Paths in inventories are portable, not native.
+import { execFileSync } from 'node:child_process';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { brotliDecompressSync } from 'node:zlib';
@@ -99,6 +100,15 @@ export function verifyEmbeddedFrontend(shell, buildDir, dist, files) {
     }
   }
   throw new Error('Missing or stale embedded Tauri asset: ' + [...files].find(([, hash]) => missing.has(hash))?.[0]);
+}
+
+export function assertMacosArchitecture(path, arch) {
+  const expected = arch === 'x64' ? 'x86_64' : arch;
+  // -info also prints the path, which already contains "arm64" in the release archive.
+  const actual = execFileSync('/usr/bin/lipo', ['-archs', path], { encoding: 'utf8' }).trim();
+  if (!actual.split(/\s+/).includes(expected)) {
+    throw new Error(`Expected ${expected} Mach-O binary, got ${actual}: ${path}`);
+  }
 }
 
 export function checkExecutable(path, target) {

@@ -7,6 +7,7 @@ import { agent as agentV2, agentProtocolRouter, assertSupportedMcpServers } from
 import { z } from 'zod';
 import pkg from '../../package.json' with { type: 'json' };
 import { resolveAgentDir } from '../agent-dir.mjs';
+import { workerCwd } from '../path-identity.mjs';
 import { enabledSettings, trackConnection } from './runtime.mjs';
 import { runtimeDir } from './settings.mjs';
 import { claimWriter } from '../headless/lease.mjs';
@@ -19,7 +20,9 @@ if (args.some(arg => arg !== '--trust-project')) {
 }
 
 function project(path) {
-  if (isAbsolute(path) && statSync(path, { throwIfNoEntry: false })?.isDirectory()) return realpathSync(path);
+  if (isAbsolute(path) && statSync(path, { throwIfNoEntry: false })?.isDirectory()) {
+    return workerCwd(realpathSync(path));
+  }
   throw RequestError.invalidParams(undefined, 'cwd must be an existing absolute directory');
 }
 

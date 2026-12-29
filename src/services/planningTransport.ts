@@ -3,7 +3,7 @@ import { t } from '../i18n';
 import { isCurrentApiResponse, probeDesktopBackendError } from './apiBase';
 import { apiOperation, recoverOperationResponse, type PendingAdmission } from './apiClient';
 import { isTauriDesktop } from './desktopPlatform';
-import { combineAbortSignals, withRequestTimeout } from './requestTimeout';
+import { combineAbortSignals, withRequestTimeout, throwIfAborted } from './requestTimeout';
 import { PlanningNotDispatchedError } from './planningErrors';
 import { sseFrames } from './sseFrames';
 
@@ -63,18 +63,18 @@ export function postPlanningStream(body: ApiRequest<'plan_goal_stream'>, signal:
       reader.abort();
     }
 
-    signal?.throwIfAborted();
+    throwIfAborted(signal);
     if (!operation.dispatched) throw new PlanningNotDispatchedError(error);
     const { operationId } = operation;
     const receipt = operationId && await recoverOperationResponse(operationId, signal, pending);
-    signal?.throwIfAborted();
+    throwIfAborted(signal);
     if (receipt) {
       yield receipt instanceof Response ? await reply(receipt) : { outcome: receipt };
       return;
     }
     if (!detached?.aborted && response && isTauriDesktop() && isCurrentApiResponse(response)) {
       try { error = await probeDesktopBackendError(error, signal) ?? error; }
-      finally { signal?.throwIfAborted(); }
+      finally { throwIfAborted(signal); }
     }
     if (error instanceof Error && Object.isExtensible(error)) Object.assign(error, { requestId, operationId, outcomeUnknown: true });
     throw error;

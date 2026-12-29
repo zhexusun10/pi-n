@@ -97,7 +97,7 @@ pub(super) enum InitialInput<'a> {
 /// of the host. A Run or execution key can outlive any one RPC instance.
 pub(super) fn start(
     request: &PiRequest<'_>,
-    planning_id: Option<&str>,
+    planner: Option<PlannerLaunch<'_>>,
     sender: mpsc::Sender<String>,
     pending: PendingRpcReplies,
     ui: Arc<Mutex<composer::CommandUi>>,
@@ -121,7 +121,7 @@ pub(super) fn start(
                 request.session_dir.file_name().map(|name| name.to_string_lossy().into_owned())
             })
             .ok_or("Missing execution identity")?;
-        if execution.starts_with("planner:") || planning_id.is_some() {
+        if execution.starts_with("planner:") || planner.is_some() {
             return Err("Invalid execution identity".into());
         }
         (execution, None, None)
@@ -137,7 +137,7 @@ pub(super) fn start(
         } else {
             request.binding.run_id.clone()
         },
-        planning_id: planning_id.map(str::to_owned),
+        planning_id: planner.as_ref().map(|p| p.id.to_owned()),
         revision_run_id,
     };
 
@@ -175,6 +175,9 @@ pub(super) fn start(
     rpc.sender
         .send(command)
         .map_err(|_| "Pi RPC input closed before initial prompt")?;
+    if let Some(planner) = planner {
+        *planner.dispatched = true;
+    }
     registry.insert(identity.clone(), Arc::new(rpc));
     Ok(NodeRpcGuard(identity))
 }
@@ -437,6 +440,30 @@ mod tests {
         let error = run_pi(input, |_| panic!("cannot start an agent")).unwrap_err();
         assert!(error.contains("retained session"), "{error}");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn planner_dispatch_requires_a_successfully_queued_prompt() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "repository": ".", "model": "fake/model"
+        })).unwrap();
+        let run = uuid::Uuid::new_v4().to_string();
+        let mut request = request(&config, &run);
+        request.role = PiRole::Planner;
+        request.binding = ExecutionBinding { run_id: Some(run), ..Default::default() };
+        for connected in [false, true] {
+            let (sender, receiver) = mpsc::channel();
+            if !connected {
+                drop(receiver);
+            }
+            let mut dispatched = false;
+            let result = start(
+                &request, Some(PlannerLaunch { id: "review", review: true, dispatched: &mut dispatched }),
+                sender, Default::default(), Default::default(), "opening", InitialInput::Prompt,
+            );
+            assert_eq!(result.is_ok(), connected);
+            assert_eq!(dispatched, connected);
+        }
     }
 
     #[test]

@@ -9,6 +9,11 @@ export function abortReason(signal: AbortSignal): unknown {
   return signal.reason ?? new DOMException("Cancelled", "AbortError");
 }
 
+// Monterey's original WebKit exposes aborted but neither throwIfAborted nor reason.
+export function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) throw signal.reason === undefined ? abortReason(signal) : signal.reason;
+}
+
 /** Leave a shared request immediately without cancelling the work for other observers. */
 export function awaitWithSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;

@@ -4,7 +4,7 @@ import { fileApi } from "./backend/files";
 import { repositoryApi } from "./backend/repositories";
 import { FILE_CHANGES_PAGE_SIZE } from "./fileChanges";
 import { checkoutLifetime, forgetWorkspaceGit } from "./workspaceGit";
-import { awaitWithSignal, combineAbortSignals } from "./requestTimeout";
+import { awaitWithSignal, combineAbortSignals, throwIfAborted } from "./requestTimeout";
 import { workspaceKey } from "./workspaceConversations";
 
 export { fetchBranchUpstream } from "./workspaceGit";
@@ -95,7 +95,7 @@ export function readLocalChanges(
 
   const seq = ++nextRead;
   const task = awaitWithSignal(fileApi.getLocalFileChanges(repository, limit, entry.signal), entry.signal).then(page => {
-    entry.signal.throwIfAborted();
+    throwIfAborted(entry.signal);
     // Only the latest refresh or enlarged page may update the handoff cache.
     if (entry.pending?.task === task && !entry.signal.aborted) {
       entry.page = page && { ...page, staged: firstPage(page.staged), unstaged: firstPage(page.unstaged) };
@@ -116,7 +116,7 @@ export function prefetchLocalChanges(repository: string) {
 
 /** Read a fresh checkout count for a hover preview without filling the pane cache. */
 export async function readLocalChangeCount(repository: string, signal: AbortSignal): Promise<LocalCount> {
-  signal.throwIfAborted();
+  throwIfAborted(signal);
   const lifetime = checkoutLifetime(repository);
   const scope = connectionApi.untilBackendChange(combineAbortSignals(signal, lifetime.signal));
   try {
@@ -129,7 +129,7 @@ export async function readLocalChangeCount(repository: string, signal: AbortSign
 async function scanLocalCount(repository: string, scope: AbortSignal): Promise<LocalCount> {
   const seq = ++nextRead;
   const result = await repositoryApi.localChangeCount(repository, scope);
-  scope.throwIfAborted();
+  throwIfAborted(scope);
   const entry = cache.get(workspaceKey(repository));
   if (entry && !entry.signal.aborted) {
     // Never let a response that finishes after a newer page read invalidate it.

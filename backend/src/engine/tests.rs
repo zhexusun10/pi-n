@@ -1896,7 +1896,8 @@ sys.stdin.read()
                 ..Default::default()
             },
         }, |line| output.push_str(&line), Some(Duration::from_secs(8)), None,
-            (role == PiRole::Planner).then_some(scenario)).map_err(ExecutionFailure::into_message);
+            (role == PiRole::Planner).then_some(PlannerLaunch { id: scenario, review: false, dispatched: &mut false }),
+        ).map_err(ExecutionFailure::into_message);
         assert!(!output.contains("pi_n_bash_jobs"));
         assert!(crate::activity::run_activity(&run).is_empty());
         result
@@ -1993,7 +1994,7 @@ sys.stdin.read()
                     system_prompt: None,
                     images: None,
                 },
-                "follow-up-probe",
+                PlannerLaunch { id: "follow-up-probe", review: false, dispatched: &mut false },
                 |line| {
                     if line.contains("tool_execution_start") {
                         let _ = ready_tx.send(());
@@ -2086,7 +2087,7 @@ sys.stdin.read()
                         system_prompt: None,
                         images: None,
                     },
-                    &format!("attempt-{run_id}"),
+                    PlannerLaunch { id: &format!("attempt-{run_id}"), review: false, dispatched: &mut false },
                     |line| {
                         if line.contains("tool_execution_start") {
                             let _ = ready.send(());
@@ -2918,9 +2919,12 @@ pub(super) fn register_test_rpc(
         images: None,
     };
     let (sender, receiver) = mpsc::channel();
+    let mut dispatched = false;
+    let planner = planning_id.map(|id| PlannerLaunch { id, review: false, dispatched: &mut dispatched });
     let guard = host::start(
-        &request, planning_id, sender, pending.clone(), Default::default(), "initial", host::InitialInput::Prompt,
+        &request, planner, sender, pending.clone(), Default::default(), "initial", host::InitialInput::Prompt,
     ).unwrap();
+    assert_eq!(dispatched, planning_id.is_some());
     let opening: Value = serde_json::from_str(&receiver.try_recv().unwrap()).unwrap();
     assert_eq!(opening, serde_json::json!({"id":"initial","type":"prompt","message":"open"}));
     (guard, receiver)

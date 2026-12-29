@@ -44,6 +44,7 @@ import {
   pruneNodeModulesBloat,
   resolveDesktopTarget,
   sha256File,
+  stageBundledNode,
   stageDesktopEngine,
   stageLeanPiRuntime,
   verifyStagedDesktopResources,
@@ -436,6 +437,22 @@ test('desktop staging resolves macOS arm64/x64 and Windows x64 targets with pinn
   assert.equal(assertMinimumNodeVersion('24.0.1'), '24.0.1');
   assert.throws(() => assertMinimumNodeVersion('22.18.9'), /must be >= 22\.19\.0/);
   assert.throws(() => assertMinimumNodeVersion('20.19.0'), /must be >= 22\.19\.0/);
+});
+
+test('macOS staging copies an explicit Node symlink without chmodding the source', { skip: process.platform !== 'darwin' }, async t => {
+  const dir = tempDir(t);
+  const target = resolveDesktopTarget(null);
+  const source = join(dir, 'standalone node');
+  const link = join(dir, 'node');
+  const identity = { version: PINNED_NODE_VERSION, platform: target.platform, arch: target.arch };
+  writeFileSync(source, `#!/bin/sh\necho '${JSON.stringify(identity)}'\n`, { mode: 0o700 });
+  symlinkSync('standalone node', link);
+
+  const { nodePath } = await stageBundledNode(target, join(dir, 'Pi Resources'), { explicitNodeBinary: link });
+  assert.equal(lstatSync(source).mode & 0o777, 0o700);
+  assert.ok(lstatSync(nodePath).isFile());
+  assert.equal(lstatSync(nodePath).mode & 0o777, 0o755);
+  assert.deepEqual(readFileSync(nodePath), readFileSync(source));
 });
 
 test('desktop staging uses the current native Cargo output when a previous triple build also exists', t => {

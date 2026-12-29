@@ -1,4 +1,5 @@
 import { t } from "../../i18n";
+import { throwIfAborted } from "../requestTimeout";
 import { canonicalUuid } from "../../lib/uuid";
 import type { WireSnapshot } from "../../types";
 import type { OperationOutcome } from "../apiContract.generated";
@@ -116,7 +117,7 @@ function projectionPolicy(contract: ApiContract, body: Record<string, unknown>) 
     let projection: unknown;
     try { projection = await readSnapshot(runId, signal, original); }
     catch (error) {
-      signal?.throwIfAborted();
+      throwIfAborted(signal);
       // Only creation can pin a new Run when the subsequent read fails.
       if ((view === "Draft" || view === "Created") && requested === undefined) throw new CompletedWithoutResultError(error, runId);
       throw error;

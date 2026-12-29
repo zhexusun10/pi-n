@@ -71,6 +71,7 @@ type StatusCallback = extern "C" fn(ctx: *mut c_void, status: i32);
 type DeliverCallback = extern "C" fn(ctx: *mut c_void, result: i32, error_msg: *const c_char);
 
 extern "C" {
+    fn pi_n_macos_major_version() -> i32;
     fn pi_n_macos_init_notifications() -> bool;
     fn pi_n_macos_get_permission_status(ctx: *mut c_void, cb: StatusCallback);
     fn pi_n_macos_request_permission(ctx: *mut c_void, cb: StatusCallback);
@@ -264,11 +265,22 @@ pub async fn send_notification(
     future.await
 }
 
+fn notification_settings_url(macos_major: i32) -> &'static str {
+    // Monterey shares a preference pane with Focus. Ventura split the two
+    // into separate System Settings extensions.
+    if macos_major < 13 {
+        "x-apple.systempreferences:com.apple.preference.notifications?Notifications"
+    } else {
+        "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+    }
+}
+
 /// Opens macOS System Settings directly to the Notifications pane so the user
 /// can enable notifications for Pi^n if permission was previously denied.
 pub fn open_notification_settings() -> Result<(), String> {
+    let macos_major = unsafe { pi_n_macos_major_version() };
     let mut child = std::process::Command::new("/usr/bin/open")
-        .arg("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+        .arg(notification_settings_url(macos_major))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -286,6 +298,47 @@ pub fn open_notification_settings() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_bridge_builds_without_the_macos_14_activate_declaration() {
+        // A deployment target alone doesn't hide newer SDK declarations.
+        let dir = tempfile::tempdir().unwrap();
+        let header = dir.path().join("appkit.h");
+        std::fs::write(
+            &header,
+            "#define activate pi_n_hidden_activate\n#import <AppKit/AppKit.h>\n#undef activate\n",
+        )
+        .unwrap();
+        let output = std::process::Command::new("/usr/bin/xcrun")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args(["--sdk", "macosx", "clang"])
+            .args(["-fsyntax-only", "-fobjc-arc", "-fno-modules"])
+            .args(["-mmacosx-version-min=12.0", "-Werror=unguarded-availability"])
+            .arg("-include")
+            .arg(header)
+            .arg("objc/macos_notifications.m")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn notification_settings_target_changes_at_ventura() {
+        assert_eq!(
+            notification_settings_url(12),
+            "x-apple.systempreferences:com.apple.preference.notifications?Notifications"
+        );
+        for major in [13, 14, 26] {
+            assert_eq!(
+                notification_settings_url(major),
+                "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+            );
+        }
+    }
 
     #[test]
     fn permission_codes_map_to_expected_strings() {

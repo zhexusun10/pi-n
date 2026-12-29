@@ -1,0 +1,14 @@
+[
+  {
+    "id": "read",
+    "prompt": "Inspect the project. What JSON does node cli.mjs < week.json print? Reply with only the JSON array, without Markdown or explanation. Leave the project unchanged."
+  },
+  {
+    "id": "fix",
+    "prompt": "An approved entry with minutes set to 0 is getting billed for a full default slot. Fix the calculation so explicit zero counts as zero and the team still appears. Keep the 30-minute default for missing or null minutes. Add a regression test under test/ that fails on the old code. Run node --test and briefly report the result."
+  },
+  {
+    "id": "feature",
+    "prompt": "Add optional team filtering to both report(entries, { team }) and node cli.mjs --team NAME. Match the team name exactly, including case. An unknown team should yield an empty array. A missing NAME should print a usage message to stderr and exit with status 2. Preserve unfiltered behavior. Run node --test and briefly report the result."
+  }
+]

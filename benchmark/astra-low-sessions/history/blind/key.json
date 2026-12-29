@@ -1,0 +1,38 @@
+{
+  "A": {
+    "cell": 60,
+    "sha256": "4e4e768bd974cc17d6ab5732092d86580856805f76d5fafad6047ca2a731cf1f"
+  },
+  "B": {
+    "cell": 55,
+    "sha256": "994c696dd3dd52634de478c4f3d07d4c1e05870ccaf2d56c567c521e65212fcd"
+  },
+  "C": {
+    "cell": 57,
+    "sha256": "05be33828532318afd8818cd9e3bf9d29fb95191e3f3c0b3c4800df4f5fe45a6"
+  },
+  "D": {
+    "cell": 58,
+    "sha256": "fabee3e6ac440e5d90fb1b7ff7f1894c39d9d4ac4ca78a868a9c624ec893f849"
+  },
+  "E": {
+    "cell": 56,
+    "sha256": "425a36e4a8f28c785808f00681623b41ce20f8421655c4aaa67559cdc57c36b6"
+  },
+  "F": {
+    "cell": 53,
+    "sha256": "2e6d2129651d91b0afae1c7e5cab539ad60c86b980c23ded301d56f02980cb50"
+  },
+  "G": {
+    "cell": 59,
+    "sha256": "5d88c48e20568d34140a7c8031ba7d01054522a7d2ae04a03cf65538f446ce8e"
+  },
+  "H": {
+    "cell": 54,
+    "sha256": "4cfca6dfc08354e982047a0e68713e0f963d8b10f31ab95b870ce5eb60a8ecfe"
+  },
+  "I": {
+    "cell": 52,
+    "sha256": "de1474d6c1051fec78bcf3bf30bf3c5a321a571b92217b682cdfa0e7d35da2b3"
+  }
+}

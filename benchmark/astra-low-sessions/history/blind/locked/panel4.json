@@ -1,0 +1,92 @@
+[
+  {
+    "id": "01",
+    "behavior": 19,
+    "design": 18,
+    "tests": 22,
+    "docs": 14,
+    "strength": "沿用已合并 addopts 的解析结果，禁用时仍按显式入口点定位要重写的模块。测试还保留了默认加载和 plain 模式。",
+    "concern": "带空格的 -p ' spam ' 会在加载前被去空格，重写筛选却直接比较原值，异名模块会漏标。测试中两个失败的预期文本也相同，任一个命中就能通过。",
+    "evidence": "config/__init__.py 的 _mark_plugins_for_rewrite 用原始 name 构造 requested，consider_preparse 会调用 strip()。test_installed_plugin_rewrite 对 spamplugin 和 hampkg 的失败仅匹配一行 assert 10 == 30。"
+  },
+  {
+    "id": "02",
+    "behavior": 19,
+    "design": 18,
+    "tests": 23,
+    "docs": 15,
+    "strength": "环境变量指定的插件既检查注册结果又调用插件函数验证重写。环境变量参考页还能直接跳到项目配置示例。",
+    "concern": "禁用自动加载后，每次正向 -p 仍会先遍历发行包，再由加载器查入口点。筛选名未按加载器的规则去空格，带空格的入口别名可能加载成功却未重写。",
+    "evidence": "_mark_plugins_for_rewrite 用 known_args_namespace.plugins 建集合并遍历 distributions()，consider_preparse 则先 strip()。test_disable_autoload_with_pytest_plugins 断言 get_plugin 返回对象且 check(1) 的异常包含 assert 1 == 42。"
+  },
+  {
+    "id": "03",
+    "behavior": 19,
+    "design": 18,
+    "tests": 24,
+    "docs": 15,
+    "strength": "子进程测试用真实的临时发行包元数据区分入口别名与模块名，同一组用例还验证直接指定模块和 PYTEST_PLUGINS 的重写。",
+    "concern": "显式指定普通模块也会触发一次额外的发行包遍历。入口筛选缺少加载阶段的去空格处理，-p ' alias ' 可漏掉 myplugin 的重写。",
+    "evidence": "test_explicit_plugin_rewrite_without_autoload 在 entry_points.txt 写入 alias = myplugin，RECORD 指向 myplugin.py，断言输出含求值后的 assert 42 == 0。_mark_plugins_for_rewrite 直接用原始 name 匹配 ep.name。"
+  },
+  {
+    "id": "04",
+    "behavior": 16,
+    "design": 20,
+    "tests": 21,
+    "docs": 15,
+    "strength": "用一个判断统一控制重写扫描和自动加载，保留重写钩子和显式导入的次序。文档清楚区分 -p 的入口名与环境变量所需的模块名。",
+    "concern": "禁用后若 -p spam 实际导入 spamplugin，只有 spam 被标记，插件断言仍为普通断言。测试对被选中的发行包也禁止读取 files，且重写用例仅覆盖同名模块。",
+    "evidence": "_mark_plugins_for_rewrite 在禁用时直接返回，原 import_plugin 只标记 importspec。原 test_installed_plugin_rewrite 中的 spam 入口实际导入 spamplugin。新增 test_explicit_plugin_rewrite_without_autoload 用的是 chosen_plugin 模块名。"
+  },
+  {
+    "id": "05",
+    "behavior": 19,
+    "design": 18,
+    "tests": 23,
+    "docs": 14,
+    "strength": "在禁用自动加载时只读取匹配入口的发行包文件。测试分别验证异名入口及通过环境变量注册的插件，保留原有默认加载对照。",
+    "concern": "即使 -p 指向普通模块，也要先遍历发行包。selected 保存原始参数，与加载阶段去除空格的规则不一致，带空格的入口别名会漏标实际模块。",
+    "evidence": "_mark_plugins_for_rewrite 的 selected 直接取自 known_args_namespace.plugins。test_installed_plugin_rewrite 加入 -p spam，test_disable_plugin_autoload_with_pytest_plugins 经 get_plugin 取回模块并检查 assert 1 == 42。"
+  },
+  {
+    "id": "06",
+    "behavior": 19,
+    "design": 18,
+    "tests": 23,
+    "docs": 13,
+    "strength": "在一次配置解析中同时验证选中的入口、环境变量插件及不应加载的入口，还将开关和 -p 一起放入项目 addopts，直接检查两个插件的异常文本。",
+    "concern": "应补充只传开关、没有正向 -p 的用例，当前新增测试始终走显式选择分支。该分支额外遍历发行包，并且没有像 consider_preparse 一样去除入口名两侧空格。",
+    "evidence": "test_disable_plugin_autoload_flag 始终设置 PYTEST_PLUGINS 和 -p selected，unwanted 指向 missing_plugin。_mark_plugins_for_rewrite 用原始 name 构造 explicit，空集合则直接返回。"
+  },
+  {
+    "id": "07",
+    "behavior": 16,
+    "design": 20,
+    "tests": 20,
+    "docs": 14,
+    "strength": "共用开关判断且不改变显式加载路径。测试通过插件管理器查找模块，并匹配带 E 前缀的重写结果，能排除回溯原文造成的误判。",
+    "concern": "显式选择异名入口时重写不完整，例如 -p spam 加载 spamplugin 时只标记 spam。新增测试始终直接指定 explicit_plugin，无法捕获这种遗漏。",
+    "evidence": "_mark_plugins_for_rewrite 设置钩子后在禁用时返回。原 import_plugin 在加载入口之前仅执行 mark_rewrite(importspec)。test_explicit_plugin_rewrite_without_autoload 的两个来源都使用相同模块名。"
+  },
+  {
+    "id": "08",
+    "behavior": 16,
+    "design": 20,
+    "tests": 19,
+    "docs": 13,
+    "strength": "配置开关与环境变量共用原有的两处控制点，保留默认启动路径。测试能检出未请求插件的文件被读取的情况。",
+    "concern": "当入口名与模块名不同，直接跳过所有发行包重写会漏标真正的插件。新增重写测试自行导入模块，即使模块被标记却未注册，也可能通过。",
+    "evidence": "_mark_plugins_for_rewrite 在禁用时无条件返回，原 import_plugin 标记的是请求名。test_explicit_plugin_rewrite_without_autoload 用 from explicit_plugin import check 调用函数，未取用插件管理器或插件提供的 fixture。"
+  },
+  {
+    "id": "09",
+    "behavior": 19,
+    "design": 18,
+    "tests": 20,
+    "docs": 14,
+    "strength": "显式入口匹配前对名称去空格，符合 consider_preparse 对正向 -p 的处理。既保留默认重写对照，又检查三种禁用来源下环境变量插件仍能注册。",
+    "concern": "针对入口别名的额外扫描在配置 pythonpath 之前完成。如果发行包仅通过该路径可见，插件能加载但实际模块会漏标。环境变量测试选用主动关闭重写的内置插件，无法验证这一路的断言重写。",
+    "evidence": "_preparse 先调用 _consider_importhook，随后才调用 _configure_python_path 和 consider_preparse。test_disable_plugin_autoload 只断言 hasplugin('pytester')，原 src/_pytest/pytester.py 声明 PYTEST_DONT_REWRITE。"
+  }
+]

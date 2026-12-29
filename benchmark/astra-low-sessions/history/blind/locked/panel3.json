@@ -1,0 +1,92 @@
+[
+  {
+    "id": "01",
+    "behavior": 16,
+    "design": 20,
+    "tests": 21,
+    "docs": 15,
+    "strength": "两处启动逻辑复用同一开关，测试在独立进程里通过真实 fixture 的失败值核实两种显式模块加载方式。",
+    "concern": "若入口点 spam 指向 spamplugin，禁用自动加载后用 -p spam 仍会加载插件，但只标记 spam，漏掉实际模块的断言重写。测试连显式选择的分发包也禁止读取文件清单，限制了修复方式。",
+    "evidence": "Config._mark_plugins_for_rewrite 安装钩子后直接返回。原项目 import_plugin 在入口点加载前仅对 importspec 调用 mark_rewrite。test_disable_plugin_autoload 的 Distribution.files 无条件调用 pytest.fail。"
+  },
+  {
+    "id": "02",
+    "behavior": 19,
+    "design": 18,
+    "tests": 24,
+    "docs": 15,
+    "strength": "既保留默认启动的 plain 和 rewrite 对照，也覆盖了入口名与模块名不同的插件。环境变量测试直接核实插件已注册及异常中的实参值。",
+    "concern": "显式 -p 会先遍历分发包再由加载器查找入口。带首尾空格的入口名还会漏标，原有加载器会去掉空格，重写筛选却使用原值。",
+    "evidence": "Config._mark_plugins_for_rewrite 以原始 name 构造 requested，原项目 consider_preparse 先执行 parg.strip()。test_installed_plugin_rewrite 用 -p spam 加载 spamplugin，test_disable_autoload_with_pytest_plugins 匹配 assert 1 == 42。"
+  },
+  {
+    "id": "03",
+    "behavior": 16,
+    "design": 20,
+    "tests": 20,
+    "docs": 14,
+    "strength": "在合并 addopts 后统一判断开关，保留原有显式加载顺序。命令行帮助直接给出 -p 和 PYTEST_PLUGINS 两条选择路径。",
+    "concern": "显式指定入口别名时，实际导入模块可能未标记重写。新增用例只按模块本名加载，无法暴露该问题。",
+    "evidence": "_mark_plugins_for_rewrite 在禁用时直接返回。test_explicit_plugin_rewrite_without_autoload 的两个分支都用 explicit_plugin，但原项目 test_installed_plugin_rewrite 中入口 spam 实际导入 spamplugin。"
+  },
+  {
+    "id": "04",
+    "behavior": 19,
+    "design": 18,
+    "tests": 24,
+    "docs": 15,
+    "strength": "子进程用真实的分发包元数据复现入口别名，直接观察 fixture 内变量展开后的断言，同时覆盖普通模块和环境变量。",
+    "concern": "只要指定正向 -p 就会额外遍历分发包。传入带首尾空格的 alias 时，筛选阶段与实际加载阶段对名称的处理不同，可能漏掉重写。",
+    "evidence": "test_explicit_plugin_rewrite_without_autoload 写入 alias = myplugin 和 RECORD，再检查 assert 42 == 0。_mark_plugins_for_rewrite 按未去空格的 requested 匹配，原项目 consider_preparse 对参数执行 strip()。"
+  },
+  {
+    "id": "05",
+    "behavior": 16,
+    "design": 20,
+    "tests": 20,
+    "docs": 14,
+    "strength": "在保留环境变量原有正反例的同时覆盖 CLI 和 ini，且通过实际值 assert 1 == 42 区分重写结果与源码。",
+    "concern": "入口别名和模块名不同时会漏掉实际模块的重写。测试直接从 explicit_plugin 导入函数，没有通过插件管理器核对该模块的注册，且禁止读取已选分发包的文件清单。",
+    "evidence": "_mark_plugins_for_rewrite 在禁用时跳过全部分发包。test_disable_plugin_autoload 给 files 设置无条件失败的属性，test_explicit_plugin_rewrite_without_autoload 只传入 explicit_plugin 本名。"
+  },
+  {
+    "id": "06",
+    "behavior": 19,
+    "design": 18,
+    "tests": 23,
+    "docs": 14,
+    "strength": "把完整选择写进 addopts，在同一轮配置中同时检验入口别名、环境变量模块和不应加载的入口，能发现误加载未选插件的回归。",
+    "concern": "显式加载时仍会额外遍历分发包，且前后空格会使别名与实际加载时的名称不一致。新开关的两种用法都伴随 -p，缺少单独使用开关的对照。",
+    "evidence": "test_disable_plugin_autoload_flag 将 selected 映射到 selected_plugin，将 unwanted 指向 missing_plugin，再逐一检查两份断言消息。_mark_plugins_for_rewrite 的 explicit 使用原始参数，consider_preparse 会先去空格。"
+  },
+  {
+    "id": "07",
+    "behavior": 19,
+    "design": 18,
+    "tests": 23,
+    "docs": 15,
+    "strength": "用同一组 fixture 对照自动加载、-p 别名和 PYTEST_PLUGINS 模块在 plain 与 rewrite 模式下的输出，保留了已有加载矩阵。",
+    "concern": "正向 -p 会额外遍历分发包，带空格的入口名可能漏标。复用的测试脚本中第二项调用了错误的 fixture 名，单行匹配会掩盖这次额外失败。",
+    "evidence": "_mark_plugins_for_rewrite 用未清理的 name 匹配 ep.name，原项目 consider_preparse 会去掉空格。test_installed_plugin_rewrite 中 test2 接收 check_first2 却调用 check_first，外层只检查一条 expected。"
+  },
+  {
+    "id": "08",
+    "behavior": 20,
+    "design": 18,
+    "tests": 21,
+    "docs": 14,
+    "strength": "能根据别名标记实际插件分发包，入口名去除首尾空格与原项目显式加载逻辑一致。原有默认启动的重写测试也保留下来。",
+    "concern": "环境变量用例仅确认 pytester 注册。这个内置模块明确关闭了断言重写，无法发现 PYTEST_PLUGINS 加载的普通模块丢失重写。筛选 no: 也宜先清理空白，避免无效扫描。",
+    "evidence": "test_disable_plugin_autoload 设置 PYTEST_PLUGINS=pytester 并检查 hasplugin，原项目 src/_pytest/pytester.py 含 PYTEST_DONT_REWRITE。requested 在测试 startswith 后才对 name 调用 strip()。"
+  },
+  {
+    "id": "09",
+    "behavior": 19,
+    "design": 18,
+    "tests": 24,
+    "docs": 15,
+    "strength": "按选中的入口限制重写范围，保留默认启动和 plain 模式对照。独立的环境变量测试通过插件管理器调用实际函数，检查展开后的值。",
+    "concern": "使用正向 -p 时会多遍历一次分发包。若传入带空格的入口别名，重写筛选使用原始字符串，而加载阶段去掉空格，插件可加载却可能没有重写。",
+    "evidence": "_mark_plugins_for_rewrite 从 known_args_namespace.plugins 原样提取 selected，原项目 consider_preparse 调用 parg.strip()。test_disable_plugin_autoload_with_pytest_plugins 查找 explicit_plugin 后调用 check(1)，匹配 assert 1 == 42。"
+  }
+]

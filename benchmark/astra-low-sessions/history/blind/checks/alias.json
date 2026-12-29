@@ -1,0 +1,45 @@
+{
+  "base": {
+    "env": "plain"
+  },
+  "reference": {
+    "flag": "plain",
+    "env": "plain"
+  },
+  "A": {
+    "flag": "rewritten",
+    "env": "rewritten"
+  },
+  "B": {
+    "flag": "plain",
+    "env": "plain"
+  },
+  "C": {
+    "flag": "plain",
+    "env": "plain"
+  },
+  "D": {
+    "flag": "rewritten",
+    "env": "rewritten"
+  },
+  "E": {
+    "flag": "rewritten",
+    "env": "rewritten"
+  },
+  "F": {
+    "flag": "rewritten",
+    "env": "rewritten"
+  },
+  "G": {
+    "flag": "plain",
+    "env": "plain"
+  },
+  "H": {
+    "flag": "rewritten",
+    "env": "rewritten"
+  },
+  "I": {
+    "flag": "rewritten",
+    "env": "rewritten"
+  }
+}

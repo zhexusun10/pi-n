@@ -69,6 +69,8 @@ Same Pi<sup>n</sup> repo, same GPT-6 Luna model (`max`), same `Hi` in a fresh se
 
 </details>
 
+Across three runs of [the pytest #13253 task](benchmark/astra-low-sessions/history/README.md#blind-review) with GPT-6.3 Astra (low), Pi<sup>n</sup> Direct scored **93.33 vs. 93.13** for Codex CLI in blind review and used **63.5% fewer total tokens** including cache reads.
+
 Two independent studies compared **upstream Pi**, not Pi<sup>n</sup>, with other harnesses:
 
 - **[HarnessTax](https://arena.ai/blog/coding-agents-harness-tax)** *(Arena.ai, 2026)* evaluated 21 model–harness pairs across Claude Code, Codex CLI, and Pi on 30 randomly sampled tasks per benchmark (SWE-bench Lite and Terminal-Bench 2.0), with three attempts per task: Claude Code started with **>10× Pi's mean initial context** and cost **1.5–2.0× as much as Pi** for comparable task success, while an alternative harness had the highest observed success rate in **9 of 12** Anthropic/OpenAI comparisons (e.g., GPT-5.6 Sol hit **83.3% in Pi vs. 78.9% in Codex** on Terminal-Bench 2.0 at roughly half the cost).

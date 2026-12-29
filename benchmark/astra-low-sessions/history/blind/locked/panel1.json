@@ -1,0 +1,92 @@
+[
+  {
+    "id": "01",
+    "behavior": 18,
+    "design": 18,
+    "tests": 23,
+    "docs": 15,
+    "strength": "保留默认加载的对照组，并把插件入口名与模块名不同的场景放进原有的两种断言模式中验证。",
+    "concern": "带空格的 -p ' spam ' 在实际加载时会被去掉空格，预先筛选重写目标时却按原值匹配，导致别名能加载而对应模块没有被标记。",
+    "evidence": "Config._mark_plugins_for_rewrite 用原始 name 构造 requested，PytestPluginManager.consider_preparse 会调用 parg.strip()。test_installed_plugin_rewrite 同时运行两个 fixture，但只要求出现一次预期文本。"
+  },
+  {
+    "id": "02",
+    "behavior": 18,
+    "design": 18,
+    "tests": 22,
+    "docs": 14,
+    "strength": "用一个不可导入的额外入口检测误加载，并让配置文件同时提供开关和 -p，直接检查两个所选插件的断言异常。",
+    "concern": "新增测试始终同时给出 -p 和 PYTEST_PLUGINS，缺少仅开启开关的独立反例。如果只有显式选择插件时开关才生效，这组测试无法发现。",
+    "evidence": "test_disable_plugin_autoload_flag 固定设置 env_plugin，selected 指向 selected_plugin，同一个发行包另有 unwanted 指向 missing_plugin。_mark_plugins_for_rewrite 对 explicit 的收集未沿用 consider_preparse 的 strip 处理。"
+  },
+  {
+    "id": "03",
+    "behavior": 19,
+    "design": 18,
+    "tests": 21,
+    "docs": 14,
+    "strength": "筛选显式入口时对插件名调用 strip，与实际加载路径处理正向名称的方式一致。",
+    "concern": "环境变量用例只确认内置 pytester 已注册，即使外部模块经 PYTEST_PLUGINS 导入时失去断言重写，测试仍能通过。",
+    "evidence": "test_disable_plugin_autoload 只检查 hasplugin('pytester')。test_installed_plugin_rewrite 添加了 -p spam 与默认加载的对照。_mark_plugins_for_rewrite 依赖 dist.files，缺少文件清单时仍无法从别名定位实际模块。"
+  },
+  {
+    "id": "04",
+    "behavior": 18,
+    "design": 18,
+    "tests": 24,
+    "docs": 15,
+    "strength": "独立的环境变量用例通过插件管理器取得插件并检查断言里的实际值，同时保留入口别名和默认加载的双模式测试。",
+    "concern": "解析选中入口时没有同步实际加载器的名称去空格逻辑。传入 -p ' spam ' 时会加载 spamplugin，却漏掉它的重写标记。",
+    "evidence": "_mark_plugins_for_rewrite 的 selected 按原名称比较 ep.name，consider_preparse 使用 parg.strip()。test_disable_plugin_autoload_with_pytest_plugins 对 check(1) 要求出现 assert 1 == 42。"
+  },
+  {
+    "id": "05",
+    "behavior": 15,
+    "design": 20,
+    "tests": 19,
+    "docs": 14,
+    "strength": "在安装重写钩子后统一判断是否禁用自动加载，保留按模块名显式导入时的重写，并用属性访问检测文件扫描。",
+    "concern": "入口名与模块名不同时，例如 -p spam 实际导入 spamplugin，重写钩子只标记 spam。新增用例只用同名模块，直接从测试中导入该模块也无法单独证明插件完成了注册。",
+    "evidence": "_mark_plugins_for_rewrite 禁用时直接返回，原 import_plugin 在加载入口前仅标记 importspec。test_explicit_plugin_rewrite_without_autoload 使用 from explicit_plugin import check。"
+  },
+  {
+    "id": "06",
+    "behavior": 15,
+    "design": 20,
+    "tests": 20,
+    "docs": 14,
+    "strength": "复用解析后的选项和环境变量，测试从插件管理器取得两个渠道显式注册的模块，并匹配带错误前缀的断言输出。",
+    "concern": "按入口别名加载插件时，重写钩子缺少实际模块名。原测试中的 spam 指向 spamplugin 就能触发，新用例没有覆盖这条路径。",
+    "evidence": "_mark_plugins_for_rewrite 在开关开启时直接返回。import_plugin 只会标记传入名，再交给 load_setuptools_entrypoints。test_explicit_plugin_rewrite_without_autoload 的两组均使用 explicit_plugin 模块原名。"
+  },
+  {
+    "id": "07",
+    "behavior": 18,
+    "design": 18,
+    "tests": 24,
+    "docs": 15,
+    "strength": "环境变量测试分别验证插件注册和重写后的异常值，文档从旧环境变量参考页直接链接到新开关说明。",
+    "concern": "显式入口的重写依赖发行包提供文件清单。若 pytest11 中的别名指向另一个模块且 dist.files 为 None，插件仍可加载，实际模块却没有被标记。",
+    "evidence": "_mark_plugins_for_rewrite 从 dist.files or [] 提取重写名，原 test_importlib_metadata_broken_distribution 已给出 files 为 None 的情形。test_disable_autoload_with_pytest_plugins 校验了 plugin.check(1) 的异常文本。"
+  },
+  {
+    "id": "08",
+    "behavior": 18,
+    "design": 18,
+    "tests": 25,
+    "docs": 15,
+    "strength": "用真实的临时发行包元数据构造与模块名不同的入口，在独立进程中通过插件提供的 fixture 验证加载和断言值。",
+    "concern": "即使 -p 指向普通模块，重写阶段也会先遍历全部发行包，随后 import_plugin 还会按名称查找入口。缺少 RECORD 等文件清单时，别名对应的模块仍可能漏掉重写。",
+    "evidence": "test_explicit_plugin_rewrite_without_autoload 写入 alias = myplugin 和 RECORD，匹配 assert 42 == 0。_mark_plugins_for_rewrite 在 requested 非空时遍历 distributions()，仅从 dist.files 获取模块名。"
+  },
+  {
+    "id": "09",
+    "behavior": 15,
+    "design": 20,
+    "tests": 20,
+    "docs": 15,
+    "strength": "用子进程中实际提供的 fixture 验证两种显式导入方式，用户文档也清楚区分入口名、模块名和多个插件的配置方式。",
+    "concern": "当 -p 指定与模块异名的入口时，实际模块没有重写标记。测试将所有 files 访问都视为错误，也未区分无关发行包与所选入口的文件。",
+    "evidence": "_mark_plugins_for_rewrite 禁用时立即返回，原 import_plugin 只标记传入的 importspec。test_explicit_plugin_rewrite_without_autoload 使用同名 chosen_plugin，test_disable_plugin_autoload 的 files 属性始终触发 pytest.fail。"
+  }
+]

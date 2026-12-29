@@ -1,0 +1,12 @@
+{
+  "status": 1,
+  "counts": "6 failed, 349 passed, 1 xfailed in 20.33s",
+  "failed": [
+    "FAILED testing/test_config.py::test_disable_plugin_autoload[cli-parse_args0-True]",
+    "FAILED testing/test_config.py::test_disable_plugin_autoload[cli-parse_args1-False]",
+    "FAILED testing/test_config.py::test_disable_plugin_autoload[addopts-parse_args0-True]",
+    "FAILED testing/test_config.py::test_disable_plugin_autoload[addopts-parse_args1-False]",
+    "FAILED testing/test_assertion.py::TestImportHookInstallation::test_installed_plugin_rewrite[args1-plain]",
+    "FAILED testing/test_assertion.py::TestImportHookInstallation::test_installed_plugin_rewrite[args1-rewrite]"
+  ]
+}

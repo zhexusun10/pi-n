@@ -1,0 +1,11 @@
+{
+  "original": "12 passed, 346 deselected in 1.84s",
+  "mutant": "4 failed, 8 passed, 346 deselected in 1.78s",
+  "detected": true,
+  "tests": [
+    "FAILED testing/test_config.py::test_disable_plugin_autoload[cli-parse_args1-False]",
+    "FAILED testing/test_config.py::test_disable_plugin_autoload[addopts-parse_args1-False]",
+    "FAILED testing/test_assertion.py::TestImportHookInstallation::test_installed_plugin_rewrite[env-plain]",
+    "FAILED testing/test_assertion.py::TestImportHookInstallation::test_installed_plugin_rewrite[env-rewrite]"
+  ]
+}

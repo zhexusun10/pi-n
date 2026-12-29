@@ -6,6 +6,7 @@ Run all commands from the repository root. To check existing results without cal
 
 | Goal | Start here | Checks without model calls |
 | --- | --- | --- |
+| Compare full sessions with GPT-6.3 Astra | [Four tasks](astra-low-sessions/README.md) · [pytest feature replay and blind review](astra-low-sessions/history/README.md) | [Offline checks](astra-low-sessions/README.md#offline-reproduction) |
 | Compare Compile Planner prompts | [Astra single-rule rewrites](planner/astra-rephrase.json) · [CARRY selection](planner/carry/REPORT.en.md) · [Neon blind comparisons in both orders](planner/neon-pairs.json) | [Method and reproduction](#compile-planner) |
 | Verify Ambient Hooks from authoring to delivery | [Choose fixtures, calibrate and sample](ambient-hook/PROTOCOL.en.md) · [Five variants on 20 cases](ambient-hook/flex/REPORT.en.md) | [Reproduce historical rounds](#ambient-hook) |
 | Compare repository instructions on the same repair | [Cleanup and restart protocol](cleanup-ablation/protocol.md) | Calibrate historical revisions with [probe.py](cleanup-ablation/probe.py) |

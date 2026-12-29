@@ -1,0 +1,3 @@
+base: 349 passed, 1 xfailed in 16.95s
+base-with-new-tests: 9 failed, 363 passed, 1 xfailed in 20.58s
+merged: 372 passed, 1 xfailed in 19.17s

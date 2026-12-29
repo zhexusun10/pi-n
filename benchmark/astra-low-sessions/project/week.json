@@ -1,0 +1,10 @@
+[
+  { "team": "support", "status": "approved", "minutes": 42 },
+  { "team": "design", "status": "pending", "minutes": 85 },
+  { "team": "ops", "status": "approved" },
+  { "team": "design", "status": "approved", "minutes": 17 },
+  { "team": "support", "status": "rejected", "minutes": 51 },
+  { "team": "ops", "status": "approved", "minutes": 9 },
+  { "team": "support", "status": "approved", "minutes": 15 },
+  { "team": "qa", "status": "pending", "minutes": 25 }
+]

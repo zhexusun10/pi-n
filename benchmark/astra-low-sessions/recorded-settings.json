@@ -1,0 +1,10 @@
+{
+  "model": "gpt-6.3-astra",
+  "effort": "low",
+  "pi_n": {"commit": "8eefbb86c4f42ba92c8d9e0d2a2f7dfe37823e46", "role": "Direct", "extensions": "defaults", "code_mode": "only"},
+  "pi": {"package": "@earendil-works/pi-coding-agent@1.12.0", "settings": {"defaultTools": ["+codemode"], "codemode": {"mode": "only"}}},
+  "codex": {"package":"@openai/codex@0.180.0", "cli": "exec", "sandbox": "workspace-write", "ignore_user_config":true},
+  "small_tasks_tree": "97a1680f76f3edd0225f62f6fcf7f80f1d6ce6b8",
+  "pytest_parent": "ca351458d85d0276ee4aa3079c8305feafe42b76",
+  "pytest_merged": "5bd393cf0151d5278ad18b508ce06b15bc95a499"
+}

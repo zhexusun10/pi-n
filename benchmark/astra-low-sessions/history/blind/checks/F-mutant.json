@@ -1,0 +1,9 @@
+{
+  "original": "6 passed, 346 deselected in 0.75s",
+  "mutant": "2 failed, 4 passed, 346 deselected in 0.92s",
+  "detected": true,
+  "tests": [
+    "FAILED testing/test_config.py::test_disable_plugin_autoload_flag[False]",
+    "FAILED testing/test_config.py::test_disable_plugin_autoload_flag[True]"
+  ]
+}

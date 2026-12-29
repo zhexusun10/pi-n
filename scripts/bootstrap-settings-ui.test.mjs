@@ -437,6 +437,10 @@ test("Radius phone uses the slot left of the host without adding a toolbar or mo
       assert.ok(controls.every(c => Math.abs(c.mid - controls[0].mid) < 2 && c.right <= width));
     }
     await toggle.click();
+    const workspaceHeading = frame.locator(".sidebar .projects-label");
+    await workspaceHeading.waitFor();
+    assert.equal(await frame.locator(".sidebar-brand-row").isVisible(), false);
+    assert.equal((await workspaceHeading.boundingBox()).y - 56, 9, "Workspace keeps the usual gap below the brand row");
     await frame.locator('[data-run-id="fast"]').click();
     const pane = frame.locator(".conversation-pane");
     await pane.waitFor();

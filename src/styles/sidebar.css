@@ -40,6 +40,7 @@
   /* The 18px mark is centered in a 26px row. */
   --sidebar-brand-inset: 4px;
   --sidebar-brand-gap: 13px;
+  --sidebar-workspace-gap: calc(var(--sidebar-brand-gap) - var(--sidebar-brand-inset));
   --sidebar-card-gap: 3px;
   --sidebar-heading-card-gap: 2px;
   --sidebar-content-width: calc(var(--sidebar-width) - var(--sidebar-padding-left) - var(--sidebar-padding-right));
@@ -173,7 +174,7 @@
 }
 
 .sidebar-brand-row {
-  margin-bottom: calc(var(--sidebar-brand-gap) - var(--sidebar-brand-inset));
+  margin-bottom: var(--sidebar-workspace-gap);
   padding: 0 var(--sidebar-heading-inset);
 }
 
@@ -241,6 +242,9 @@
 
 /* The slot is in viewport coordinates, outside the clipped workbench. */
 @media (max-width: 720px) {
+  :root[data-radius-shell] .sidebar-brand-row { display: none; }
+  :root[data-radius-shell] .sidebar-content { padding-top: var(--sidebar-workspace-gap); }
+
   :root[data-radius-phone-menu] .radius-sidebar-toggle {
     position: fixed;
     z-index: 15;

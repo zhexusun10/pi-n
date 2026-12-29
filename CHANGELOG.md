@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- On phones, the Radius sidebar omits the Piⁿ logo and keeps the usual spacing above Workspace.
 - Simplified the Fast scope selector and Web Search settings. Both dialogs fade and scale on open and close unless reduced motion is enabled. Web Search now shows service availability and distinguishes public access from API keys.
 - The full browser suites now run in the separate Browser Audit workflow every Tuesday or on demand. Pushes and pull requests still run the focused browser checks.
 - In light mode, the Windows Mica titlebar brightens slightly toward the white workspace while keeping the wallpaper tint visible. The Windows gallery shows the updated titlebar in both languages.
@@ -136,6 +137,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Updated `tiny_http`, `zbus`, `domutils` and `sanitize-html` to address security advisories in the HTTP server, desktop dependencies and HTML handling.
 - If the backend confirms a Direct Stop or edit but the reply lacks a usable snapshot, the workbench reads the same Run without repeating the command. It can now return unread messages to the draft after Stop and resume the original pause after an edit.
 - Fixed a Windows Node.js shutdown crash in ACP and A2A Direct workers after a successful tool call.
 - A2A can stream a full 1 MiB text answer without disconnecting on JSON framing. The client rejects non-text replies, invalid task states and subscription snapshots that contradict the stream's context or terminal state.

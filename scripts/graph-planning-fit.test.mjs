@@ -361,6 +361,13 @@ async function assertFitted(page, rows) {
     `automatic fit matches the Fit View button: ${JSON.stringify({ automatic, manual })}`);
 }
 
+async function openGraphFixture(page) {
+  // Vite module loading can outlast the short interaction timeouts on CI.
+  // The fixture API, not network silence, marks readiness for graph updates.
+  await page.goto(`${origin}/__graph-planning`, { waitUntil: "commit", timeout: 15_000 });
+  await page.waitForFunction(() => !!window.graphFixture, undefined, { timeout: 15_000 });
+}
+
 async function waitForSettledGraph(page, count) {
   await page.evaluate(() => { window.lastGraphSample = null; });
   await page.waitForFunction(count => {
@@ -421,8 +428,7 @@ test("shared targets show distinct incoming arrows before hover and keep individ
   const page = await context.newPage();
   page.on("pageerror", error => errors.push(String(error)));
   try {
-    await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
-    await page.waitForFunction(() => !!window.graphFixture);
+    await openGraphFixture(page);
     const parents = ["a", "b", "c", "d", "e"];
     const targets = ["u", "v", "w", "x", "y", "z"];
     await page.evaluate(({ parents, targets }) => window.graphFixture.update({
@@ -461,8 +467,7 @@ test("seven incoming arrows stay centered with four detours and an aligned paren
   const page = await context.newPage();
   page.on("pageerror", error => errors.push(String(error)));
   try {
-    await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
-    await page.waitForFunction(() => !!window.graphFixture);
+    await openGraphFixture(page);
     await page.evaluate(() => {
       const roots = ["a", "b", "c", "d", "seed"];
       const near = ["left", "middle", "right"];
@@ -499,8 +504,7 @@ test("crossing dependency tracks do not draw a direct connection between unrelat
   const page = await context.newPage();
   page.on("pageerror", error => errors.push(String(error)));
   try {
-    await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
-    await page.waitForFunction(() => !!window.graphFixture);
+    await openGraphFixture(page);
     await page.evaluate(() => window.graphFixture.update({
       runId: "crossing-paths", phase: "awaiting_approval", originalGoal: "Crossing tracks",
       graph: {
@@ -535,8 +539,7 @@ test("long graph node summaries fill the card without moving the footer", { time
   const page = await context.newPage();
   page.on("pageerror", error => errors.push(String(error)));
   try {
-    await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
-    await page.waitForFunction(() => !!window.graphFixture);
+    await openGraphFixture(page);
     await page.evaluate(() => window.graphFixture.update({
       runId: "node-summaries", phase: "awaiting_approval",
       originalGoal: "Preview tasks", graph: { edges: [], nodes: [
@@ -576,8 +579,7 @@ for (const language of ["en", "zh"]) {
       .map(([id, node, status, mergerTarget]) => ({ id, node, status, mergerTarget, revision: 1, attempt: 1, sessionId: id,
         worktree: "/mock", before: "base", after: null, output: "", outputBytes: 0, startedAt: 1, completedAt: status === "completed" ? 2 : null }));
     try {
-      await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
-      await page.waitForFunction(() => !!window.graphFixture);
+      await openGraphFixture(page);
       await page.evaluate(patch => window.graphFixture.update(patch, false), {
         runId: "merger-spacing", originalGoal: "Merge completed branches", phase: "running", approved: true, graph, mergers,
         nodes: Object.fromEntries(graph.nodes.map(({ id }) => [id, { status: ["a", "b"].includes(id) ? "completed" : "waiting",
@@ -631,8 +633,7 @@ test("publication Merger waits for its recorded objective instead of showing the
   const page = await context.newPage();
   page.on("pageerror", error => errors.push(String(error)));
   try {
-    await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
-    await page.waitForFunction(() => !!window.graphFixture);
+    await openGraphFixture(page);
     await page.evaluate(() => window.graphFixture.update({
       runId: "handoff-objective", phase: "running", approved: true,
       originalGoal: "GLOBAL_USER_REQUEST_ONLY_FOR_FINAL_PUBLICATION", graph: {
@@ -681,8 +682,7 @@ test("literal task IDs and colliding Merger cards open separate conversations", 
     .map(([id, node, mergerTarget]) => ({ id, node, mergerTarget, status: "failed", revision: 1, attempt: 1, sessionId: id,
       worktree: "/mock", before: "", after: null, output: "", outputBytes: Buffer.byteLength(output), startedAt: 1, completedAt: 2 }));
   try {
-    await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
-    await page.waitForFunction(() => !!window.graphFixture);
+    await openGraphFixture(page);
     await page.evaluate(patch => window.graphFixture.update(patch, false), { runId: "literal-identities", phase: "completed", approved: true,
       originalGoal: "Literal identities", graph, mergers,
       publicationView: { producers: ["publication"], consumers: [], handoff: false }, nodes: Object.fromEntries(taskIds.map(id => [id, { status: "waiting", revision: 1, head: null, instruction: "", error: null }])) });
@@ -765,8 +765,7 @@ test("prototype-like and Unicode task IDs remain literal in the graph UI", { tim
   page.on("pageerror", error => errors.push(String(error)));
   const ids = ["__proto__", "constructor", "toString", "阶段"];
   try {
-    await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
-    await page.waitForFunction(() => !!window.graphFixture);
+    await openGraphFixture(page);
     await page.evaluate(ids => {
       const graph = { nodes: ids.map(id => ({ id, task: `TASK_${id}` })), edges: [] };
       window.graphFixture.update({ runId: "prototype-identities", originalGoal: "Literal IDs", phase: "completed", approved: true, graph,
@@ -831,8 +830,7 @@ for (const collision of [
     page.setDefaultTimeout(5_000);
     page.on("pageerror", error => errors.push(String(error)));
     try {
-      await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
-      await page.waitForFunction(() => !!window.graphFixture);
+      await openGraphFixture(page);
       await page.evaluate(({ graph, executions, mergers, events, taskId, workbench }) => window.graphFixture.update({
         runId: "conversation-identity", originalGoal: "Conversation identity", phase: "completed", approved: true, graph,
         nodes: { [taskId]: { status: "completed", revision: 1, head: "", instruction: "", error: null },
@@ -878,7 +876,7 @@ test("graph inspection keeps full cards across zoom levels, dependency focus and
   const exec = { id: "exec", node: "n39", revision: 1, attempt: 1, status: "running", startedAt: Date.now() - 2000, completedAt: null,
     metrics: { activeTools: { call: "bash" }, usage: { input: 1000, output: 1250 } } };
   try {
-    await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
+    await openGraphFixture(page);
     await update({ runId: "inspection", originalGoal: "Inspect branches", graph, phase: "running", approved: true, nodes: { n39: { status: "running" } }, executions: [exec] });
     await waitForSettledGraph(page, 40);
     assert.ok((await viewport(page)).zoom < 0.75);
@@ -1009,8 +1007,7 @@ test("Fit View prioritizes current running cards only when the graph cannot fit"
   const nodes = Array.from({ length: 24 }, (_, i) => ({ id: `n${i}`, task: `Task ${i}` }));
   const graph = edges => ({ nodes, edges });
   try {
-    await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
-    await page.waitForFunction(() => !!window.graphFixture);
+    await openGraphFixture(page);
     await update({ runId: "horizontal-fit", originalGoal: "Large viewport regression", phase: "running", approved: true, graph: graph([]), nodes: {} });
     await waitForSettledGraph(page, 24);
     await fit(); await page.waitForTimeout(100);
@@ -1077,8 +1074,7 @@ test("manual Fit View follows running cards through an ongoing layout animation"
   const nodes = Array.from({ length: 16 }, (_, i) => ({ id: `a${i}`, task: `Task ${i}` }));
   const edges = nodes.slice(1).map((node, i) => ({ from: nodes[i].id, to: node.id, feedback: false }));
   try {
-    await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
-    await page.waitForFunction(() => !!window.graphFixture);
+    await openGraphFixture(page);
     await page.evaluate(nodes => window.graphFixture.update({ runId: "animated-fit", phase: "running", approved: true,
       originalGoal: "Animated fit", graph: { nodes, edges: [] }, nodes: { a15: { status: "running" } } }, false), nodes);
     await waitForSettledGraph(page, nodes.length);
@@ -1107,8 +1103,7 @@ test("graph splitter preserves ordinary resizing, cancellation, keyboard control
   const page = await context.newPage();
   page.on("pageerror", error => errors.push(String(error)));
   try {
-    await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
-    await page.waitForFunction(() => !!window.graphFixture);
+    await openGraphFixture(page);
     await page.evaluate(() => window.graphFixture.update({ phase: "awaiting_approval",
       originalGoal: "Resize regression", graph: { nodes: [{ id: "worker", task: "Task" }], edges: [] } }, false));
     await waitForSettledGraph(page, 1);

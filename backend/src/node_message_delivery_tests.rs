@@ -1,5 +1,15 @@
 use super::*;
 
+fn delivery_image(data: &str) -> ImageAttachment {
+    ImageAttachment {
+        r#type: "image".into(),
+        mime_type: "image/png".into(),
+        data: crate::codec::encode_base64_std(data.as_bytes()),
+        name: None,
+        original_path: None,
+    }
+}
+
 #[test]
 fn node_message_delivery_batches_only_marked_rpc_rows_before_the_terminal_barrier() {
     use crate::engine::mailbox::with_delivery_evidence;
@@ -346,13 +356,7 @@ fn node_message_delivery_followup_retries_keep_identity_before_and_after_dispatc
                 Some(text.into()),
                 Some(run.clone()),
                 None,
-                Some(vec![ImageAttachment {
-                    r#type: "image".into(),
-                    mime_type: "image/png".into(),
-                    data: data.into(),
-                    name: None,
-                    original_path: None,
-                }]),
+                Some(vec![delivery_image(data)]),
                 Some(id.into()),
                 &service,
             )
@@ -391,7 +395,7 @@ fn node_message_delivery_stale_intervene_and_consecutive_steers_use_one_live_wri
     let temp = tempfile::tempdir().unwrap();
     let repository = crate::fixture::repository(temp.path()).unwrap();
     let script = temp.path().join("rpc.py");
-    fs::write(&script, r#"import json, sys, time
+    fs::write(&script, r#"import base64, json, sys, time
 first = json.loads(sys.stdin.readline())
 assert first['message'] == 'original'
 print(json.dumps({'type':'response','command':'prompt','id':first['id'],'success':True,'data':{'disposition':'started'}}), flush=True)
@@ -401,7 +405,7 @@ for index, expected in enumerate(['stale browser message', 'same', 'same']):
     assert message['streamingBehavior'] == 'steer'
     frame = json.loads(message['message'].removeprefix('\0pi-n-v1:'))
     assert frame == dict(kind='queue', text=expected, literal=False, requestId=message['id'], planner=False)
-    assert message['images'][0]['data'] == str(index)
+    assert base64.b64decode(message['images'][0]['data'], validate=True) == str(index).encode()
     # A long tool turn may not acknowledge promptly. Control must return after
     # delivery instead of blocking the HTTP worker on this response.
     time.sleep(1.2)
@@ -501,13 +505,7 @@ sys.stdin.read()
             Some(text.into()),
             Some(run_id.clone()),
             (index > 0).then(|| execution_id.clone()),
-            Some(vec![crate::model::ImageAttachment {
-                r#type: "image".into(),
-                mime_type: "image/png".into(),
-                data: index.to_string(),
-                name: None,
-                original_path: None,
-            }]),
+            Some(vec![delivery_image(&index.to_string())]),
             &service,
         )
         .unwrap();
@@ -533,13 +531,7 @@ sys.stdin.read()
             Some(text.into()),
             Some(run_id.clone()),
             target,
-            Some(vec![crate::model::ImageAttachment {
-                r#type: "image".into(),
-                mime_type: "image/png".into(),
-                data: index.to_string(),
-                name: None,
-                original_path: None,
-            }]),
+            Some(vec![delivery_image(&index.to_string())]),
             Some(request_id.clone()),
             &service,
         );
@@ -585,13 +577,7 @@ sys.stdin.read()
         Some("stale browser message".into()),
         Some(run_id.clone()),
         None,
-        Some(vec![crate::model::ImageAttachment {
-            r#type: "image".into(),
-            mime_type: "image/png".into(),
-            data: "0".into(),
-            name: None,
-            original_path: None,
-        }]),
+        Some(vec![delivery_image("0")]),
         Some(first_request_id.clone()),
         &service,
     )

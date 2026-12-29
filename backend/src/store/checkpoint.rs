@@ -1,7 +1,8 @@
 //! Hash the exact JSON before appending its checksum so ordinary reads can
 //! validate the streamed projection without rebuilding a JSON tree.
 use super::{images, Connection, Snapshot};
-use crate::model::{DirectConfig, DirectState, RunEntry};
+#[cfg(test)]
+use crate::model::DirectConfig;
 use crate::snapshot_view::{Checkpoint, CHECKPOINT_VERSION};
 use git2::{ObjectType, Oid};
 
@@ -89,45 +90,20 @@ pub(super) fn decode(mut payload: String, source: Option<(&Connection, &str)>) -
         return Err("Checkpoint checksum mismatch".into());
     }
     let invalid = |error| format!("Unsupported checkpoint data: {error}");
-    // The V1 config slot has two schemas. Select from the durable entry
-    // before deserializing it, never by trying one shape after another.
-    #[derive(serde::Deserialize)]
-    struct Header {
-        entry: RunEntry,
-    }
-    let header: Header = serde_json::from_str(&payload).map_err(invalid)?;
-    let direct = matches!(header.entry, RunEntry::Direct { .. });
-    let blobs = payload.contains(images::REF);
-    if !direct && !blobs {
-        return serde_json::from_str(&payload).map_err(invalid);
+    if !payload.contains(images::REF) {
+        return validate_actors(serde_json::from_str(&payload).map_err(invalid)?);
     }
     let mut value = serde_json::from_str::<serde_json::Value>(&payload).map_err(invalid)?;
-    if blobs {
-        images::restore(&mut value, source)?;
+    images::restore(&mut value, source)?;
+    validate_actors(serde_json::from_value(value).map_err(invalid)?)
+}
+
+fn validate_actors(state: Snapshot) -> Result<Snapshot, String> {
+    for attempt in &state.executions {
+        attempt.validate_actor(false)?;
     }
-    let opening = if direct {
-        Some(serde_json::from_value::<DirectConfig>(value["config"].take()).map_err(invalid)?)
-    } else {
-        None
-    };
-    let mut state: Snapshot = serde_json::from_value(value).map_err(invalid)?;
-    if let Some(config) = opening {
-        if let Some(settings) = &state.model_config {
-            settings.validate_direct_roles()?;
-        }
-        state.direct = Some(DirectState { config });
-        // The V1 slot and plan are projections. Remove them from the
-        // execution state, then check both against the opening's own data.
-        let graph = std::mem::take(&mut state.graph);
-        let plan = state.plan.take();
-        if state.isolated_workspaces != Some(false)
-            || graph != *state.projected_graph() || plan != *state.projected_plan()
-            || state.nodes.len() != 1 || !state.nodes.contains_key("task")
-            || state.planning.is_some() || state.planning_id.is_some()
-            || state.review_graph.is_some() || state.preview_graph.is_some()
-        {
-            return Err("Inconsistent Direct checkpoint".into());
-        }
+    for attempt in &state.mode.compile_view().mergers {
+        attempt.validate_actor(true)?;
     }
     Ok(state)
 }
@@ -166,7 +142,7 @@ mod tests {
         assert_eq!(recovered.state.event_cursor(), rt.state.event_cursor());
         assert_eq!(recovered.store.load(&rt.state.run_id).unwrap().event_cursor(), rt.state.event_cursor());
         recovered.recover_on_startup().unwrap();
-        assert!(recovered.state.paused && recovered.state.nodes["a"].continuation);
+        assert!(recovered.state.paused && recovered.state.nodes["a"].turn.continuation());
         assert_eq!(recovered.state.executions.len(), 1);
     }
 
@@ -250,9 +226,9 @@ mod tests {
         models.model = "mock/updated".into();
         store.append(&mut live, override_models(models.clone())).unwrap();
         let check = |state: &Snapshot| {
-            assert!(state.config.is_none());
-            assert!(state.graph.nodes.is_empty() && state.graph.edges.is_empty());
-            assert!(state.plan.is_none());
+            assert!(state.mode.compile_view().config.is_none());
+            assert!(state.mode.compile_view().graph.nodes.is_empty() && state.mode.compile_view().graph.edges.is_empty());
+            assert!(state.mode.compile_view().plan.is_none());
             assert_eq!(state.repository(), Some("source"));
             assert_eq!(json!(state.direct_config()), json!(opening));
             let execution = state.execution_config().unwrap();
@@ -297,7 +273,7 @@ mod tests {
         }).unwrap();
         store.append(&mut compile, override_models(planner.clone())).unwrap();
         store.check_replay_cuts(&compile, |_, replay| {
-            assert_eq!(json!(replay.config), json!(configured));
+            assert_eq!(json!(replay.mode.compile_view().config), json!(configured));
             assert_eq!(replay.model_config.as_ref(), Some(&planner));
             assert!(!replay.execution_admitted());
         });
@@ -337,15 +313,14 @@ mod tests {
             "\"nodes\":[{\"id\":\"task\"",
             "\"nodes\":[{\"id\":\"unapproved\",\"task\":\"extra\"},{\"id\":\"task\"",
         ).contains("Inconsistent Direct checkpoint"));
-        let invalid = |state: &Snapshot| {
-            let (encoded, _) = encode(state).unwrap();
-            assert!(decode(encoded, None).unwrap_err().contains("Inconsistent Direct checkpoint"));
-        };
-        state.planning_id = Some("planner".into());
-        invalid(&state);
-        state.planning_id = None;
-        state.isolated_workspaces = Some(true);
-        invalid(&state);
+        // These invalid combinations cannot be constructed in RunData.
+        // Exercise the actual persisted boundary with a valid checksum.
+        assert!(tamper("\"planningId\":null", "\"planningId\":\"planner\"")
+            .contains("Inconsistent Direct checkpoint"));
+        assert!(tamper("\"isolatedWorkspaces\":false", "\"isolatedWorkspaces\":true")
+            .contains("Inconsistent Direct checkpoint"));
+        let roundtrip: Snapshot = serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+        assert!(roundtrip.mode.direct().is_some() && roundtrip.mode.compile().is_none());
     }
 
     #[test]

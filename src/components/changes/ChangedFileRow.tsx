@@ -4,7 +4,7 @@ import { t } from "../../i18n";
 import { highlightDiffLines, type SyntaxSpan } from "../../lib/diffSyntax";
 import { fileTypeIconHtml, isPreviewableImageFileName } from "../markdownFileIcons";
 import type { FileChangeSelection } from "../../services/referencedFileChange";
-import { cacheFileDiff, getCachedFileDiff } from "../../services/fileChanges";
+import { cacheFileDiff, getCachedFileDiff, sameFileChange } from "../../services/fileChanges";
 import { copyTextToClipboard } from "../../services/externalLink";
 import { observeElementResize } from "../../services/sharedResizeObserver";
 import type { FileChangeItem, FileChangeStatus, FileDiffLine, FileDiffResult } from "../../types";
@@ -166,15 +166,6 @@ export const DiffLinesView = React.memo(function DiffLinesView({
   );
 });
 
-function sameStringList(a?: string[], b?: string[]): boolean {
-  if (a === b) return true;
-  if (!a || !b || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
 function sameFileRowProps(prev: ChangedFileRowProps, next: ChangedFileRowProps): boolean {
   if (
     prev.reveal !== next.reveal ||
@@ -190,20 +181,7 @@ function sameFileRowProps(prev: ChangedFileRowProps, next: ChangedFileRowProps):
   ) {
     return false;
   }
-  const a = prev.item;
-  const b = next.item;
-  return a === b || (
-    a.path === b.path &&
-    a.oldPath === b.oldPath &&
-    a.status === b.status &&
-    a.additions === b.additions &&
-    a.deletions === b.deletions &&
-    Boolean(a.isRunning) === Boolean(b.isRunning) &&
-    a.source === b.source &&
-    a.contentVersion === b.contentVersion &&
-    sameStringList(a.nodes, b.nodes) &&
-    sameStringList(a.executionIds, b.executionIds)
-  );
+  return sameFileChange(prev.item, next.item);
 }
 
 export const ChangedFileRow = React.memo(function ChangedFileRow({
@@ -230,7 +208,7 @@ export const ChangedFileRow = React.memo(function ChangedFileRow({
 
   const cacheKey = JSON.stringify([
     scopeKey, item.path, item.oldPath, item.status, item.additions, item.deletions,
-    Boolean(item.isRunning), item.source, item.contentVersion, item.nodes ?? [], item.executionIds ?? [], refreshVersion,
+    Boolean(item.isRunning), item.source, item.contentVersion, item.owners ?? [], item.executionIds ?? [], refreshVersion,
   ]);
   const [diffState, setDiffState] = useState<{
     status: "idle" | "loading" | "loaded" | "error" | "retrying";

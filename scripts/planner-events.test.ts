@@ -1,3 +1,4 @@
+import { fixtureGraphView } from "./fixtures/graph-view.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createPlannerEventHandler } from "../src/features/planner/application/plannerEvents.ts";
@@ -10,6 +11,11 @@ import { plannerInputView, resolvePlannerQueue } from "../src/services/planningR
 import { initialPlannerStream, type PlannerStreamState } from "../src/services/plannerStream.ts";
 import { runFixture, planningActivity } from "./fixtures/run-snapshot.ts";
 import { emptySnapshot, type PlannerAgentEvent, type PlanningSummary, type Snapshot } from "../src/types.ts";
+
+const serverGraph = (graph: Snapshot["graph"], eventCursor = 1) => ({
+  type: "graph_preview" as const, eventCursor, graph, graphView: fixtureGraphView(graph),
+});
+const draft = (task: string, eventCursor = 1) => serverGraph({ nodes: [{ id: "task", task }], edges: [] }, eventCursor);
 
 function request(expectedRunId?: string, initial: Snapshot = emptySnapshot) {
   const effects: string[] = [];
@@ -117,7 +123,7 @@ test("a terminal Planner event fences late frames and duplicate completion", () 
   run.send({ type: "complete", snapshot });
   run.send({ type: "complete", snapshot });
   run.text("stale");
-  run.send({ type: "graph_preview", graph: snapshot.graph });
+  run.send(serverGraph(snapshot.graph, 20));
   run.flush();
   assert.deepEqual(run.effects, ["confirm:run", "view:run"]);
   assert.equal(run.stream(), initialPlannerStream);
@@ -189,6 +195,9 @@ test("each Planner request owns its tool arguments and text cursor, including de
   assert.equal(b.stream().plannerText, "visible");
   b.end("same");
   a.end("same");
+  assert.deepEqual(a.graph().nodes, []);
+  b.send(draft("B", 50));
+  a.send(draft("A", 1));
   assert.equal(a.graph().nodes[0].task, "A");
   assert.equal(b.graph().nodes[0].task, "B");
   a.text("</think>answer");
@@ -209,6 +218,8 @@ test("unidentified arguments cannot be reused by another assistant message or an
     toolCall: { name: "edit_graph", id: "known", arguments: { nodes: [{ id: "current" }] } } } });
   run.agent({ type: "tool_execution_start", toolName: "edit_graph", toolCallId: "known" });
   run.end("known");
+  assert.deepEqual(run.graph().nodes, []);
+  run.send(serverGraph({ nodes: [{ id: "current", task: "known" }], edges: [] }));
   assert.deepEqual(run.graph().nodes.map(node => node.id), ["current"]);
 });
 
@@ -222,6 +233,8 @@ test("missing tool verdicts cannot approve Planner edits", () => {
   assert.equal(run.stream().tools[0].status, "interrupted");
   run.start("good", "confirmed");
   run.end("good");
+  assert.deepEqual(run.graph().nodes, []);
+  run.send(draft("confirmed"));
   assert.equal(run.graph().nodes[0].task, "confirmed");
 });
 
@@ -229,13 +242,16 @@ test("a duplicate buffered tool result cannot erase an accepted out-of-order edi
   const run = request();
   run.start("first", "old");
   run.start("second", "new");
+  run.send(draft("new", 2));
   run.end("second");
   run.end("second");
   run.end("first");
+  run.send(draft("old", 1));
+  run.send(draft("duplicate", 2));
   assert.equal(run.graph().nodes[0].task, "new");
 });
 
-test("Planner edits wait for earlier writes while cards settle; server previews supersede local edits", () => {
+test("Planner cards settle independently while the graph waits for a persisted preview", () => {
   const run = request();
   run.start("bad", "ignored");
   run.start("first", "old");
@@ -245,10 +261,12 @@ test("Planner edits wait for earlier writes while cards settle; server previews 
   assert.equal(run.stream().tools.at(-1)?.status, "success");
   assert.equal(run.graph().nodes.length, 0);
   run.end("bad", 1);
+  assert.equal(run.graph().nodes.length, 0);
+  run.send(draft("new", 18));
   assert.equal(run.graph().nodes[0].task, "new");
   assert.equal(run.stream().tools[0].status, "error");
   run.start("late", "local");
-  run.send({ type: "graph_preview", graph: snapshot.graph });
+  run.send(serverGraph(snapshot.graph, 20));
   run.end("late");
   assert.equal(run.graph(), snapshot.graph);
   assert.equal(run.stream().tools.at(-1)?.status, "success");
@@ -259,7 +277,7 @@ test("a resumed execution blocks both preview sources without dropping Planner t
   run.start("one", "local");
   run.flags.preview = false;
   run.end("one");
-  run.send({ type: "graph_preview", graph: snapshot.graph });
+  run.send(serverGraph(snapshot.graph, 20));
   assert.equal(run.graph().nodes.length, 0);
   assert.equal(run.stream().tools[0].status, "success");
 });
@@ -358,8 +376,8 @@ test("neither graph preview grants rights; a confirmed stream may use only its o
   for (const tool of [true, false]) {
     const run = request("run", base);
     run.send({ type: "run_started", ...owner });
-    if (tool) { run.start("tool", "draft"); run.end("tool"); }
-    else run.send({ type: "graph_preview", graph: snapshot.graph });
+    if (tool) { run.start("tool", "draft"); run.send(draft("draft", 8)); run.end("tool"); }
+    else run.send(serverGraph(snapshot.graph, 20));
     const preview = run.view();
     assert.equal(preview.eventCursor, undefined);
     assert.equal(preview.capabilities, undefined);
@@ -427,7 +445,7 @@ test("detached receipts can confirm and commit in the background but cannot rend
   detached.flags.current = false;
   detached.text("late");
   detached.send({ type: "route_decision", planType: "graph" });
-  detached.send({ type: "graph_preview", graph: snapshot.graph });
+  detached.send(serverGraph(snapshot.graph, 20));
   detached.send({ type: "complete", snapshot });
   detached.flush();
   assert.deepEqual(detached.effects, ["confirm:run", "background:run"]);
@@ -462,6 +480,7 @@ test("Planner preserves Code Mode nesting while applying graph edits independent
   run.agent({ type: "tool_execution_start", toolName: "edit_graph", toolCallId: "script/1", parentToolCallId: "script",
     args: { nodes: [{ id: "task", task: "nested" }] } });
   run.end("script/1");
+  run.send(draft("nested"));
   run.agent({ ...script, type: "tool_execution_end", isError: false });
   assert.equal(run.graph().nodes[0].task, "nested");
   assert.equal(run.stream().tools[1].parentToolCallId, "script");

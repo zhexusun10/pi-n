@@ -1022,7 +1022,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                 )
                 .unwrap();
                 let revision = history(id.clone(), &service).unwrap();
-                assert_ne!(state.planning_id, revision.planning_id);
+                assert_ne!(state.mode.compile_view().planning_id, revision.planning_id);
                 assert_eq!(revision.run_id, id);
                 let updated = revision.effective_config().unwrap();
                 assert_eq!(updated.role_models["planner"].model, "mock/planner");
@@ -1033,8 +1033,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                 assert_eq!(updated.node_agent_settings(), initial.node_agent_settings());
             } else {
                 assert!(state.execution_admitted() && !state.approved());
-                assert!(state.direct_config().is_some() && state.config.is_none());
-                assert!(state.plan.is_none() && state.graph.nodes.is_empty());
+                assert!(state.direct_config().is_some() && state.mode.compile_view().config.is_none());
+                assert!(state.mode.compile_view().plan.is_none() && state.mode.compile_view().graph.nodes.is_empty());
                 assert!(!initial.role_models.contains_key("planner"));
                 assert!(matches!(state.events[0].kind, EventKind::DirectOpened { .. }));
                 assert!(!state.events.iter().any(|e| e.kind.compile_only()));

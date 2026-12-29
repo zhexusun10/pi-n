@@ -5,7 +5,6 @@ pub(crate) use ready::{decide_pending, Decision};
 pub(super) use ready::prioritize;
 #[cfg(test)]
 pub(super) use ready::decide;
-use crate::compiler::DependencyIndex;
 use crate::model::{EventKind, Node, RunPhase, Snapshot};
 use super::{batch, DispatchMode};
 use std::collections::BTreeSet;
@@ -129,30 +128,30 @@ pub(crate) fn terminals(
         || state.executions.iter().any(|e| e.status == "running")
         || state.paused
         || state.stop_requested
-        || !state.feedback.pending.is_empty()
+        || !state.mode.compile_view().feedback.pending.is_empty()
         || mode == DispatchMode::DeferPublication
     {
         return Terminals::Wait;
     }
-    if editing.is_empty() && state.nodes.values().all(|node| node.status == "completed") {
+    if editing.is_empty() && state.nodes.values().all(|node| node.status == crate::model::NodePhase::Completed) {
         return Terminals::All;
     }
     // An unchanged ancestor of a discarded terminal is not a deliverable
     // result. Follow-up failures can also invalidate completed descendants.
-    let unavailable = DependencyIndex::children(&state.graph).reachable(
+    let unavailable = state.compiled_graph().child_index().reachable(
         state
             .nodes
             .iter()
-            .filter(|(id, node)| node.status != "completed" || editing.contains(*id))
+            .filter(|(id, node)| node.status != crate::model::NodePhase::Completed || editing.contains(*id))
             .map(|(id, _)| id.as_str()),
     );
     let terminals = state
-        .plan
+        .compiled_graph()
+        .terminals()
         .iter()
-        .flat_map(|plan| &plan.terminals)
         .filter(|id| !unavailable.contains(*id))
         .map(String::as_str);
-    Terminals::Unaffected(DependencyIndex::parents(&state.graph).reachable(terminals))
+    Terminals::Unaffected(state.compiled_graph().parent_index().reachable(terminals))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -295,7 +294,7 @@ impl Ranked {
         let scope = if needed.is_empty() {
             Ids::new()
         } else {
-            DependencyIndex::parents(&state.graph).reachable(needed)
+            state.compiled_graph().parent_index().reachable(needed)
         };
         Demand { scope, consumers }
     }
@@ -322,8 +321,8 @@ impl Ranked {
             // Only a shared sender needs a live source boundary. Private
             // verdicts and rechecks have sealed inputs just like forward edges.
             let node = &state.nodes[id];
-            let live_turn = node.human_instruction
-                && node.feedback_continuation.is_none()
+            let live_turn = node.turn.human_instruction()
+                && node.turn.feedback_continuation().is_none()
                 && (node.feedback_inputs.is_empty()
                     || node.feedback_inputs.values().any(String::is_empty));
             if missing_base
@@ -332,7 +331,7 @@ impl Ranked {
                     .parents
                     .get(id)
                     .is_some_and(|parents| parents.iter().any(|p| epoch.changed.contains(p)))
-                || ((live_turn || node.edit_execution_id.is_some()) && !probes.sealed.contains(id))
+                || ((live_turn || node.turn.edit_execution_id().is_some()) && !probes.sealed.contains(id))
             {
                 refresh.insert(id.clone());
             }
@@ -355,9 +354,9 @@ impl Ranked {
         } = self;
         let publishing = batch::publishing(state);
         let standalone = state
-            .mergers
+            .mode.compile_view().mergers
             .iter()
-            .any(|e| e.node == "merger" && e.status == "running");
+            .any(|e| e.is_publication_merger() && e.status == "running");
         let capturing = probes.capturing;
         let source_busy = capturing || publishing || standalone || facts.source_running;
         // Drain writers for a snapshot only when its consumer has a slot.
@@ -371,7 +370,7 @@ impl Ranked {
         let allow_source =
             !capturing && !publishing && !standalone && demands.is_empty() && !drain_for_capture;
         let protected = state
-            .publication
+            .mode.compile_view().publication
             .as_ref()
             .filter(|_| publishing)
             .map_or(demands, |publication| publication.heads.as_slice());
@@ -426,11 +425,8 @@ impl Ranked {
             // writer's directory. Retried turns still need the ownership gate.
             let sealed_feedback = !refresh.contains(&node.id)
                 && (!node_state.feedback_inputs.is_empty()
-                    || node_state.feedback_continuation.is_some());
-            if node_state.continuation
-                || node_state.edit_execution_id.is_some()
-                || (node_state.human_instruction && !sealed_feedback)
-                || facts.retained.contains(&node.id)
+                    || node_state.turn.feedback_continuation().is_some());
+            if node_state.turn.requires_writer(sealed_feedback) || facts.retained.contains(&node.id)
             {
                 return facts.retry_clear.contains(&node.id);
             }
@@ -503,7 +499,7 @@ impl Ranked {
         }
         window.alternatives.retain(|node| {
             !private.contains(&node.id)
-                || (batch::ordinary(&state.nodes[&node.id])
+                || (state.nodes[&node.id].waiting_for_task()
                     && (capture || !refresh.contains(&node.id)))
         });
         Selection::Batch(Batch {

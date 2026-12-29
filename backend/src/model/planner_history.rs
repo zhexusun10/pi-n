@@ -521,7 +521,7 @@ impl ExecutionBranch {
             }
             EventKind::MergerStarted { execution } => {
                 self.order.insert(execution.id.clone(), Some(sequence));
-                if let Some(target) = execution.node.strip_prefix("merge:") {
+                if let Some(target) = execution.merger_node() {
                     self.nodes
                         .entry(target.into())
                         .or_default()

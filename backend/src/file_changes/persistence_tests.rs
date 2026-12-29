@@ -10,7 +10,7 @@ fn summary(path: &str, source: &str, additions: usize) -> FileChangeSummary {
             additions,
             deletions: 1,
             is_running: false,
-            nodes: vec!["worker".into()],
+            owners: vec![Actor::Task("worker".into())],
             execution_ids: vec![],
             source: Some(source.into()),
             content_version: None,
@@ -232,9 +232,9 @@ fn large_edit_keeps_transcript_counts_in_the_sidecar() {
     fs::write(&path, format!("old\n{tail}")).unwrap();
     let start = r#"{"type":"tool_execution_start","toolCallId":"e","toolName":"edit","args":{"path":"large.txt","edits":[{"oldText":"old","newText":"new"}]}}"#;
     let end = r#"{"type":"tool_execution_end","toolCallId":"e","isError":false}"#;
-    update_from_log_chunk(&run, "exec", "worker", root, root, start, true);
+    update_from_log_chunk(&run, "exec", Some(&Actor::Task("worker".into())), root, root, start, true);
     fs::write(&path, format!("new\n{tail}")).unwrap();
-    update_from_log_chunk(&run, "exec", "worker", root, root, end, true);
+    update_from_log_chunk(&run, "exec", Some(&Actor::Task("worker".into())), root, root, end, true);
     settle(&run, "exec");
     persist(temp.path(), &run).unwrap();
     let saved = read_persisted(&persisted_path(temp.path(), &run).unwrap()).unwrap().unwrap();
@@ -252,7 +252,7 @@ fn saving_a_pending_overlay_keeps_confirmed_edits_to_the_same_file() {
         "{\"type\":\"tool_execution_end\",\"toolCallId\":\"done\",\"toolName\":\"edit\",\"isError\":false}\n",
         "{\"type\":\"tool_execution_start\",\"toolCallId\":\"pending\",\"toolName\":\"edit\",\"args\":{\"path\":\"current.txt\",\"edits\":[{\"oldText\":\"new\",\"newText\":\"pending\"}]}}\n",
     );
-    update_from_log_chunk(&run, "current", "worker", "/repo", "/repo", text, true);
+    update_from_log_chunk(&run, "current", Some(&Actor::Task("worker".into())), "/repo", "/repo", text, true);
     persist(temp.path(), &run).unwrap();
     let saved = read_persisted(&persisted_path(temp.path(), &run).unwrap())
         .unwrap()
@@ -287,7 +287,7 @@ fn failed_or_unfinished_tools_disappear_from_persisted_and_rehydrated_summaries(
                 if planner {
                     update_planning_from_log_chunk(&run, "current", "/repo", "/repo", chunk);
                 } else {
-                    update_from_log_chunk(&run, "current", "worker", "/repo", "/repo", chunk, true);
+                    update_from_log_chunk(&run, "current", Some(&Actor::Task("worker".into())), "/repo", "/repo", chunk, true);
                 }
             };
             update(start);
@@ -448,9 +448,9 @@ fn clean_hydrated_runs_are_lru_bounded_without_dropping_dirty_runs_or_sidecars()
         let run = uuid::Uuid::new_v4().to_string();
         update_planning_from_log_chunk(&run, "plan", "", "", log);
         settle_planning(&run, "plan");
-        update_from_log_chunk(&run, "exec", "worker", "", "", log, true);
+        update_from_log_chunk(&run, "exec", Some(&Actor::Task("worker".into())), "", "", log, true);
         settle(&run, "exec");
-        update_from_log_chunk(&run, "exec", "worker", "", "", r#"{"type":"pi_n_process_exited"}"#, false);
+        update_from_log_chunk(&run, "exec", Some(&Actor::Task("worker".into())), "", "", r#"{"type":"pi_n_process_exited"}"#, false);
         persist(temp.path(), &run).unwrap();
         clean_runs.push(run);
     }

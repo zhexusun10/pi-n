@@ -517,11 +517,11 @@ pub(super) fn handle_http_request_with_options(
                 let tx_preview = tx.clone();
                 let journal = stream_receipt.as_mut().map(|guard| guard as &mut dyn planning_turn::AdmissionJournal);
                 let result = turn.submit(journal, PlannerCallbacks {
-                    preview: Some(Arc::new(move |graph: &Graph| {
+                    preview: Some(Arc::new(move |graph: &Graph, graph_view, cursor| {
                         send_sse_event(
                             &tx_preview,
                             "graph_preview",
-                            &serde_json::json!({ "graph": graph }),
+                            &serde_json::json!({ "graph": graph, "graphView": graph_view, "eventCursor": cursor }),
                             false,
                         );
                     })),

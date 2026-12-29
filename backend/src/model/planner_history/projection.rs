@@ -127,7 +127,7 @@ impl<'a> Writers<'a> {
         if !state
             .nodes
             .get(target)
-            .is_some_and(|node| node.edit_execution_id.is_none())
+            .is_some_and(|node| node.turn.edit_execution_id().is_none())
         {
             return false;
         }

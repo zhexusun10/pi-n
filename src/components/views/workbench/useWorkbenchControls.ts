@@ -66,7 +66,7 @@ export function useWorkbenchControls({ state, activity, selectedNode, selectedSt
   const activityStatus = publicationStep ?? activityStatusText(activity);
   const publicationWorkingLabel = publicationMerging ? "Merging…"
     : publicationWriting ? publicationStep ?? "Publishing…"
-      : selectedMerger?.node === "merger" && selectedMerger.status === "running" ? "Publishing…" : undefined;
+      : selectedMerger?.mergerTarget?.kind === "publication" && selectedMerger.status === "running" ? "Publishing…" : undefined;
   const publicationFailedNow = publicationStatus === "failed";
 
   const canRetryPublication = controls.canRetryPublication && controlPending === null;

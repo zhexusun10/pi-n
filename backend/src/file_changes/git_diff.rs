@@ -1,6 +1,7 @@
 //! One NUL-delimited Git diff supplies both status and line counts. Paths are
 //! literal Git paths, not quoted display strings or brace-expanded renames.
 use super::FileChangeItem;
+use crate::model::Actor;
 use std::collections::BTreeMap;
 
 struct Change<'a> {
@@ -72,7 +73,7 @@ fn raw_status(header: &str) -> Option<(&'static str, bool, &str, &str)> {
 /// a malformed/partial response is unavailable data, never a cached empty diff.
 pub(super) fn parse(
     output: &str,
-    node: &str,
+    owner: Option<&Actor>,
     execution_id: &str,
 ) -> Option<BTreeMap<String, FileChangeItem>> {
     if !output.is_empty() && !output.ends_with('\0') {
@@ -137,11 +138,7 @@ pub(super) fn parse(
                     additions,
                     deletions,
                     is_running: false,
-                    nodes: if node.is_empty() {
-                        vec![]
-                    } else {
-                        vec![node.into()]
-                    },
+                    owners: owner.cloned().into_iter().collect(),
                     execution_ids: if execution_id.is_empty() {
                         vec![]
                     } else {
@@ -171,12 +168,12 @@ mod tests {
              3\t2\t\0{old}\0{new}\0-\t-\tbinary.bin\0\
              1\t0\t:tab\tfile.txt\0"
         );
-        let parsed = parse(&output, "worker", "exec").unwrap();
+        let parsed = parse(&output, Some(&Actor::Task("worker".into())), "exec").unwrap();
         assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[new].old_path.as_deref(), Some(old));
         assert_eq!(parsed[new].status, "renamed");
         assert_eq!((parsed[new].additions, parsed[new].deletions), (3, 2));
-        assert_eq!(parsed[new].nodes, ["worker"]);
+        assert_eq!(parsed[new].owners, [Actor::Task("worker".into())]);
         assert_eq!(parsed[new].execution_ids, ["exec"]);
         assert_eq!(
             (
@@ -190,7 +187,7 @@ mod tests {
 
     #[test]
     fn incomplete_diff_is_not_an_empty_or_partial_success() {
-        assert!(parse("", "", "").unwrap().is_empty());
+        assert!(parse("", None, "").unwrap().is_empty());
         for invalid in [
             ":100644 100644 a b M\0file",
             ":100644 100644 a b M\0file\0",
@@ -200,7 +197,7 @@ mod tests {
             ":100644 100644 a b M\0file\0invalid\t0\tfile\0",
             ":100644 100644 a b R100\0old\0new\x001\t0\t\0wrong-old\0new\0",
         ] {
-            assert!(parse(invalid, "", "").is_none(), "{invalid:?}");
+            assert!(parse(invalid, None, "").is_none(), "{invalid:?}");
         }
     }
 
@@ -238,7 +235,7 @@ mod tests {
         git(&["commit", "-qm", "result"]);
         let after = git(&["rev-parse", "HEAD"]);
         let summary =
-            super::super::compute_git_changes(repo, &before, Some(&after), "node", "exec").unwrap();
+            super::super::compute_git_changes(repo, &before, Some(&after), Some(&Actor::Task("node".into())), "exec").unwrap();
         assert_eq!(summary.total_files, 5);
         assert_eq!(
             (
@@ -262,12 +259,12 @@ mod tests {
         git(&["commit", "--allow-empty", "-qm", "metadata only"]);
         let empty = git(&["rev-parse", "HEAD"]);
         assert!(
-            super::super::compute_git_changes(repo, &after, Some(&empty), "", "")
+            super::super::compute_git_changes(repo, &after, Some(&empty), None, "")
                 .unwrap()
                 .is_empty()
         );
         assert!(
-            super::super::compute_git_changes(repo, "missing-revision", Some(&after), "", "")
+            super::super::compute_git_changes(repo, "missing-revision", Some(&after), None, "")
                 .is_none()
         );
     }
@@ -300,7 +297,7 @@ mod tests {
         for path in &paths {
             fs::write(repo.join(path), "one\ntwo\n").unwrap();
         }
-        let live = super::super::compute_git_changes(repo, &base, None, "node", "exec").unwrap();
+        let live = super::super::compute_git_changes(repo, &base, None, Some(&Actor::Task("node".into())), "exec").unwrap();
         for path in &paths {
             let file = live
                 .files
@@ -313,7 +310,7 @@ mod tests {
         git(&["commit", "-qm", "files"]);
         let after = git(&["rev-parse", "HEAD"]);
         let committed =
-            super::super::compute_git_changes(repo, &base, Some(&after), "node", "exec").unwrap();
+            super::super::compute_git_changes(repo, &base, Some(&after), Some(&Actor::Task("node".into())), "exec").unwrap();
         assert_eq!(
             live, committed,
             "staging must not change path spelling or file totals"
@@ -337,12 +334,12 @@ mod tests {
         ] {
             fs::write(repo.join(path), bytes).unwrap();
         }
-        let live = super::super::compute_git_changes(repo, &base, None, "node", "exec").unwrap();
+        let live = super::super::compute_git_changes(repo, &base, None, Some(&Actor::Task("node".into())), "exec").unwrap();
         git(&["add", "."]);
         git(&["commit", "-qm", "files"]);
         let after = git(&["rev-parse", "HEAD"]);
         let committed =
-            super::super::compute_git_changes(repo, &base, Some(&after), "node", "exec").unwrap();
+            super::super::compute_git_changes(repo, &base, Some(&after), Some(&Actor::Task("node".into())), "exec").unwrap();
         assert_eq!(
             committed
                 .files
@@ -404,7 +401,7 @@ mod tests {
         fs::write(temp.path().join("outside.txt"), "one\ntwo\nthree\n").unwrap();
         std::os::unix::fs::symlink("../outside.txt", repo.join("link.txt")).unwrap();
         std::os::unix::fs::symlink("../missing.txt", repo.join("dangling.txt")).unwrap();
-        let live = super::super::compute_git_changes(&repo, &base, None, "node", "exec").unwrap();
+        let live = super::super::compute_git_changes(&repo, &base, None, Some(&Actor::Task("node".into())), "exec").unwrap();
         assert!(live.files.iter().all(|file| file.additions == 1));
         fs::write(
             temp.path().join("outside.txt"),
@@ -413,14 +410,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             live,
-            super::super::compute_git_changes(&repo, &base, None, "node", "exec").unwrap()
+            super::super::compute_git_changes(&repo, &base, None, Some(&Actor::Task("node".into())), "exec").unwrap()
         );
         git(&["add", "."]);
         git(&["commit", "-qm", "links"]);
         let after = git(&["rev-parse", "HEAD"]);
         assert_eq!(
             live,
-            super::super::compute_git_changes(&repo, &base, Some(&after), "node", "exec").unwrap()
+            super::super::compute_git_changes(&repo, &base, Some(&after), Some(&Actor::Task("node".into())), "exec").unwrap()
         );
     }
 
@@ -434,15 +431,15 @@ mod tests {
             ":100644 100644 a b M101",
         ] {
             let output = format!("{header}\0file\01\t0\tfile\0");
-            assert!(parse(&output, "", "").is_none(), "{header}");
+            assert!(parse(&output, None, "").is_none(), "{header}");
         }
         for counts in ["-\t2", "1\t-", "+1\t0", "0\t+1"] {
             let output = format!(":100644 100644 a b M\0file\0{counts}\tfile\0");
-            assert!(parse(&output, "", "").is_none(), "{counts}");
+            assert!(parse(&output, None, "").is_none(), "{counts}");
         }
         for code in ["R", "Rxyz", "R101", "C-1"] {
             let output = format!(":100644 100644 a b {code}\0old\0new\00\t0\t\0old\0new\0");
-            assert!(parse(&output, "", "").is_none(), "{code}");
+            assert!(parse(&output, None, "").is_none(), "{code}");
         }
     }
 
@@ -451,12 +448,12 @@ mod tests {
         let long_oid = "abcdef01".repeat(8);
         for code in ["A", "D", "M", "M100", "T", "U", "X", "B"] {
             let output = format!(":100644 100755 a {long_oid} {code}\0file\00\t0\tfile\0");
-            let files = parse(&output, "", "").unwrap_or_else(|| panic!("{code}"));
+            let files = parse(&output, None, "").unwrap_or_else(|| panic!("{code}"));
             assert_eq!(files.len(), 1);
         }
         for (code, status) in [("R097", "renamed"), ("C100", "added")] {
             let output = format!(":100644 100644 a b {code}\0old\0new\00\t0\t\0old\0new\0");
-            let files = parse(&output, "", "").unwrap();
+            let files = parse(&output, None, "").unwrap();
             assert_eq!(files["new"].status, status);
             assert_eq!(files["new"].old_path.as_deref(), Some("old"));
         }
@@ -468,7 +465,7 @@ mod tests {
             "0\t0\tfile\0",
             "4\t0\tfile\0",
         );
-        let files = parse(output, "", "").unwrap();
+        let files = parse(output, None, "").unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files["file"].status, "modified");
         assert_eq!((files["file"].additions, files["file"].deletions), (4, 0));
@@ -494,7 +491,7 @@ mod tests {
         git(&["commit", "-qam", "ours"]);
         let before = git(&["rev-parse", "HEAD"]);
         assert!(crate::workspace::git(repo, &["merge", "--no-edit", "theirs"]).is_err());
-        let live = super::super::compute_git_changes(repo, &before, None, "", "").unwrap();
+        let live = super::super::compute_git_changes(repo, &before, None, None, "").unwrap();
         assert_eq!(live.total_files, 1);
         assert_eq!(live.files[0].status, "modified");
         let reference = git(&["diff", "--numstat", "-z", "-M", &before, "--"]);
@@ -511,7 +508,7 @@ mod tests {
         git(&["update-index", "--chmod=+x", "conflict.txt"]);
         git(&["commit", "-qm", "mode only"]);
         let after = git(&["rev-parse", "HEAD"]);
-        let mode = super::super::compute_git_changes(repo, &before, Some(&after), "", "").unwrap();
+        let mode = super::super::compute_git_changes(repo, &before, Some(&after), None, "").unwrap();
         assert_eq!(mode.total_files, 1);
         assert_eq!(mode.files[0].status, "modified");
         assert_eq!((mode.total_additions, mode.total_deletions), (0, 0));
@@ -537,7 +534,7 @@ mod tests {
         fs::write(node.join("task.txt"), "after\nextra\n").unwrap();
         let head = crate::workspace::snapshot_node(&node, &source, "node").unwrap();
         let summary =
-            super::super::compute_git_changes(&node, &base, Some(&head), "node", "exec").unwrap();
+            super::super::compute_git_changes(&node, &base, Some(&head), Some(&Actor::Task("node".into())), "exec").unwrap();
         assert_eq!(summary.total_files, 1);
         assert_eq!(summary.files[0].path, "task.txt");
         assert_eq!(summary.files[0].status, "modified");

@@ -55,7 +55,7 @@ impl PlannerTask {
         };
         let mut runtime = lifecycle.service.runtime.lock()?;
         lifecycle.check_cancelled()?;
-        if runtime.state.run_id != lifecycle.owner || runtime.state.planning_id.as_ref() != Some(&running.planning_id) {
+        if runtime.state.run_id != lifecycle.owner || runtime.state.mode.compile_view().planning_id.as_ref() != Some(&running.planning_id) {
             return Err(ApiError::conflict("Planner changed before input dispatch"));
         }
         // A refused append cannot leave an apparent dispatch on the

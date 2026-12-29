@@ -67,7 +67,7 @@ impl PlannerIntent<'_> {
         if let Some(reason) = state.planner_revision_blocker(run) {
             return Err(PlannerTargetError::Unavailable(reason));
         }
-        let frozen = state.config.as_ref().filter(|current| {
+        let frozen = state.mode.compile_view().config.as_ref().filter(|current| {
             current.repository == config.repository || crate::path_identity::same_repository_binding(
                 &current.repository, &config.repository,
             )

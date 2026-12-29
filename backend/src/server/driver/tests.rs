@@ -96,7 +96,7 @@ fn stale_publication_error_cannot_fail_a_retry_of_identical_heads() {
     rt.fail_publication_attempt(&owner, current.start(), "current failure".into()).unwrap();
     let replay = rt.store.load(&owner).unwrap();
     assert_eq!(replay.phase, RunPhase::PublicationFailed);
-    assert_eq!(replay.publication.unwrap().error.as_deref(), Some("current failure"));
+    assert_eq!(replay.mode.compile_view().publication.clone().unwrap().error.as_deref(), Some("current failure"));
 }
 
 #[test]
@@ -134,7 +134,7 @@ fn pending_publication_dominates_a_parallel_driver_failure_during_drain() {
 fn private_run(root: &std::path::Path, probe: Option<Vec<String>>) -> Runtime {
     let project = crate::fixture::repository(root).unwrap();
     let mut rt = runtime(root, &project, &["a", "b", "c", "d"], true);
-    let mut config = rt.state.config.clone().unwrap();
+    let mut config = rt.state.mode.compile_view().config.clone().unwrap();
     config.max_parallel = 4;
     if let Some(command) = probe {
         let mut policy = crate::environment_automatic::resolve(&project, false)
@@ -142,8 +142,8 @@ fn private_run(root: &std::path::Path, probe: Option<Vec<String>>) -> Runtime {
         policy.baseline = command;
         config.environment = Some(policy);
     }
-    rt.edit_draft_graph(rt.state.graph.clone(), config).unwrap();
-    if rt.state.config.as_ref().unwrap().environment.is_none() {
+    rt.edit_draft_graph(rt.state.mode.compile_view().graph.clone(), config).unwrap();
+    if rt.state.mode.compile_view().config.as_ref().unwrap().environment.is_none() {
         rt.emit(EventKind::EnvironmentPolicyRequested).unwrap();
     }
     rt.approve().unwrap();
@@ -189,7 +189,7 @@ fn private_preflight_releases_run_lock_and_honors_pause_before_dispatch() {
     assert!(state.paused);
     assert!(state.executions.is_empty());
     assert!(state.executions.is_empty());
-    assert!(state.environment_baseline.is_none());
+    assert!(state.mode.compile_view().environment_baseline.is_none());
     assert!(!state.events.iter().any(|e| matches!(e.kind, EventKind::ExecutionBatchStarted { .. })));
     let versions = rt.root.join("environments").join(&state.run_id).join("files/versions");
     assert!(!versions.exists() || fs::read_dir(versions).unwrap().next().is_none());
@@ -211,7 +211,7 @@ fn private_preflight_rechecks_revision_and_commits_one_baseline_before_started()
     rt.update_unstarted_node_task("a", "a", "revised").unwrap();
     // Same Run and batch width: the edit alone must invalidate the first result.
     assert!(collect(&mut rt, &mut preflight).is_empty());
-    assert!(rt.state.environment_baseline.is_none());
+    assert!(rt.state.mode.compile_view().environment_baseline.is_none());
     assert!(rt.state.executions.is_empty());
     assert!(preflight.run_pending());
     let jobs = collect(&mut rt, &mut preflight);
@@ -225,7 +225,7 @@ fn private_preflight_rechecks_revision_and_commits_one_baseline_before_started()
     assert!(initialized.next().unwrap().sequence < first.sequence);
     assert!(initialized.next().is_none());
     let versions = rt.root.join("environments").join(&state.run_id).join("files/versions");
-    let baseline = state.environment_baseline.unwrap();
+    let baseline = state.mode.compile_view().environment_baseline.clone().unwrap();
     assert!(versions.join(format!("{}.json", baseline.environment_ref)).is_file());
     assert_eq!(fs::read_dir(versions).unwrap().count(), 1, "superseded baseline leaked");
 }
@@ -250,7 +250,7 @@ fn halted_driver_releases_completed_preflight_before_unrelated_work_drains() {
     assert!(!driver.launch(pass.dispatch, pass.publication));
     assert!(!driver.flights.idle(), "publication has not drained");
     assert_eq!(fs::read_dir(versions).unwrap().count(), 0);
-    assert!(service.runtime.lock().unwrap().state.environment_baseline.is_none());
+    assert!(service.runtime.lock().unwrap().state.mode.compile_view().environment_baseline.is_none());
 }
 
 #[cfg(feature = "fixture")]
@@ -267,7 +267,7 @@ fn private_preflight_cancelled_automatic_run_cleans_up_on_deletion() {
     rt.pause(true).unwrap();
     rt.collect_dispatch(DispatchMode::Normal, &[], &mut jobs, None, Some(&mut slot)).unwrap();
     assert!(!slot.run_pending());
-    assert!(jobs.is_empty() && rt.state.environment_baseline.is_none());
+    assert!(jobs.is_empty() && rt.state.mode.compile_view().environment_baseline.is_none());
     rt.delete_run(&id).unwrap();
     assert!(!directory.exists(), "deletion lost ownership of uncommitted environment files");
 }
@@ -278,10 +278,10 @@ fn private_preflight_rechecks_project_kind_after_probe() {
     let temp = tempfile::tempdir().unwrap();
     let project = crate::fixture::repository(temp.path()).unwrap();
     let mut rt = runtime(temp.path(), &project, &["a", "b", "c", "d"], true);
-    let mut config = rt.state.config.clone().unwrap();
+    let mut config = rt.state.mode.compile_view().config.clone().unwrap();
     config.engine = "pi".into(); // Never recreate .git during admission.
     config.max_parallel = 4;
-    rt.edit_draft_graph(rt.state.graph.clone(), config).unwrap();
+    rt.edit_draft_graph(rt.state.mode.compile_view().graph.clone(), config).unwrap();
     rt.emit(EventKind::EnvironmentPolicyRequested).unwrap();
     rt.approve().unwrap();
     let mut slot = crate::runtime::BatchPreflight::default();
@@ -311,7 +311,7 @@ fn private_preflight_rechecks_replaced_directory_at_same_git_path() {
     fs::rename(&project, temp.path().join("old-project")).unwrap();
     assert_eq!(crate::fixture::repository(temp.path()).unwrap(), project);
     rt.collect_dispatch(DispatchMode::Normal, &[], &mut jobs, None, Some(&mut slot)).unwrap();
-    assert!(jobs.is_empty() && rt.state.environment_baseline.is_none());
+    assert!(jobs.is_empty() && rt.state.mode.compile_view().environment_baseline.is_none());
     assert!(slot.run_pending());
     rt.collect_dispatch(DispatchMode::Normal, &[], &mut jobs, None, Some(&mut slot)).unwrap();
     assert_eq!(jobs.len(), 4);
@@ -361,7 +361,7 @@ fn private_preflight_drops_stale_error_but_reports_current_failure_on_retained_b
     assert!(rt.collect_dispatch(DispatchMode::Normal, &[], &mut jobs, None, Some(&mut slot)).is_err());
     assert!(!slot.run_pending());
     assert!(jobs.is_empty() && rt.state.executions.is_empty());
-    assert!(rt.state.environment_baseline.is_none());
+    assert!(rt.state.mode.compile_view().environment_baseline.is_none());
     assert!(rt.state.executions.is_empty());
 }
 
@@ -387,8 +387,8 @@ fn private_preflight_rolls_back_baseline_when_retained_batch_commit_fails() {
         "a failed batch transaction left an unreferenced version");
     let replay = rt.store.load(&rt.state.run_id).unwrap();
     for state in [&rt.state, &replay] {
-        assert!(state.environment_baseline.is_none());
-        assert!(state.config.as_ref().unwrap().environment.is_none());
+        assert!(state.mode.compile_view().environment_baseline.is_none());
+        assert!(state.mode.compile_view().config.as_ref().unwrap().environment.is_none());
         assert!(state.executions.is_empty());
         assert!(state.executions.is_empty());
     }
@@ -560,7 +560,7 @@ fn runtime_pipeline_log_bounds_live_preview_and_commits_only_real_delivery_evide
     assert!(log.content.ends_with(&format!("{answer}\n")));
     let metrics = state.executions[0].metrics.as_ref().unwrap();
     assert_eq!((metrics.tools, metrics.assistant_messages, metrics.usage.total_tokens), (1, 0, 0));
-    let changes = crate::file_changes::parse_jsonl_file_changes(&log.content, "n", "e", "/repo", "/repo", false);
+    let changes = crate::file_changes::parse_jsonl_file_changes(&log.content, Some(&crate::model::Actor::Task("n".into())), "e", "/repo", "/repo", false);
     assert!(changes.files.is_empty());
     assert!(crate::file_changes::file_diff::compute_transcript_file_diff(
         &log.content, "demo.txt", "/repo", "/repo", false, 100,

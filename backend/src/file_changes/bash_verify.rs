@@ -28,7 +28,7 @@ use super::{
     is_candidate, merge_file_item_into_folded, operations, untracked_file_stats, within_deadline,
     FileChangeItem, FileChangeSummary,
 };
-use crate::model::{Execution, Snapshot};
+use crate::model::{Actor, Execution, Snapshot};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
@@ -53,6 +53,7 @@ const LIVE_CACHE_ENTRIES: usize = 32;
 /// Where and against what one execution's bash rows are verified.
 #[derive(Clone, Debug)]
 pub struct VerifyTarget {
+    owner: Option<Actor>,
     pub execution_id: String,
     pub root: PathBuf,
     /// The execution's baseline commit; empty for Serial/source-direct work.
@@ -78,6 +79,7 @@ pub(super) fn target_for(run: &str, exec: &Execution, repository: &Path) -> Veri
     let worktree = PathBuf::from(&exec.worktree);
     let direct_baseline = exec.before.is_empty().then(|| super::direct_baseline(run, &exec.id)).flatten();
     VerifyTarget {
+        owner: Some(exec.actor()),
         execution_id: exec.id.clone(),
         root: if !exec.worktree.is_empty() && worktree.exists() {
             worktree
@@ -92,6 +94,7 @@ pub(super) fn target_for(run: &str, exec: &Execution, repository: &Path) -> Veri
 
 fn fallback_target(repository: &Path) -> VerifyTarget {
     VerifyTarget {
+        owner: None,
         execution_id: String::new(),
         root: repository.to_path_buf(),
         before: String::new(),
@@ -220,9 +223,9 @@ fn overlay_rows(kept: &mut BTreeMap<String, FileChangeItem>, rows: Vec<FileChang
                 *existing = row;
             }
             Some(existing) => {
-                for node in row.nodes {
-                    if !existing.nodes.contains(&node) {
-                        existing.nodes.push(node);
+                for node in row.owners {
+                    if !existing.owners.contains(&node) {
+                        existing.owners.push(node);
                     }
                 }
                 for id in row.execution_ids {
@@ -265,7 +268,10 @@ fn verify_inner(
     let target_of = |item: &FileChangeItem| -> usize {
         item.execution_ids
             .iter()
-            .find_map(|id| targets.iter().position(|target| &target.execution_id == id))
+            .find_map(|id| targets.iter().position(|target| {
+                &target.execution_id == id
+                    && target.owner.as_ref().is_some_and(|owner| item.owners.contains(owner))
+            }))
             .unwrap_or(targets.len())
     };
     let target_at = |index: usize| targets.get(index).unwrap_or(fallback);
@@ -368,7 +374,7 @@ fn verify_inner(
             let mut row = change.clone();
             row.path = path.clone();
             row.source = Some(VERIFIED_SOURCE.into());
-            row.nodes = item.nodes.clone();
+            row.owners = item.owners.clone();
             row.execution_ids = item.execution_ids.clone();
             row.is_running = running;
             verified.push(row);
@@ -393,7 +399,7 @@ fn verify_inner(
                 additions,
                 deletions: 0,
                 is_running: running,
-                nodes: item.nodes.clone(),
+                owners: item.owners.clone(),
                 execution_ids: item.execution_ids.clone(),
                 source: Some(VERIFIED_SOURCE.into()),
                 content_version,
@@ -428,10 +434,7 @@ pub fn verify_snapshot_changes(summary: FileChangeSummary, state: &Snapshot) -> 
         return summary;
     }
     let repository = state.repository().map(PathBuf::from).unwrap_or_default();
-    let targets: Vec<VerifyTarget> = state
-        .executions
-        .iter()
-        .chain(state.mergers.iter())
+    let targets: Vec<VerifyTarget> = state.attempts()
         .map(|exec| target_for(&state.run_id, exec, &repository))
         .collect();
     verify_bash_changes(summary, &targets, &fallback_target(&repository))
@@ -577,7 +580,7 @@ mod tests {
             additions: 0,
             deletions: 0,
             is_running: false,
-            nodes: vec!["task".into()],
+            owners: vec![Actor::Task("task".into())],
             execution_ids: vec!["exec".into()],
             source: Some(source.into()),
             content_version: None,
@@ -606,11 +609,50 @@ mod tests {
             base.dirty = Some(HashSet::new());
         }
         VerifyTarget {
+            owner: Some(Actor::Task("task".into())),
             execution_id: "exec".into(),
             root: root.to_path_buf(),
             before: String::new(),
             direct_baseline,
             after: None,
+        }
+    }
+
+    #[test]
+    fn a_planner_log_id_cannot_select_the_baseline_or_fingerprint_of_a_task() {
+        let source = repo();
+        let private = repo();
+        let mut target = fallback(private.path());
+        target.owner = Some(Actor::Task("planner".into()));
+        let original = fallback(source.path());
+        let path = "src/tracked.css";
+        fs::write(private.path().join(path), "private task write").unwrap();
+        let mut state = Snapshot {
+            lifecycle: crate::model::RunState::fixture("running", true),
+            ..Default::default()
+        };
+        state.mode.compile_mut().config = Some(crate::model::Config {
+            repository: source.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let mut task = settled_execution("exec", private.path());
+        task.node = "planner".into();
+        task.status = "running".into();
+        task.completed_at = None;
+        state.executions.push(task);
+
+        for (actor, root, changed) in [
+            (Actor::Planner, source.path(), false),
+            (Actor::Task("planner".into()), private.path(), true),
+        ] {
+            let mut row = lead(path, "modified", "bash-candidate");
+            row.owners = vec![actor];
+            let mut summary = FileChangeSummary::from_files(vec![row], true, None);
+            super::super::refresh_live_content_versions(&mut summary, &state);
+            let expected = super::super::file_content_fingerprint(&root.join(path)).unwrap();
+            assert_eq!(summary.files[0].content_version, Some(format!("live:{expected}")));
+            let checked = verify_bash_changes(summary, std::slice::from_ref(&target), &original);
+            assert_eq!(!checked.files.is_empty(), changed);
         }
     }
 
@@ -778,7 +820,7 @@ mod tests {
         for (id, command) in [("touch", "touch large.txt"), ("edit", "sed -i s/a/b/ large.txt")] {
             let log = bash_lines(id, command, 0);
             let (start, end) = log.split_once('\n').unwrap();
-            super::super::apply_jsonl(&mut acc, start, "task", "exec", work, work, true);
+            super::super::apply_jsonl(&mut acc, start, Some(&Actor::Task("task".into())), "exec", work, work, true);
             if id == "touch" {
                 fs::File::options().write(true).open(&path).unwrap()
                     .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(86400)).unwrap();
@@ -786,7 +828,7 @@ mod tests {
                 bytes[300 * 1024] = b'b';
                 fs::write(&path, &bytes).unwrap();
             }
-            super::super::apply_jsonl(&mut acc, end, "task", "exec", work, work, false);
+            super::super::apply_jsonl(&mut acc, end, Some(&Actor::Task("task".into())), "exec", work, work, false);
             // Freeze bypasses the live poll TTL between the two commands.
             let summary = verify_inner(super::super::accumulator_summary(&acc), &[], &fallback(root), Mode::Freeze).unwrap();
             if id == "touch" { assert!(summary.files.is_empty()); }
@@ -820,7 +862,7 @@ mod tests {
                 end[operations::FIELD] = value;
             }
             let log = format!("{start}\n{end}");
-            let parsed = parse_jsonl_file_changes(&log, "task", "exec", work, work, false);
+            let parsed = parse_jsonl_file_changes(&log, Some(&Actor::Task("task".into())), "exec", work, work, false);
             let summary = verify_inner(parsed, &[], &fallback(root), Mode::Freeze).unwrap();
             assert!(summary.incomplete);
             if let Some(status) = status {
@@ -847,7 +889,7 @@ mod tests {
         let mut end = serde_json::json!({"type":"tool_execution_end", "toolName":"bash",
             "toolCallId":"job", "piNFileCoverageIncomplete":true});
         end[operations::FIELD] = evidence.take("job").unwrap();
-        let parsed = parse_jsonl_file_changes(&end.to_string(), "task", "exec", work, work, false);
+        let parsed = parse_jsonl_file_changes(&end.to_string(), Some(&Actor::Task("task".into())), "exec", work, work, false);
         let summary = verify_inner(parsed, &[], &fallback(root), Mode::Freeze).unwrap();
         assert_eq!(rows(&summary), [("src/tracked.css".into(), "modified".into(), 1, 3)]);
     }
@@ -874,17 +916,17 @@ mod tests {
                 let args = serde_json::json!({"command":"cat source > src/tracked.css", "background":true});
                 let start = serde_json::json!({"type":"tool_execution_start", "toolName":"bash",
                     "toolCallId":id, "args":args});
-                apply_jsonl(&mut acc, &start.to_string(), "task", "exec", work, work, true);
+                apply_jsonl(&mut acc, &start.to_string(), Some(&Actor::Task("task".into())), "exec", work, work, true);
                 evidence.begin(root, id, "bash", &args);
                 fs::write(root.join(path), bytes).unwrap();
                 evidence.finish(root, id);
                 let mut end = serde_json::json!({"type":"tool_execution_end", "toolName":"bash",
                     "toolCallId":id, "piNFileCoverageIncomplete":true});
                 end[operations::FIELD] = evidence.take(id).unwrap();
-                apply_jsonl(&mut acc, &end.to_string(), "task", "exec", work, work, true);
+                apply_jsonl(&mut acc, &end.to_string(), Some(&Actor::Task("task".into())), "exec", work, work, true);
                 log.push_str(&format!("{start}\n{end}\n"));
             }
-            let cold = parse_jsonl_file_changes(&log, "task", "exec", work, work, false);
+            let cold = parse_jsonl_file_changes(&log, Some(&Actor::Task("task".into())), "exec", work, work, false);
             for parsed in [cold, accumulator_summary(&acc)] {
                 let live = verify_inner(parsed.clone(), &[], &target, Mode::Live).unwrap();
                 let frozen = verify_inner(parsed.clone(), &[], &target, Mode::Freeze).unwrap();
@@ -941,9 +983,9 @@ mod tests {
         };
         let log = bash_lines("fmt", "prettier --write a.txt b.txt c.txt d.txt untouched.txt", 0);
         let (start, end) = log.split_once('\n').unwrap();
-        super::super::apply_jsonl(&mut acc, start, "task", "exec", work, work, true);
+        super::super::apply_jsonl(&mut acc, start, Some(&Actor::Task("task".into())), "exec", work, work, true);
         fs::write(root.join("a.txt"), "").unwrap();
-        super::super::apply_jsonl(&mut acc, end, "task", "exec", work, work, false);
+        super::super::apply_jsonl(&mut acc, end, Some(&Actor::Task("task".into())), "exec", work, work, false);
         let summary = verify_bash_changes(super::super::accumulator_summary(&acc), &[], &fallback(root));
         assert_eq!(rows(&summary), [("a.txt".into(), "modified".into(), 0, 1)]);
     }
@@ -959,9 +1001,9 @@ mod tests {
         };
         let start = r#"{"type":"tool_execution_start","toolCallId":"f","toolName":"bash","args":{"command":"prettier --write src"}}"#;
         let end = r#"{"type":"tool_execution_end","toolCallId":"f","isError":false}"#;
-        super::super::apply_jsonl(&mut acc, start, "task", "exec", work, work, true);
+        super::super::apply_jsonl(&mut acc, start, Some(&Actor::Task("task".into())), "exec", work, work, true);
         fs::write(root.join("src/tracked.css"), "a\nB\nc\n").unwrap();
-        super::super::apply_jsonl(&mut acc, end, "task", "exec", work, work, false);
+        super::super::apply_jsonl(&mut acc, end, Some(&Actor::Task("task".into())), "exec", work, work, false);
         let summary = verify_bash_changes(super::super::accumulator_summary(&acc), &[], &fallback(root));
         assert_eq!((summary.total_files, summary.total_additions, summary.total_deletions), (1, 1, 1));
         assert_eq!(summary.files[0].path, "src/tracked.css");
@@ -980,7 +1022,7 @@ mod tests {
         let log = bash_lines("a", "echo d >> src/tracked.css && rm -f src/removed.ts scratch.tmp && touch src/untouched.ts", 0);
         let (start, end) = log.split_once('\n').unwrap();
         for chunk in [start, end] {
-            super::super::update_from_log_chunk(&run, "exec", "task", work, work, chunk, true);
+            super::super::update_from_log_chunk(&run, "exec", Some(&Actor::Task("task".into())), work, work, chunk, true);
         }
         super::super::settle(&run, "exec");
         freeze_execution(&run, &settled_execution("exec", root), work);
@@ -1005,7 +1047,7 @@ mod tests {
             exec.status = "running".into();
             super::super::record_execution_start(&run, &exec, work);
             let feed = |chunk: &str| {
-                super::super::update_from_log_chunk(&run, "exec", "task", work, work, chunk, true);
+                super::super::update_from_log_chunk(&run, "exec", Some(&Actor::Task("task".into())), work, work, chunk, true);
             };
             for (index, (text, contents)) in [("d", "a\nb\nc\nd\n"), ("e", "a\nb\nc\nd\ne\n")].into_iter().enumerate() {
                 let log = bash_lines(&index.to_string(), &format!("echo {text} >> src/tracked.css"), 0);
@@ -1039,7 +1081,7 @@ mod tests {
         let log = bash_lines("noop", "sed -i s/missing/replacement/ src/tracked.css user-dir/untracked.txt", 0);
         let (start, end) = log.split_once('\n').unwrap();
         for chunk in [start, end] {
-            super::super::update_from_log_chunk(&run, "exec", "task", work, work, chunk, true);
+            super::super::update_from_log_chunk(&run, "exec", Some(&Actor::Task("task".into())), work, work, chunk, true);
         }
         exec.status = "completed".into();
         super::super::settle_execution(&run, &exec, work);
@@ -1067,7 +1109,7 @@ mod tests {
         super::super::record_execution_start(&run, &exec, work);
         fs::write(root.join("agent.txt"), "base\nnew line\n").unwrap();
         let log = bash_lines("late", "sed -i s/example/replacement/ user.txt untracked.txt agent.txt", 0);
-        super::super::update_from_log_chunk(&run, "exec", "task", work, work, &log, true);
+        super::super::update_from_log_chunk(&run, "exec", Some(&Actor::Task("task".into())), work, work, &log, true);
         exec.status = "completed".into();
         super::super::settle_execution(&run, &exec, work);
         let summary = super::super::get_cached_execution_changes(&run, &exec).unwrap();
@@ -1093,7 +1135,7 @@ mod tests {
         fs::remove_file(root.join("src/removed.ts")).unwrap();
         git(root, &["commit", "-qam", "agent changes"]);
         let log = bash_lines("batch", "echo B > src/tracked.css; rm src/removed.ts; false", 1);
-        super::super::update_from_log_chunk(&run, "exec", "task", work, work, &log, true);
+        super::super::update_from_log_chunk(&run, "exec", Some(&Actor::Task("task".into())), work, work, &log, true);
         exec.status = "completed".into();
         super::super::settle_execution(&run, &exec, work);
         // A later checkout even restores the original bytes before the first read.
@@ -1117,7 +1159,7 @@ mod tests {
         fs::write(root.join("src/tracked.css"), "unrelated\n").unwrap();
         fs::write(root.join("unrelated.md"), "already here\n").unwrap();
         let log = bash_lines("partial", "mv src/removed.ts moved.ts; mv missing unrelated.md; false && rm src/tracked.css", 1);
-        let parsed = super::super::parse_jsonl_file_changes(&log, "task", "exec", work, work, false);
+        let parsed = super::super::parse_jsonl_file_changes(&log, Some(&Actor::Task("task".into())), "exec", work, work, false);
         assert_eq!(rows(&verify_bash_changes(parsed, &[], &fallback(root))), [
             ("moved.ts".into(), "added".into(), 2, 0),
             ("src/removed.ts".into(), "deleted".into(), 0, 2),
@@ -1133,9 +1175,9 @@ mod tests {
         let (start, end) = log.split_once('\n').unwrap();
         let mut acc = super::super::ChangeAccumulator { track_operation_snapshots: true, ..Default::default() };
         fs::write(root.join("old.txt"), "old\n").unwrap();
-        super::super::apply_jsonl(&mut acc, start, "task", "exec", work, work, true);
+        super::super::apply_jsonl(&mut acc, start, Some(&Actor::Task("task".into())), "exec", work, work, true);
         fs::remove_file(root.join("old.txt")).unwrap();
-        super::super::apply_jsonl(&mut acc, end, "task", "exec", work, work, true);
+        super::super::apply_jsonl(&mut acc, end, Some(&Actor::Task("task".into())), "exec", work, work, true);
         assert_eq!(rows(&verify_bash_changes(acc.into_settled_summary(), &[], &fallback(root))), [
             ("old.txt".into(), "deleted".into(), 0, 1),
         ]);
@@ -1196,7 +1238,7 @@ mod tests {
         ]
         .join("\n");
         let parsed =
-            super::super::parse_jsonl_file_changes(&jsonl, "task", "exec", &work, &work, false);
+            super::super::parse_jsonl_file_changes(&jsonl, Some(&Actor::Task("task".into())), "exec", &work, &work, false);
         let verified = verify_bash_changes(parsed, &[], &fallback(root));
         let rows: Vec<(&str, &str)> = verified
             .files
@@ -1225,6 +1267,7 @@ mod tests {
 
     fn settled_execution(id: &str, root: &Path) -> Execution {
         Execution {
+            merger_target: None,
             id: id.into(),
             node: "task".into(),
             revision: 1,
@@ -1302,6 +1345,7 @@ mod tests {
         let temp = repo();
         let root = temp.path();
         let broken = VerifyTarget {
+            owner: Some(Actor::Task("task".into())),
             execution_id: "exec".into(),
             root: root.to_path_buf(),
             before: "0123456789abcdef0123456789abcdef01234567".into(),
@@ -1353,6 +1397,7 @@ mod tests {
             )
         };
         let settled = VerifyTarget {
+            owner: Some(Actor::Task("task".into())),
             execution_id: "exec".into(),
             root: root.to_path_buf(),
             before: before.clone(),
@@ -1365,6 +1410,7 @@ mod tests {
             [("src/tracked.css".into(), "modified".into(), 1, 0)]
         );
         let running = VerifyTarget {
+            owner: Some(Actor::Task("task".into())),
             execution_id: "exec".into(),
             root: root.to_path_buf(),
             before,
@@ -1399,7 +1445,7 @@ mod tests {
         crate::file_changes::update_from_log_text(
             run,
             "exec",
-            "task",
+            Some(&Actor::Task("task".into())),
             &work,
             &work,
             &bash_lines("t1", &command, 0),

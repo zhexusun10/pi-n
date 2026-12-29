@@ -40,7 +40,7 @@ pub(super) fn planner_system_prompt(prompt: &str, post_task_review: bool) -> Res
 }
 
 pub(super) fn planner_rework_note(snapshot: &Snapshot) -> &'static str {
-    if snapshot.config.as_ref().is_some_and(|config| config.isolated_workspaces_enabled) {
+    if snapshot.mode.compile_view().config.as_ref().is_some_and(|config| config.isolated_workspaces_enabled) {
         PLANNER_REWORK_NOTE
     } else {
         SHARED_REWORK_NOTE

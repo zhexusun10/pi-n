@@ -1,4 +1,5 @@
 import { useCallback, useMemo, useRef } from "react";
+import { canDispatchFrom, currentObservation, runCapabilities } from "../../lib/runCapabilities";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { deduceRouteType } from "../../services/executionRoute";
 import type { graphApi } from "../../services/backend/graph";
@@ -15,7 +16,7 @@ interface GraphInputs extends Pick<RunContext, "config" | "snapshots" | "index">
   dialog: GraphDialog | null;
   ports: Parameters<typeof createGraphExecutor>[0];
   setError: RunForeground["setError"];
-  commands: Pick<typeof graphApi, "saveGraph" | "updateUnstartedNodeTask" | "addManualNode">;
+  commands: Pick<typeof graphApi, "saveGraph" | "updateUnstartedNodeTask" | "addManualNode" | "previewManualNode">;
   setModal: (modal: "approval" | null) => void;
 }
 
@@ -123,13 +124,25 @@ export function useGraphActions(state: Snapshot,
       send: () => commands.updateUnstartedNodeTask(runId, node, oldTask, task, branchSequence) });
   };
 
+  const previewManualNode = useCallback(async (request: ManualNodeRequest, signal: AbortSignal) => {
+    const eligible = () => {
+      const view = snapshots.getView();
+      return !signal.aborted && current(owner) && owner.addManualNode && view.planType === "graph" &&
+        runCapabilities(view)?.addManualNode.allowed && canDispatchFrom(owner.source, view, foregroundGeneration.current) &&
+        currentObservation(view, snapshots.latest(owner.runId));
+    };
+    if (!owner.source || !eligible()) return;
+    const preview = await commands.previewManualNode(owner.runId, owner.source.version, request, signal);
+    if (eligible()) return preview;
+  }, [owner, commands, current, foregroundGeneration, snapshots]);
+
   const addManualNode = useCallback(async (runId: string, request: ManualNodeRequest) => {
     if (!runId || owner.runId !== runId) return false;
     return dispatch({ owner, action: "add_manual_node", send: () => commands.addManualNode(runId, request) });
   }, [owner, commands, dispatch]);
 
   return {
-    openApproval, save, control, addManualNode,
+    openApproval, save, control, previewManualNode, addManualNode,
     updateUnstartedNodeTask,
   };
 }

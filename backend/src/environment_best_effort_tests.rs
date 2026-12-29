@@ -49,7 +49,7 @@ fn store(runtime: &Runtime) -> Environments {
         &runtime.state.run_id,
         runtime
             .state
-            .config
+            .mode.compile_view().config
             .as_ref()
             .unwrap()
             .environment
@@ -101,7 +101,7 @@ fn run_created_at_with(
                 Path::new(&job.execution.worktree),
                 Some(&state),
                 Some(Path::new(
-                    &runtime.state.config.as_ref().unwrap().repository,
+                    &runtime.state.mode.compile_view().config.as_ref().unwrap().repository,
                 )),
                 &job.execution.id,
                 &launch,
@@ -114,7 +114,7 @@ fn run_created_at_with(
                 state.join(prefix)
             };
             assert!(!venv.exists(), "unportable input must not be copied");
-            let bootstrap = runtime.state.config.as_ref().unwrap()
+            let bootstrap = runtime.state.mode.compile_view().config.as_ref().unwrap()
                 .environment.as_ref().unwrap().launch.entry.clone();
             let code = crate::environment_discovery::tool(vec![
                 context.to_string_lossy().into(),
@@ -194,7 +194,7 @@ fn publish(runtime: &mut Runtime, source: &Path) -> ResultDescriptor {
     assert!(runtime.jobs().unwrap().is_empty());
     let Some(publication) = runtime
         .state
-        .publication
+        .mode.compile_view().publication
         .clone()
         .filter(|p| p.status == "publishing")
     else {
@@ -572,7 +572,7 @@ fn unavailable_result_descriptor_does_not_block_code_publication() {
     run_created(&mut runtime, &job, ".venv");
     assert!(runtime.jobs().unwrap().is_empty());
     fs::remove_file(state_of(&runtime, &job.execution.worktree).join(".venv/marker")).unwrap();
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     let head = crate::graph_merge::merge_graph_scoped(
         &source,
         &publication.heads,
@@ -585,7 +585,7 @@ fn unavailable_result_descriptor_does_not_block_code_publication() {
         .unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
-    assert!(runtime.state.published.result.is_none());
+    assert!(runtime.state.mode.compile_view().published.result.is_none());
     assert!(runtime.result_descriptor().is_err());
 }
 
@@ -641,7 +641,7 @@ fn best_effort_bound_fanout_is_parallel_and_custom_prefixes_never_enter_git() {
     let descriptor = publish(&mut runtime, &source);
     assert_eq!(descriptor.schema, 1);
     assert_eq!(descriptor.default_entry.as_deref(), Some("D"));
-    assert!(runtime.state.mergers.is_empty());
+    assert!(runtime.state.mode.compile_view().mergers.is_empty());
     assert_eq!(
         runtime.state.executions[0].result.as_ref(),
         Some(&historical)
@@ -768,7 +768,7 @@ if(name!=='A') {
             "next",
             &[("C".into(), latest.clone())],
             &a.execution.worktree,
-            runtime.state.environment_baseline.as_ref().unwrap(),
+            runtime.state.mode.compile_view().environment_baseline.as_ref().unwrap(),
             Some(&elsewhere),
         )
         .unwrap();
@@ -798,7 +798,7 @@ fn best_effort_independent_terminal_environments_publish_and_launch_named_entrie
     for entry in &descriptor.entries {
         assert_eq!(
             entry.result.code_ref,
-            runtime.state.published.head.clone().unwrap()
+            runtime.state.mode.compile_view().published.head.clone().unwrap()
         );
         assert!(Path::new(&entry.workspace).join("reports/A.txt").is_file());
         assert!(Path::new(&entry.workspace).join("reports/B.txt").is_file());
@@ -808,7 +808,7 @@ fn best_effort_independent_terminal_environments_publish_and_launch_named_entrie
         );
     }
     assert!(runtime.start_result(&[]).err().unwrap().contains("entryId"));
-    assert!(runtime.state.published.execution.is_none());
+    assert!(runtime.state.mode.compile_view().published.execution.is_none());
     assert!(descriptor.for_entry(Some("unknown")).is_err());
     let args = vec!["-c".into(), "import os,pathlib; print(pathlib.Path(os.environ['GTEST_STATE'],'.venv/marker').read_text())".into()];
     let (job, control) = runtime.start_result_entry(&args, Some("B")).unwrap();
@@ -820,7 +820,7 @@ fn best_effort_independent_terminal_environments_publish_and_launch_named_entrie
     assert_eq!(
         runtime
             .state
-            .published.result
+            .mode.compile_view().published.result
             .as_ref()
             .unwrap()
             .entries
@@ -829,7 +829,7 @@ fn best_effort_independent_terminal_environments_publish_and_launch_named_entrie
     );
     let republished = publish(&mut runtime, &source);
     assert_eq!(republished.entries.len(), 2);
-    assert!(runtime.state.mergers.is_empty());
+    assert!(runtime.state.mode.compile_view().mergers.is_empty());
 }
 
 #[test]
@@ -1394,7 +1394,7 @@ fn best_effort_home_changes_do_not_require_environment_agreement_or_a_default_ch
     );
     assert_eq!(descriptor.default_entry.as_deref(), Some("A"));
     assert!(descriptor.for_entry(None).is_ok());
-    assert!(runtime.state.mergers.is_empty());
+    assert!(runtime.state.mode.compile_view().mergers.is_empty());
 }
 
 #[test]
@@ -1468,7 +1468,7 @@ fn best_effort_failed_entry_cannot_switch_to_another_terminal_on_retry() {
     drop(control);
     let generation = runtime
         .state
-        .published.execution
+        .mode.compile_view().published.execution
         .as_ref()
         .unwrap()
         .input
@@ -1482,7 +1482,7 @@ fn best_effort_failed_entry_cannot_switch_to_another_terminal_on_retry() {
     assert_eq!(
         runtime
             .state
-            .published.execution
+            .mode.compile_view().published.execution
             .as_ref()
             .unwrap()
             .input
@@ -1534,7 +1534,7 @@ fn best_effort_project_requirement_declarations_do_not_block_native_input_or_bin
 #[test]
 fn best_effort_serialized_roots_keep_independent_terminal_slots() {
     let (_temp, source, mut runtime) = setup(graph(&["A", "B"], &[]), automatic(), "");
-    runtime.state.config.as_mut().unwrap().max_parallel = 1;
+    runtime.state.mode.compile_mut().config.as_mut().unwrap().max_parallel = 1;
     let a = runtime.jobs().unwrap().remove(0);
     run_created(&mut runtime, &a, ".venv");
     let b = runtime.jobs().unwrap().remove(0);
@@ -1552,7 +1552,7 @@ fn independent_unpublished_paths_keep_their_business_environments() {
         graph(&["A", "B", "C", "D"], &[("A", "C", false), ("B", "D", false)]), automatic(),
         "const state=process.env.GTEST_STATE; if(name==='C' && (!fs.existsSync(state+'/business-env') || fs.existsSync(state+'/.venv'))) throw Error('Runtime lost A environment or borrowed B environment');",
     );
-    runtime.state.config.as_mut().unwrap().max_parallel = 1;
+    runtime.state.mode.compile_mut().config.as_mut().unwrap().max_parallel = 1;
     let a = runtime.jobs().unwrap().remove(0);
     run_created(&mut runtime, &a, "business-env");
     let b = runtime.jobs().unwrap().remove(0);

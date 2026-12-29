@@ -172,7 +172,7 @@ fn rooted_returning_native_selector_recovers_w_and_s_without_live_prefixes() {
         // Successful result execution advances the current view; finish the
         // existing publication cycle before starting another result run.
         assert!(runtime.jobs().unwrap().is_empty());
-        if runtime.state.publication.is_some() {
+        if runtime.state.mode.compile_view().publication.is_some() {
             publish(&mut runtime, &source);
         }
         assert_eq!(runtime.state.phase, "completed");

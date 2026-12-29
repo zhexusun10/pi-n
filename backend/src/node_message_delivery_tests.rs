@@ -316,7 +316,7 @@ fn node_message_delivery_followup_retries_keep_identity_before_and_after_dispatc
             runtime
                 .emit(EventKind::Finished {
                     execution_id: first.id,
-                    head: runtime.state.base.clone(),
+                    head: runtime.state.mode.compile_view().base.clone(),
                     output: String::new(),
                     output_bytes: 0,
                     metrics: None,
@@ -325,7 +325,7 @@ fn node_message_delivery_followup_retries_keep_identity_before_and_after_dispatc
             if outcome == "published" {
                 runtime
                     .emit(EventKind::PublicationCompleted {
-                        head: runtime.state.base.clone(),
+                        head: runtime.state.mode.compile_view().base.clone(),
                     })
                     .unwrap();
             }
@@ -652,7 +652,10 @@ mod live_input {
             "id":Uuid::new_v4(), "node":"merger", "sessionId":"session", "revision":1, "attempt":1,
             "worktree":temp.path(), "before":"", "status":"running", "startedAt":1,
         })).unwrap();
-        let merger = Execution { id: Uuid::new_v4().to_string(), ..task.clone() };
+        let merger = Execution {
+            id: Uuid::new_v4().to_string(), merger_target: Some(crate::model::MergerTarget::Publication),
+            ..task.clone()
+        };
         rt.emit_outputs(vec![
             EventKind::Created {
                 goal: "test".into(),
@@ -913,7 +916,7 @@ for line in sys.stdin:
                 instruction: "/literal".into(), images: None,
                 request_id: a["requestId"].as_str().unwrap().into(),
             }).unwrap();
-            rt.state.mergers[0].id.clone()
+            rt.state.mode.compile_view().mergers[0].id.clone()
         };
         let b = replace(&service, task);
         let run = a["runId"].as_str().unwrap();
@@ -958,7 +961,7 @@ for line in sys.stdin:
         {
             let mut rt = service.runtime.lock().unwrap();
             rt.state.superseded_execution_ids.clear();
-            rt.state.mergers[0].id = b;
+            rt.state.mode.compile_mut().mergers[0].id = b;
         }
         assert_eq!(post(target).unwrap_err().code, ErrorCode::Conflict);
         {

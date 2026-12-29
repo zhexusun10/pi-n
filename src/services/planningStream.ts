@@ -5,7 +5,7 @@ import type { PlanStreamEvent, PlanningSummary, Snapshot, WireSnapshot } from ".
 import type { postPlanningStream } from "./planningTransport";
 import { CompletedWithoutResultError, RunNotFoundError } from "./apiErrors";
 import { PlanningRequestError } from "./planningErrors";
-import { checkSnapshotOrder, validateRunSnapshot, wireId } from "./snapshotDelta";
+import { checkSnapshotOrder, decodeGraphPreview, validateRunSnapshot, wireId } from "./snapshotDelta";
 
 type Failure = { runId?: string; planningId?: string; summary?: PlanningSummary; error?: string; errorInfo?: { message?: string } };
 
@@ -84,7 +84,7 @@ export function createPlanningStream(
             if (data?.planType !== "graph") throw new Error("Invalid Planner route");
             onEvent({ type: "route_decision", planType: "graph" });
             break;
-          case "graph_preview": onEvent({ type: "graph_preview", graph: data.graph }); break;
+          case "graph_preview": onEvent(decodeGraphPreview(data)); break;
           case "planner": onEvent({ type: "planner", raw: data.raw, event: data.event }); break;
           case "error": fail(data ?? {}); break;
         }

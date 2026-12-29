@@ -7,7 +7,7 @@ fn complete_first(runtime: &mut Runtime) -> Execution {
     runtime
         .emit(EventKind::Finished {
             execution_id: first.id.clone(),
-            head: runtime.state.base.clone(),
+            head: runtime.state.mode.compile_view().base.clone(),
             output: String::new(),
             output_bytes: 0,
             metrics: None,
@@ -132,7 +132,7 @@ fn node_message_queue_unstarted_waits_for_dependencies_and_survives_restart() {
     runtime
         .finish(
             &parent.execution,
-            Ok((runtime.state.base.clone(), "done".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "done".into())),
         )
         .unwrap();
     let child = runtime.jobs().unwrap().remove(0);
@@ -209,7 +209,7 @@ fn node_input_recovery_private_followup_keeps_real_session_anchor_and_pending_in
         let first = complete_first(&mut runtime);
         runtime
             .emit(EventKind::PublicationCompleted {
-                head: runtime.state.base.clone(),
+                head: runtime.state.mode.compile_view().base.clone(),
             })
             .unwrap();
         runtime
@@ -756,8 +756,8 @@ fn graph_opening_edit_cannot_replace_a_task_with_only_images() {
         if route == "graph" {
             assert!(edit.is_err(), "Graph tasks must remain compilable");
             assert_eq!(runtime.state.event_cursor(), before);
-            assert_eq!(runtime.state.graph.nodes[0].task, first.task);
-            assert!(runtime.state.plan.is_some());
+            assert_eq!(runtime.state.mode.compile_view().graph.nodes[0].task, first.task);
+            assert!(runtime.state.mode.compile_view().plan.is_some());
         } else {
             edit.unwrap();
             assert_direct_slot(&runtime.state, "");
@@ -781,10 +781,10 @@ fn graph_opening_edit_refreshes_plan_on_commit_and_replay() {
     runtime.edit_node_message("task", &first.execution.id, &first.task, task, None).unwrap();
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
     for state in [&runtime.state, &replay] {
-        assert_eq!(state.graph.nodes[0].task, task);
-        let expected = compile(&state.graph, true).unwrap();
+        assert_eq!(state.mode.compile_view().graph.nodes[0].task, task);
+        let expected = compile(&state.mode.compile_view().graph, true).unwrap();
         assert!(expected.warnings.iter().any(|warning| warning.starts_with("W302")));
-        assert_eq!(state.plan.as_ref().unwrap().warnings, expected.warnings);
+        assert_eq!(state.mode.compile_view().plan.as_ref().unwrap().warnings, expected.warnings);
     }
     assert_eq!(runtime.jobs().unwrap().remove(0).task, task);
 }
@@ -1005,7 +1005,7 @@ fn node_message_queue_survives_checkpoint_restart_and_claims_exactly_once() {
     runtime
         .finish(
             &job.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
         )
         .unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
@@ -1080,10 +1080,10 @@ fn node_message_queue_waits_for_capacity_without_cross_node_claims() {
     runtime
         .finish(
             &task.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
         )
         .unwrap();
-    runtime.state.config.as_mut().unwrap().max_parallel = 1;
+    runtime.state.mode.compile_mut().config.as_mut().unwrap().max_parallel = 1;
     runtime.intervene("task", "first waiting turn").unwrap();
     runtime.intervene("task", "second waiting turn").unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
@@ -1092,7 +1092,7 @@ fn node_message_queue_waits_for_capacity_without_cross_node_claims() {
     runtime
         .finish(
             &other.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
         )
         .unwrap();
     let next = runtime.jobs().unwrap().remove(0);

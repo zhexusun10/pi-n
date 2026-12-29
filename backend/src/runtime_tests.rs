@@ -134,9 +134,9 @@ fn register_workspace_cleanup(temp: &TempDir, runtime: &Runtime) {
 // model fields and the project come from a Direct conversation.
 fn model_settings_request(state: &Snapshot) -> Config {
     if !state.is_direct() {
-        return state.config.clone().unwrap();
+        return state.mode.compile_view().config.clone().unwrap();
     }
-    assert!(state.config.is_none());
+    assert!(state.mode.compile_view().config.is_none());
     let profile = state.execution_config().unwrap();
     assert!(profile.environment.is_none());
     assert!(profile.role_models.keys().all(|name| name == "nodeAgent"));
@@ -152,8 +152,8 @@ fn model_settings_request(state: &Snapshot) -> Config {
 fn assert_direct_slot(state: &Snapshot, text: &str) {
     assert!(state.is_direct() && state.execution_admitted());
     assert_eq!(state.original_goal, text);
-    assert_eq!(state.graph, Graph::default());
-    assert!(state.plan.is_none() && state.config.is_none());
+    assert_eq!(state.mode.compile_view().graph, Graph::default());
+    assert!(state.mode.compile_view().plan.is_none() && state.mode.compile_view().config.is_none());
     assert!(state.direct_config().is_some());
     assert_eq!(state.nodes.len(), 1);
     assert!(state.nodes.contains_key("task"));
@@ -429,7 +429,7 @@ fn publish_single_node_in(git: bool) -> (TempDir, PathBuf, Runtime, String) {
     prepare_edit_job(&mut runtime, &mut job);
     finish_prepared_turn(&mut runtime, &job, "v1");
     assert!(runtime.jobs().unwrap().is_empty());
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     let published =
         crate::graph_merge::merge_graph(&source, &publication.heads, || Err("conflict".into()))
             .unwrap();

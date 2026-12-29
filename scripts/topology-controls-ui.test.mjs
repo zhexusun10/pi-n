@@ -1,3 +1,4 @@
+import { fixtureGraphView } from "./fixtures/graph-view.ts";
 import { homeFixture, planningActivity, runFixture, workerActivity } from "./fixtures/run-snapshot.ts";
 import { routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
@@ -15,14 +16,18 @@ for (const wireStatus of ["completed"]) {
 
     const statuses = { waiting: "Waiting", running: "Running", paused: "Paused", blocked: "Blocked", failed: "Failed", dirty: "Dirty" };
     const names = ["task", ...Object.keys(statuses)];
-    const merger = (id, node, status) => ({ id, node, status, revision: 1, attempt: 1, sessionId: id,
+    const merger = (id, node, status, mergerTarget) => ({ id, node, status, mergerTarget, revision: 1, attempt: 1, sessionId: id,
       worktree: config.repository, before: "", after: null, output: "", startedAt: 1, completedAt: 2 });
     const snapshot = { ...empty, ...runFixture(`status-${wireStatus}`, 1, { active: true, live: true, activity: ["nodeRunning"] }), config, planType: "graph", approved: true, phase: "needs_attention",
       originalGoal: "Show authoritative node statuses", graph: { nodes: names.map(name => ({ id: name, task: `Task ${name}` })), edges: [] },
       nodes: Object.fromEntries(names.map(name => [name, {
         status: name === "task" ? wireStatus : name, revision: 1, head: null, instruction: "", error: name === "failed" ? "Mock failure" : null,
       }])),
-      mergers: [merger("node-merger", "merge:blocked", "failed"), merger("publication-merger", "merger", "completed")] };
+      mergers: [merger("node-merger", "merge:blocked", "failed", { kind: "node", value: "blocked" }),
+        merger("publication-merger", "merger", "completed", { kind: "publication" })] };
+    snapshot.workbench.graphView = fixtureGraphView(snapshot.graph, {
+      publication: { producers: ["task"], consumers: [], handoff: false },
+    });
     const info = { path: config.repository, name: "Status labels", branch: "main", head: "", clean: true };
     const errors = [];
     const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
@@ -246,6 +251,10 @@ test("newer polls preserve graph editing, node creation and approval acknowledge
       switch (command) {
         case "bootstrap": result = { config, snapshot: empty, runs: [runId], conversations: fixtureSummaries([state]),
           repositoryInfo: { path: config.repository, name: "Project", branch: "main", head: "", clean: true }, dataPath: "/mock" }; break;
+        case "preview_manual_node":
+          assert.equal(body.eventCursor, state.eventCursor);
+          result = { runId, eventCursor: state.eventCursor, invalidFeedback: false, completed: [] };
+          break;
         case "get_file_changes": result = fixtureFileChanges(body); break;
         case "extension_command": result = { instance: "standalone", commands: [] }; break;
         case "load_run": case "history": case "snapshot": result = state; break;

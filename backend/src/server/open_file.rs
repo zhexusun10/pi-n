@@ -1,5 +1,5 @@
 use super::{argument, ApiError, ApiResult, Service};
-use crate::model::Snapshot;
+use crate::model::{Actor, Snapshot};
 use std::{
     collections::BTreeSet,
     fs,
@@ -14,6 +14,7 @@ const FILE_MISSING: &str = "文件或许已不在当前的工作区或仓库中�
 #[derive(Clone)]
 struct OpenFileExecution {
     id: String,
+    owner: Actor,
     worktree: PathBuf,
     started_at: u64,
     superseded: bool,
@@ -30,29 +31,32 @@ pub(super) struct OpenFileContext {
 }
 
 pub(super) fn open_file_context(state: &Snapshot) -> OpenFileContext {
+    let graph = state.mode.compile();
     OpenFileContext {
         repository: state.repository().map(PathBuf::from).unwrap_or_default(),
-        planning_worktree: state
-            .planning
-            .as_ref()
+        planning_worktree: graph
+            .and_then(|graph| graph.planning.as_ref())
             .and_then(|planning| planning.worktree.as_ref())
             .map(PathBuf::from),
-        published: state
-            .publication
-            .as_ref()
+        published: graph
+            .and_then(|graph| graph.publication.as_ref())
             .is_some_and(|publication| publication.status == "completed"),
-        executions: state
-            .executions
-            .iter()
-            .chain(state.mergers.iter())
+        executions: state.attempts()
             .map(|execution| OpenFileExecution {
                 id: execution.id.clone(),
+                owner: execution.actor(),
                 worktree: PathBuf::from(&execution.worktree),
                 started_at: execution.started_at,
                 superseded: state.superseded_execution_ids.contains(&execution.id),
             })
             .collect(),
     }
+}
+
+/// A missing filter means a Run-wide view. Explicit file owners restrict
+/// private workspace and transcript access, including every fallback.
+pub(super) fn owner_selected(owners: &[Actor], actor: &Actor) -> bool {
+    owners.is_empty() || owners.contains(actor)
 }
 
 /// Roots are tried in priority order. A node view passes its attempt IDs so a
@@ -63,7 +67,7 @@ pub(super) fn open_file_context(state: &Snapshot) -> OpenFileContext {
 pub(super) fn open_file_roots(
     context: &OpenFileContext,
     execution_ids: Option<&[String]>,
-    nodes: &[String],
+    owners: &[Actor],
 ) -> ApiResult<Vec<PathBuf>> {
     let mut roots = Vec::new();
     let mut seen = BTreeSet::new();
@@ -84,7 +88,7 @@ pub(super) fn open_file_roots(
             if let Some(execution) = context
                 .executions
                 .iter()
-                .find(|execution| &execution.id == id)
+                .find(|execution| &execution.id == id && owner_selected(owners, &execution.owner))
             {
                 found = true;
                 push(&execution.worktree);
@@ -97,28 +101,21 @@ pub(super) fn open_file_roots(
         return Ok(roots);
     }
 
-    // Planner writes can live in a separate planning workspace. Only
-    // prefer it when the Planner is the sole owner of the path; otherwise an
-    // execution may already contain a newer inherited version.
-    let planner_only = !nodes.is_empty() && nodes.iter().all(|node| node == "planner");
     if context.published {
         push(&context.repository);
     }
-    if planner_only {
-        if let Some(worktree) = context.planning_worktree.as_deref() {
-            push(worktree);
-        }
-    }
+    // A Planner-only selection has no execution owner. For mixed changes the
+    // latest task or Merger can already contain the inherited Planner edit.
     let mut active: Vec<_> = context
         .executions
         .iter()
-        .filter(|execution| !execution.superseded)
+        .filter(|execution| !execution.superseded && owner_selected(owners, &execution.owner))
         .collect();
     active.sort_by_key(|execution| execution.started_at);
     for execution in active.iter().rev() {
         push(&execution.worktree);
     }
-    if !planner_only {
+    if owner_selected(owners, &Actor::Planner) {
         if let Some(worktree) = context.planning_worktree.as_deref() {
             push(worktree);
         }
@@ -167,7 +164,8 @@ pub(super) fn preview_roots(
         open_file_context(&runtime.state)
     };
     let scope = execution_id.map(|id| vec![id]);
-    open_file_roots(&context, scope.as_deref(), &["planner".into()])
+    let owners: &[Actor] = if scope.is_some() { &[] } else { &[Actor::Planner] };
+    open_file_roots(&context, scope.as_deref(), owners)
 }
 
 pub(super) fn open_regular_file_limited(
@@ -411,10 +409,10 @@ pub(super) fn open_workspace_file(
         return Err("Specify executionId or executionIds, not both".into());
     }
     let scope = execution_ids.or_else(|| execution_id.map(|id| vec![id]));
-    let nodes: Vec<String> = body
-        .get("nodes")
+    let owners: Vec<Actor> = body
+        .get("owners")
         .filter(|value| !value.is_null())
-        .map(|_| argument(body, "nodes"))
+        .map(|_| argument(body, "owners"))
         .transpose()?
         .unwrap_or_default();
 
@@ -425,7 +423,7 @@ pub(super) fn open_workspace_file(
         }
         open_file_context(&runtime.state)
     };
-    let roots = open_file_roots(&context, scope.as_deref(), &nodes)?;
+    let roots = open_file_roots(&context, scope.as_deref(), &owners)?;
     launch_file(&resolve_open_file_target(&roots, &path)?)
 }
 

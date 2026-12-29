@@ -385,19 +385,21 @@ const RunTitle = React.memo(function RunTitle({ id, text, working }: { id: strin
   </span>;
 });
 
-// A pin replaces the pulse in place. Hook targets keep the clock alongside either one.
-const RunStatus = React.memo(function RunStatus({ pinColor, working, hookTarget, reduceMotion }: {
+type RunLight = "working" | "unread" | undefined;
+
+// The light borrows the pin's color and slot. Only a read, idle pin shows the icon.
+const RunStatus = React.memo(function RunStatus({ pinColor, light, hookTarget, reduceMotion }: {
   pinColor?: PinDotColor;
-  working: boolean;
+  light: RunLight;
   hookTarget: boolean;
   reduceMotion: boolean;
 }) {
-  const showDot = !!pinColor || working;
+  const showMarker = !!pinColor || !!light;
   const slideClock = hookTarget && !reduceMotion;
   const pinTransition = { duration: pinColor && !reduceMotion ? 0.2 : 0, ease: CARD_EASE };
   const dot = (
     <AnimatePresence initial={false}>
-      {showDot && (
+      {showMarker && (
         <motion.span
           key="run-dot"
           className="run-dot-slot"
@@ -407,19 +409,23 @@ const RunStatus = React.memo(function RunStatus({ pinColor, working, hookTarget,
           exit={{ opacity: 0, scale: 0, transition: hookTarget ? { duration: 0 } : pinTransition }}
           transition={slideClock ? { duration: 0.16, delay: 0.05, ease: CARD_EASE } : pinTransition}
         >
-          <span
-            className={pinColor
-              ? `run-dot run-pin-dot is-color-${pinColor}${working ? " is-working" : ""}`
-              : "run-dot running-pulse"}
-            data-pin-color={pinColor}
-          />
+          {light ? (
+            <span
+              className={pinColor
+                ? `run-dot run-pin-dot is-color-${pinColor} is-${light}`
+                : light === "working" ? "run-dot running-pulse" : "run-dot is-unread"}
+              data-pin-color={pinColor}
+            />
+          ) : (
+            <Pin className={`run-pin-icon is-color-${pinColor}`} data-pin-color={pinColor} size={12} />
+          )}
         </motion.span>
       )}
     </AnimatePresence>
   );
   if (!hookTarget) return dot;
   return (
-    <span className={`run-hook-status${showDot ? " has-dot" : ""}`}>
+    <span className={`run-hook-status${showMarker ? " has-dot" : ""}`}>
       <svg width="15" height="15" viewBox="0 0 14 14" fill="none" stroke="currentColor"
         strokeLinecap="round" strokeLinejoin="round" role="img" aria-label={t("由 Ambient Hook 触发")}>
         <circle cx="7" cy="7" r="6" />
@@ -441,6 +447,7 @@ const RunItem: React.FC<{
   reduceMotion: boolean;
   entranceMode: CardEntranceMode;
   pinColor?: PinDotColor;
+  light: RunLight;
   className?: string;
   onClick: () => void;
   onPointerDown: (event: React.PointerEvent<HTMLButtonElement>) => void;
@@ -454,7 +461,7 @@ const RunItem: React.FC<{
   previewEnabled: boolean;
   provisionalPrompt?: string;
   children: React.ReactNode;
-}> = ({ runId, index, reduceMotion, entranceMode, pinColor, className = "", onClick, onPointerDown, onContextMenu, selected, checked, canOpenMenu, disabled, busy, menuOpen, previewEnabled, provisionalPrompt, children }) => {
+}> = ({ runId, index, reduceMotion, entranceMode, pinColor, light, className = "", onClick, onPointerDown, onContextMenu, selected, checked, canOpenMenu, disabled, busy, menuOpen, previewEnabled, provisionalPrompt, children }) => {
   const ref = React.useRef<HTMLButtonElement | null>(null);
   const isPresent = useIsPresent();
   const { preview, trigger } = useSidebarPreview(previewEnabled && isPresent, onPointerDown);
@@ -465,6 +472,7 @@ const RunItem: React.FC<{
         ref={ref}
         type="button"
         aria-current={selected ? "true" : undefined}
+        aria-description={light === "working" ? t("工作中") : light === "unread" ? t("未读") : undefined}
         disabled={disabled}
         aria-pressed={checked}
         aria-busy={busy}
@@ -1119,7 +1127,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       else entranceMode = "stagger";
     }
     const indicator = runIndicators[id];
-    const isThisRunActive = Boolean(indicator?.working && !indicator.waitingForBash);
+    const light: RunLight = indicator?.working && !indicator.waitingForBash ? "working"
+      : indicator?.unread ? "unread" : undefined;
     const pinColor = !showArchivedRuns ? pinnedRuns[id] : undefined;
     const canOpenMenu = !selection || (!showArchivedRuns && selection.has(id));
     const isChosen = (loadingRunId ?? currentRunId) === id;
@@ -1135,6 +1144,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
         reduceMotion={reduceMotion}
         entranceMode={entranceMode}
         pinColor={pinColor}
+        light={light}
         className={`${!selection && isChosen ? "chosen" : ""} ${isLoadingThisRun ? "is-loading" : ""}`}
         checked={selection?.has(id)}
         canOpenMenu={canOpenMenu}
@@ -1161,9 +1171,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           });
         }}
       >
-        <RunStatus pinColor={pinColor} working={isThisRunActive}
+        <RunStatus pinColor={pinColor} light={light}
           hookTarget={!!hookTargets?.has(id)} reduceMotion={reduceMotion} />
-        <RunTitle id={id} text={labelText} working={isThisRunActive} />
+        <RunTitle id={id} text={labelText} working={light === "working"} />
         {selection && (
           <span className="run-selection-mark" aria-hidden="true">{selection.has(id) && <Check size={12} strokeWidth={3} />}</span>
         )}

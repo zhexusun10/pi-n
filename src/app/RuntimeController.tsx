@@ -7,12 +7,10 @@ import { useSnapshotPolling } from "../hooks/useSnapshotPolling";
 import { subscribeDesktopNotificationClicks } from "../services/completionNotifications";
 import { useCompletionNotifications } from "../services/displayPreferences";
 import type { RunSnapshotStore } from "../services/runSnapshotStore";
-import { workspaceKey } from "../services/workspaceConversations";
 
 interface Props {
   snapshots: RunSnapshotStore;
   index: ConversationIndex;
-  repository: string;
   enabled: boolean;
   viewedRunId: string;
   viewedPhase: string;
@@ -24,7 +22,7 @@ interface Props {
 // Both polling lanes and completion tracking survive navigation, workbench
 // loading and modal transitions. No background state is lifted into App.
 export const RuntimeController = memo(function RuntimeController({
-  snapshots, index, repository, enabled, viewedRunId, viewedPhase, viewedHasActiveExecutions,
+  snapshots, index, enabled, viewedRunId, viewedPhase, viewedHasActiveExecutions,
   livePlannerRunId, onOpenNotificationRun,
 }: Props) {
   const completionNotifications = useCompletionNotifications();
@@ -35,8 +33,7 @@ export const RuntimeController = memo(function RuntimeController({
     if (enabled) return subscribeDesktopNotificationClicks(onOpenNotificationRun);
   }, [enabled, onOpenNotificationRun]);
   useRunCompletionNotifications({
-    store: snapshots, activeWorkspaceKey: workspaceKey(repository),
-    completionNotifications, onOpenNotificationRun,
+    store: snapshots, completionNotifications, onOpenNotificationRun,
   });
 
   // Reordering cards should not restart snapshot polling.

@@ -900,20 +900,20 @@ test('every local relative markdown link across tracked documentation resolves t
   assert.deepEqual(broken, [], `Broken relative markdown links:\n${broken.join('\n')}`);
 });
 
-test('Planner feedback-disabled warning suppression stays aligned across Rust RPC and TypeScript extension', () => {
+test('Planner RPC and file edits share Rust patch, compile and advisory policy', () => {
   const rpc = readFileSync(join(root, 'backend/src/server/planner_rpc.rs'), 'utf8');
   const plannerTs = readFileSync(join(root, 'backend/resources/planner.ts'), 'utf8');
+  const edit = readFileSync(join(root, 'backend/src/compiler/edit.rs'), 'utf8');
+  const cli = readFileSync(join(root, 'backend/src/main.rs'), 'utf8');
 
-  const rpcFilter = rpc.match(/\.mutation_warnings[\s\S]*?\.filter\(([\s\S]*?)\)\s*\.map\(/)?.[1];
-  const tsFilter = plannerTs.match(/\.mutationWarnings[\s\S]*?\.filter\(([\s\S]*?)\)\s*\.map\(/)?.[1];
-
-  assert.ok(rpcFilter, 'Expected mutation_warnings filter in backend/src/server/planner_rpc.rs');
-  assert.ok(tsFilter, 'Expected mutationWarnings filter in backend/resources/planner.ts');
-
-  const extractCodes = block => [...new Set([...block.matchAll(/\bW\d{3}\b/g)].map(m => m[0]))].sort();
-  assert.deepEqual(
-    extractCodes(tsFilter),
-    extractCodes(rpcFilter),
-    'Filtered advisory warning codes must match between backend/src/server/planner_rpc.rs and backend/resources/planner.ts',
-  );
+  assert.match(plannerTs, /\["--edit-graph"\]/);
+  assert.match(cli, /"--edit-graph"\s*=>\s*pi_n::compiler::edit_graph_json/);
+  assert.match(edit, /fn edit_graph_json[\s\S]*?request\.prepare\(\)/);
+  assert.match(rpc, /compiler::EditRequest\s*\{[\s\S]*?request\.prepare\(\)/);
+  assert.match(edit, /apply_graph_patch\([\s\S]*?compile_with_context\(/);
+  const policy = edit.match(/\.mutation_warnings[\s\S]*?\.filter\(([\s\S]*?)\)\s*\.map\(/)?.[1];
+  assert.ok(policy, 'Rust must filter mutation warnings for both transports');
+  assert.deepEqual([...policy.matchAll(/\bW\d{3}\b/g)].map(m => m[0]).sort(), ['W302', 'W303']);
+  assert.doesNotMatch(rpc, /\.mutation_warnings|apply_graph_patch\(|compile_with_context\(/);
+  assert.doesNotMatch(plannerTs, /\b(?:duplicateTargets|applyNode|applyEdge|pruneRedundantEdges|dependencyDagOutgoing|shortestDependencyPath|mutationWarnings|W302|W303)\b/);
 });

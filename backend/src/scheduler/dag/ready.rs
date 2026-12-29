@@ -1,6 +1,5 @@
 //! Compile-only dependency, failure propagation and slot ranking.
-use crate::compiler::DependencyIndex;
-use crate::model::{Node, Snapshot, TurnIntent, DEFAULT_MAX_PARALLEL, MAX_GRAPH_NODE_WORKERS};
+use crate::model::{Node, NodePhase, Snapshot, TurnIntent, DEFAULT_MAX_PARALLEL, MAX_GRAPH_NODE_WORKERS};
 use crate::scheduler::feedback;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,14 +15,12 @@ pub(crate) fn decide_pending(
     pending_sources: &[&str],
     parallelism: usize,
 ) -> Decision {
-    let children = DependencyIndex::children(&state.graph);
-    let held = feedback::held_nodes(state, &children, pending_sources);
-    decide(state, &children, &held, parallelism)
+    let held = feedback::held_nodes(state, pending_sources);
+    decide(state, &held, parallelism)
 }
 
 pub(in crate::scheduler) fn decide(
     state: &Snapshot,
-    children: &DependencyIndex<'_>,
     busy: &BTreeSet<String>,
     parallelism: usize,
 ) -> Decision {
@@ -34,22 +31,22 @@ pub(in crate::scheduler) fn decide(
     let running = state
         .nodes
         .values()
-        .filter(|s| s.status == "running")
+        .filter(|s| s.status == NodePhase::Running)
         .count();
     let live = state.occupied_nodes();
-    let inputs = DependencyIndex::parents(&state.graph);
+    let compiled = state.compiled_graph();
     // A post-delivery conversation is not a new evaluation of the graph.
     // Cut its incoming edges for readiness, failure propagation and binding.
     let standalone = |id: &str| state.nodes[id].pending_intent() == TurnIntent::Standalone;
-    let unready = state.unready_graph_inputs(children);
+    let unready = state.unready_graph_inputs();
     // Propagate failures once per edge. Preserve the old graph order within
     // each propagation wave, including a busy feedback node acting as a gate.
     let mut frontier = Vec::new();
     let mut candidates = BTreeMap::new();
-    for (index, node) in state.graph.nodes.iter().enumerate() {
-        match state.nodes[&node.id].status.as_str() {
-            "failed" | "blocked" => frontier.push(node.id.as_str()),
-            "waiting" | "dirty" if !busy.contains(&node.id) => {
+    for (index, node) in compiled.graph().nodes.iter().enumerate() {
+        match state.nodes[&node.id].status {
+            NodePhase::Failed | NodePhase::Blocked => frontier.push(node.id.as_str()),
+            NodePhase::Waiting | NodePhase::Dirty if !busy.contains(&node.id) => {
                 candidates.insert(node.id.as_str(), index);
             }
             _ => {}
@@ -59,7 +56,8 @@ pub(in crate::scheduler) fn decide(
     while !frontier.is_empty() {
         let mut wave = Vec::new();
         for name in frontier.drain(..) {
-            for &child in children.neighbors(name) {
+            for child in compiled.children(name) {
+                let child = child.as_str();
                 if standalone(child) {
                     continue;
                 }
@@ -74,8 +72,8 @@ pub(in crate::scheduler) fn decide(
             frontier.push(child);
         }
     }
-    let mut ready: Vec<_> = state
-        .graph
+    let mut ready: Vec<_> = compiled
+        .graph()
         .nodes
         .iter()
         .filter(|node| {
@@ -87,27 +85,16 @@ pub(in crate::scheduler) fn decide(
         .collect();
     // An invalidated writer still occupies its slot until it drains.
     let occupied = running.max(live.len());
-    if let Some(plan) = &state.plan {
-        let mut ranks = BTreeMap::new();
-        for (rank, layer) in plan.execution_batches.iter().enumerate() {
-            for name in layer {
-                ranks.entry(name).or_insert(rank);
-            }
-        }
-        ready.sort_by_key(|node| ranks.get(&node.id).copied().unwrap_or(usize::MAX));
+    if compiled.plan().is_some() {
+        ready.sort_by_key(|node| compiled.layer(&node.id).unwrap_or(usize::MAX));
     }
     // Only ready nodes need owned inputs after admission starts mutating state.
     let parents = ready
         .iter()
         .filter(|node| !standalone(&node.id))
         .filter_map(|node| {
-            let deps = inputs.neighbors(&node.id);
-            (!deps.is_empty()).then(|| {
-                (
-                    node.id.clone(),
-                    deps.iter().map(|&p| p.to_owned()).collect(),
-                )
-            })
+            let deps = compiled.parents(&node.id);
+            (!deps.is_empty()).then(|| (node.id.clone(), deps.to_vec()))
         })
         .collect();
     Decision {
@@ -127,24 +114,24 @@ pub(in crate::scheduler) fn prioritize(state: &Snapshot, ready: &mut [Node], slo
     if slots == 0 || ready.len() <= slots {
         return;
     }
-    let Some(plan) = &state.plan else { return };
-    let children = DependencyIndex::children(&state.graph);
+    let compiled = state.compiled_graph();
+    let Some(plan) = compiled.plan() else { return };
     let mut lengths = std::collections::HashMap::with_capacity(state.nodes.len());
     for id in plan.execution_batches.iter().rev().flatten() {
-        let remaining = children
-            .neighbors(id)
+        let remaining = compiled
+            .children(id)
             .iter()
-            .filter_map(|child| lengths.get(child).copied())
+            .filter_map(|child| lengths.get(child.as_str()).copied())
             .max()
             .unwrap_or(0);
         lengths.insert(
             id.as_str(),
-            remaining + usize::from(state.nodes[id].status != "completed"),
+            remaining + usize::from(state.nodes[id].status != NodePhase::Completed),
         );
     }
     ready.sort_by_cached_key(|node| {
         (
-            !state.nodes[&node.id].continuation,
+            !state.nodes[&node.id].turn.continuation(),
             std::cmp::Reverse(lengths.get(node.id.as_str()).copied().unwrap_or(0)),
         )
     });
@@ -159,7 +146,7 @@ mod tests {
     fn runtime_pipeline_scheduler_propagates_in_graph_order_without_crossing_feedback() {
         let mut state = Snapshot::default();
         for name in ["a", "d", "c", "b", "free"] {
-            state.graph.nodes.push(Node {
+            state.mode.compile_mut().graph.nodes.push(Node {
                 isolated_workspace: None,
                 id: name.into(),
                 task: name.into(),
@@ -173,27 +160,26 @@ mod tests {
             ("b", "d", false),
             ("a", "free", true),
         ] {
-            state.graph.edges.push(Edge {
+            state.mode.compile_mut().graph.edges.push(Edge {
                 from: from.into(),
                 to: to.into(),
                 feedback,
             });
         }
-        let children = DependencyIndex::children(&state.graph);
-        let plan = decide(&state, &children, &BTreeSet::new(), 2);
+        let plan = decide(&state, &BTreeSet::new(), 2);
         assert_eq!(plan.blocked, ["c", "b", "d"]);
         assert_eq!(plan.ready[0].id, "free");
-        let plan = decide(&state, &children, &BTreeSet::from(["b".into()]), 1);
+        let plan = decide(&state, &BTreeSet::from(["b".into()]), 1);
         assert_eq!(plan.blocked, ["c"]);
         assert_eq!(plan.slots, 1);
         assert_eq!(state.nodes["c"].status, "waiting");
         for node in state.nodes.values_mut() {
-            node.status = "completed".into();
+            node.status = NodePhase::Completed;
         }
-        let plan = decide(&state, &children, &BTreeSet::new(), 2);
+        let plan = decide(&state, &BTreeSet::new(), 2);
         assert!(plan.ready.is_empty() && plan.blocked.is_empty());
         state.nodes.get_mut("d").unwrap().status = "waiting".into();
-        let plan = decide(&state, &children, &BTreeSet::new(), 2);
+        let plan = decide(&state, &BTreeSet::new(), 2);
         assert_eq!(plan.parents.len(), 1);
         assert_eq!(plan.parents["d"], ["b"]);
     }

@@ -33,9 +33,15 @@ fn warm_charge(input: usize) -> TokenUsage {
 fn live_deltas_match_replay_for_resumed_parallel_and_warmed_sessions() {
     let store = Store::open(Path::new(":memory:")).unwrap();
     let mut state = Snapshot {
+        mode: crate::model::CompileState {
+            mergers: vec![Execution {
+                merger_target: Some(crate::model::MergerTarget::Publication),
+                ..attempt("merge", "s", 2)
+            }],
+            ..Default::default()
+        }.into(),
         run_id: "metrics".into(),
         executions: vec![attempt("old", "s", 1), attempt("active", "s", 2)],
-        mergers: vec![attempt("merge", "s", 2)],
         ..Default::default()
     };
     state.warm_usage.insert("s".into(), warm_charge(9));
@@ -48,7 +54,7 @@ fn live_deltas_match_replay_for_resumed_parallel_and_warmed_sessions() {
         ("active", "{\"type\":\"tool_execution_end\",\"toolName\":\"read\",\"isError\":true}\n"),
         ("merge", "{\"type\":\"pi_n_context_usage\",\"tokens\":null}\n"),
     ] {
-        let offset = state.executions.iter().chain(&state.mergers).find(|e| e.id == id).unwrap().output_bytes;
+        let offset = state.executions.iter().chain(&state.mode.compile_view().mergers).find(|e| e.id == id).unwrap().output_bytes;
         logs::apply_output(&store, &mut state, id, text, offset + text.len(), &mut |_| {});
         assert!(state.indexes.metric_context_index.is_some(), "unexpected full fold on {id}");
         assert_eq!(state.run_metrics.as_ref(), Some(&state.compute_run_metrics()));
@@ -139,7 +145,7 @@ fn retention_keeps_covered_and_later_heads_but_releases_only_completed_views() {
     ]).unwrap();
     store.save_checkpoint(&live, false);
     let (state, covered) = store.load_for_retention("graph").unwrap();
-    assert_eq!(state.latest_source_base, live.latest_source_base);
+    assert_eq!(state.mode.compile_view().latest_source_base, live.mode.compile_view().latest_source_base);
     assert!(state.events.is_empty());
     assert_eq!(covered, BTreeSet::from(["base".into(), "prepared".into(), "revision".into(), "published".into()]));
     store.append_batch(&mut live, vec![graph_draft(), EventKind::Approved { base: "next".into() }]).unwrap();

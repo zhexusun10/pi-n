@@ -34,6 +34,7 @@ fn created(repository: &str, direct: Option<&str>, nested: Option<&str>) -> Even
 
 fn execution(id: &str) -> Execution {
     Execution {
+        merger_target: None,
         id: id.into(),
         node: id.into(),
         revision: 1,
@@ -77,7 +78,7 @@ fn planning_duration_bits_survive_event_and_checkpoint_replay() {
     store.append(&mut state, event).unwrap();
     let assert_replay = |run_id: &str| {
         let replay = Store::open(&path).unwrap().load(run_id).unwrap();
-        assert_eq!(replay.planning, Some(summary.clone()));
+        assert_eq!(replay.mode.compile_view().planning, Some(summary.clone()));
     };
     assert_replay(&state.run_id); // Event replay, before the first checkpoint.
     store
@@ -622,8 +623,8 @@ fn runtime_completion_tail_and_feedback_roll_back_and_retry_together() {
             stream
         );
         let replayed = runtime.store.load("run").unwrap();
-        assert_eq!(replayed.nodes["completed"].status, "running");
-        assert!(replayed.feedback.pending.is_empty());
+        assert_eq!(replayed.nodes["completed"].status.as_str(), "running");
+        assert!(replayed.mode.compile_view().feedback.pending.is_empty());
         assert_eq!(
             db.query_row(
                 "SELECT COUNT(*) FROM events WHERE kind='finished' AND execution_id='completed'",
@@ -655,7 +656,7 @@ fn runtime_completion_tail_and_feedback_roll_back_and_retry_together() {
             page.content, expected,
             "failed completion must not duplicate the tail"
         );
-        let pending = &runtime.state.feedback.pending[0];
+        let pending = &runtime.state.mode.compile_view().feedback.pending[0];
         assert_eq!(
             pending.output_offset,
             stream.len() + retry_prefix.len() + "\n── Final response ──\n".len()
@@ -693,8 +694,8 @@ fn runtime_completion_tail_and_feedback_roll_back_and_retry_together() {
             assert_eq!(restored.metrics, completed.metrics);
             assert!(restored.output.is_empty());
             assert_eq!(
-                serde_json::to_value(&replayed.feedback.pending).unwrap(),
-                serde_json::to_value(&runtime.state.feedback.pending).unwrap()
+                serde_json::to_value(&replayed.mode.compile_view().feedback.pending).unwrap(),
+                serde_json::to_value(&runtime.state.mode.compile_view().feedback.pending).unwrap()
             );
             // PID is observed checkpoint metadata, not a business event.
             if !without_checkpoint {
@@ -973,7 +974,10 @@ fn runtime_merger_failure_and_failed_bytes_survive_reload() {
         .unwrap();
     runtime
         .emit(EventKind::MergerStarted {
-            execution: execution("merge"),
+            execution: Execution {
+                merger_target: Some(MergerTarget::Publication),
+                ..execution("merge")
+            },
         })
         .unwrap();
     runtime
@@ -993,7 +997,7 @@ fn runtime_merger_failure_and_failed_bytes_survive_reload() {
     let loaded = runtime.store.load("run").unwrap();
     assert_eq!(loaded.executions[0].output_bytes, "失败日志𠀁".len());
     assert_eq!(
-        loaded.mergers[0].output_bytes,
+        loaded.mode.compile_view().mergers[0].output_bytes,
         "merge\n\nMerger failed: conflict\n".len()
     );
     assert_eq!(
@@ -1073,6 +1077,7 @@ fn terminal_cache_settlement_matches_single_and_batch_event_commits() {
             exec.worktree = "/repo".into();
             let merger = terminal.starts_with("merger_");
             let started = if merger {
+                exec.merger_target = Some(MergerTarget::Node("completed".into()));
                 EventKind::MergerStarted {
                     execution: exec.clone(),
                 }

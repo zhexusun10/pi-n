@@ -437,11 +437,14 @@ mod tests {
         store.producer = Some(Box::new(Turns(root.path().into())));
         let _inbox = changes::Inbox::register(root.path());
         let mut state = Snapshot {
+            mode: crate::model::CompileState {
+                config: Some(
+                    serde_json::from_value(json!({"repository":"project","model":"test/model"}))
+                        .unwrap(),
+                ),
+                ..Default::default()
+            }.into(),
             run_id: "compile".into(),
-            config: Some(
-                serde_json::from_value(json!({"repository":"project","model":"test/model"}))
-                    .unwrap(),
-            ),
             ..Default::default()
         };
         let active = json!({"repository":"project", "definition":test_definition(json!({
@@ -602,7 +605,7 @@ console.log(JSON.stringify({wake:event.payload.status==='completed',data:{summar
             lifecycle: crate::model::RunState::fixture("completed", true),
             ..Default::default()
         };
-        state.graph.nodes.push(Node {
+        state.mode.compile_mut().graph.nodes.push(Node {
             isolated_workspace: None,
             id: "task".into(),
             task: "test".into(),
@@ -629,7 +632,7 @@ console.log(JSON.stringify({wake:event.payload.status==='completed',data:{summar
         let state = Snapshot {
             run_id: state.run_id,
             lifecycle: crate::model::RunState::direct_fixture("completed"),
-            direct: Some(crate::model::DirectState {
+            mode: crate::model::RunData::Direct(crate::model::DirectState {
                 config: crate::model::DirectConfig { repository: "repo".into(), ..Default::default() },
             }),
             original_goal: "test".into(),

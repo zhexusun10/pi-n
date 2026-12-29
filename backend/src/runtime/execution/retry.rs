@@ -19,7 +19,7 @@ impl Runtime {
         retry_turn: bool,
     ) -> Result<WriterEvidence<'a>, String> {
         let node = &self.state.nodes[&request.node.id];
-        let edit = (retry_turn && node.feedback_continuation.is_none())
+        let edit = (retry_turn && node.turn.feedback_continuation().is_none())
             .then(|| self.retry_edit_writer(previous))
             .flatten();
         let missing = self.node_session_missing(previous);
@@ -75,14 +75,14 @@ impl Runtime {
                 e.node == previous.node && e.session_id != previous.session_id
                     && !self.state.superseded_execution_ids.contains(&e.id)
                     && (e.status == "completed"
-                        || node.feedback_continuation.as_ref().is_some_and(|input| {
+                        || node.turn.feedback_continuation().is_some_and(|input| {
                             input.anchor_execution_id == e.id
                                 && (self.state.indexes.node_turns.observed(&e.id)
                                     || !self.node_session_missing(e))
                         }))
             });
         if opening {
-            return Ok(WriterEvidence::Opening { human: node.human_instruction });
+            return Ok(WriterEvidence::Opening { human: node.turn.human_instruction() });
         }
         // Keep the ordinary strict writer check at the admission boundary.
         Ok(WriterEvidence::Current { turn: Reconciliation::None, edit_seal: None })
@@ -121,7 +121,7 @@ impl Runtime {
     /// another writer's conversation or the transient failed fork itself.
     fn retry_anchor(&self, request: &Request<'_>, node: &NodeState) -> Option<&Execution> {
         let executions = &self.state.executions;
-        let anchor = if let Some(input) = &node.feedback_continuation {
+        let anchor = if let Some(input) = node.turn.feedback_continuation() {
             executions
                 .iter()
                 .find(|e| e.id == input.anchor_execution_id && e.node == request.node.id)
@@ -129,7 +129,7 @@ impl Runtime {
             executions
                 .iter()
                 .find(|e| e.id == input.target_execution_id)
-        } else if node.pending_intent() == TurnIntent::Standalone || node.human_instruction {
+        } else if node.pending_intent() == TurnIntent::Standalone || node.turn.human_instruction() {
             executions.iter().rev().find(|e| {
                 e.node == request.node.id
                     && e.status == "completed"
@@ -139,7 +139,7 @@ impl Runtime {
             None
         };
         anchor.filter(|e| {
-            (e.status == "completed" || node.feedback_continuation.is_some())
+            (e.status == "completed" || node.turn.feedback_continuation().is_some())
                 && !self.state.superseded_execution_ids.contains(&e.id)
                 && !self.node_session_missing(e)
         })

@@ -158,10 +158,12 @@ fn get_merger_prompt_reads_written_disk_prompt_and_falls_back() {
         .lock()
         .unwrap()
         .state
-        .mergers
+        .mode.compile_mut().mergers
         .push(Execution {
+            merger_target: Some(crate::model::MergerTarget::Node("feat_qa".into())),
             id: merger_id.into(),
-            node: "merge:feat_qa".into(),
+            // A misleading display label must not switch this repair to publication.
+            node: "merger".into(),
             revision: 1,
             attempt: 1,
             session_id: merger_id.into(),
@@ -184,7 +186,7 @@ fn get_merger_prompt_reads_written_disk_prompt_and_falls_back() {
         .lock()
         .unwrap()
         .state
-        .graph
+        .mode.compile_mut().graph
         .nodes
         .push(Node {
             isolated_workspace: None,
@@ -224,7 +226,8 @@ fn get_merger_prompt_reads_written_disk_prompt_and_falls_back() {
     // Final publication receives the goal and accepted user requests.
     {
         let mut runtime = service.runtime.lock().unwrap();
-        runtime.state.mergers[0].node = "merger".into();
+        // Same display label and execution ID, different typed objective.
+        runtime.state.mode.compile_mut().mergers[0].merger_target = Some(crate::model::MergerTarget::Publication);
         runtime.state.original_goal = "Original goal".into();
     }
     let publication = get_merger_prompt(
@@ -241,12 +244,12 @@ fn get_merger_prompt_reads_written_disk_prompt_and_falls_back() {
     // Intermediate source write-back uses the incident node's objective.
     {
         let mut runtime = service.runtime.lock().unwrap();
-        runtime.state.graph.nodes.push(Node {
+        runtime.state.mode.compile_mut().graph.nodes.push(Node {
             isolated_workspace: None,
             id: "upstream".into(),
             task: "Completed upstream implementation".into(),
         });
-        runtime.state.graph.edges.push(Edge {
+        runtime.state.mode.compile_mut().graph.edges.push(Edge {
             from: "upstream".into(),
             to: "feat_qa".into(),
             feedback: false,
@@ -263,11 +266,11 @@ fn get_merger_prompt_reads_written_disk_prompt_and_falls_back() {
             .state
             .nodes
             .insert("feat_qa".into(), NodeState::default());
-        runtime.state.batch_handoff = Some(BatchHandoff {
+        runtime.state.mode.compile_mut().batch_handoff = Some(BatchHandoff {
             recovery_execution_ids: vec![],
             consumers: vec!["feat_qa".into()],
         });
-        runtime.state.publication = Some(Publication {
+        runtime.state.mode.compile_mut().publication = Some(Publication {
             repository: temp.path().to_string_lossy().into(),
             heads: vec!["upstream-head".into()],
             status: "merging".into(),

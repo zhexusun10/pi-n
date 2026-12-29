@@ -158,7 +158,7 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
     while fourth.driving.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
         thread::sleep(std::time::Duration::from_millis(20));
     }
-    let third_still_running = third.runtime.lock().unwrap().state.nodes["task"].status == "running";
+    let third_still_running = third.runtime.lock().unwrap().state.nodes["task"].status == crate::model::NodePhase::Running;
     fs::write(&release_third, "go").unwrap();
     assert!(
         both_started && third_still_running,
@@ -286,14 +286,14 @@ finish('Completed');
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let observed = loop {
         let state = service.runtime.lock().unwrap().state.clone();
-        if state.nodes["after_fast"].status == "completed" || std::time::Instant::now() > deadline {
+        if state.nodes["after_fast"].status == crate::model::NodePhase::Completed || std::time::Instant::now() > deadline {
             break state;
         }
         thread::sleep(std::time::Duration::from_millis(20));
     };
     // The driver is waiting on the slow worker. A new API event must still
     // dispatch the follow-up without waiting for that worker to finish.
-    if observed.nodes["after_fast"].status == "completed" {
+    if observed.nodes["after_fast"].status == crate::model::NodePhase::Completed {
         control(
             "intervene".into(),
             Some("z_fast".into()),
@@ -402,7 +402,7 @@ fn feedback_drains_its_component_then_exhaustion_releases_consumers() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "Timed out waiting for {label}: phase={}, driving={}, nodes={nodes:?}, executions={executions:?}, feedback={:?}",
-                state.phase, service.driving.load(Ordering::SeqCst), state.feedback.counts
+                state.phase, service.driving.load(Ordering::SeqCst), state.mode.compile_view().feedback.counts
             );
             thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -555,14 +555,14 @@ if (task.startsWith('review')) {
                 .filter(|e| e.node == "related")
                 .count()
                 >= 2
-                && state.nodes["related"].status == "running"
+                && state.nodes["related"].status == crate::model::NodePhase::Running
         },
     );
     assert_eq!(repaired.nodes["slow"].status, "running");
     let first = repaired.executions.iter().find(|e| e.node == "related").unwrap();
     assert_eq!(first.status, "failed");
     fs::write(&release, "release").unwrap();
-    assert_eq!(repaired.feedback.counts.get("review->owner"), Some(&1));
+    assert_eq!(repaired.mode.compile_view().feedback.counts.get("review->owner"), Some(&1));
     fs::write(&release_related, "release").unwrap();
     wait_for_state(
         &service,
@@ -618,7 +618,7 @@ if (task.startsWith('review')) {
     );
     assert_eq!(consumers[0].status, "completed");
     assert_eq!(runtime.state.nodes["review"].status, "completed");
-    assert_eq!(runtime.state.feedback.counts.get("review->owner"), Some(&1));
+    assert_eq!(runtime.state.mode.compile_view().feedback.counts.get("review->owner"), Some(&1));
     let skipped = runtime.state.events.iter().find(|event| matches!(&event.kind,
         EventKind::FeedbackExhausted { from, to, count: 1, limit: 1, .. } if from == "review" && to == "owner"
     )).expect("exhaustion must be recorded, not accepted or failed");

@@ -25,7 +25,7 @@ fn setup() -> (tempfile::TempDir, Arc<Service>, Input) {
         EventKind::Approved { base: String::new() },
         EventKind::PublicationStarted { repository: repo.to_string_lossy().into(), heads: vec!["head".into()] },
         EventKind::MergerStarted { execution: serde_json::from_value(json!({
-            "id":previous, "node":"merger", "attempt":1, "revision":1,
+            "id":previous, "node":"merger", "mergerTarget": crate::model::MergerTarget::Publication, "attempt":1, "revision":1,
             "sessionId":previous, "worktree":repo, "before":"base", "status":"running", "startedAt":1
         })).unwrap() },
         EventKind::MergerFailed { execution_id: previous, error: "failed".into(), output_bytes: 0, metrics: None },
@@ -37,9 +37,9 @@ fn setup() -> (tempfile::TempDir, Arc<Service>, Input) {
     (temp, service, Input::normalize(request).unwrap())
 }
 
-fn select(service: &Service) -> MergerTarget {
+fn select(service: &Service) -> MergerReservation {
     let rt = service.runtime.lock().unwrap();
-    MergerTarget::select(service, &rt, &rt.state.mergers[0]).unwrap()
+    MergerReservation::select(service, &rt, &rt.state.mode.compile_view().mergers[0]).unwrap()
 }
 
 #[test]
@@ -60,7 +60,7 @@ fn identical_publication_retry_between_selection_and_claim_invalidates_repair() 
     assert!(err.message.contains("target changed"), "{err:?}");
     let rt = service.runtime.lock().unwrap();
     assert_eq!(rt.state.event_cursor(), cursor);
-    assert_eq!(rt.state.mergers.len(), 1);
+    assert_eq!(rt.state.mode.compile_view().mergers.len(), 1);
 }
 
 #[test]
@@ -78,7 +78,7 @@ fn unrelated_metadata_does_not_steal_a_publication_repair() {
     let (worker, snapshot) = selected.reserve(&service, input).unwrap();
     assert_eq!(worker.previous.session_id, worker.execution.session_id);
     assert_ne!(worker.execution.id, worker.previous.id);
-    assert_eq!(snapshot.mergers.len(), 2);
+    assert_eq!(snapshot.mode.compile_view().mergers.len(), 2);
     assert!(
         crate::process_control::MergerStop::capture(&worker.execution.id)
             .unwrap()
@@ -88,7 +88,7 @@ fn unrelated_metadata_does_not_steal_a_publication_repair() {
     rt.finish_merger(&worker.execution.id, Ok("resolved".into()))
         .unwrap();
     assert_eq!(rt.state.phase, RunPhase::PublicationFailed);
-    assert!(rt.state.published.head.is_none());
+    assert!(rt.state.mode.compile_view().published.head.is_none());
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn rejected_opening_drops_cancellation_and_writer_claim_together() {
     let result = selected.reserve(&service, input);
     assert!(result.err().unwrap().message.contains("refuse repair"));
     let rt = service.runtime.lock().unwrap();
-    assert_eq!(rt.state.mergers.len(), 1);
-    assert_eq!(rt.store.load(&rt.state.run_id).unwrap().mergers.len(), 1);
+    assert_eq!(rt.state.mode.compile_view().mergers.len(), 1);
+    assert_eq!(rt.store.load(&rt.state.run_id).unwrap().mode.compile_view().mergers.len(), 1);
     assert!(!rt.active());
 }

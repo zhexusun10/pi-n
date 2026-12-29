@@ -19,7 +19,7 @@ fn node_status_round_trips_current_values_and_rejects_retired_completion() {
         let mut payload = serde_json::to_value(NodeState::default()).unwrap();
         payload["status"] = status.into();
         let node: NodeState = serde_json::from_value(payload).unwrap();
-        assert_eq!(node.status, status);
+        assert_eq!(node.status.as_str(), status);
         assert_eq!(serde_json::to_value(node).unwrap()["status"], status);
     }
     for status in ["done", "unknown"] {
@@ -117,6 +117,6 @@ fn corrupt_checkpoint_is_reported_without_rewriting_completion_evidence() {
     );
     db.execute("DELETE FROM checkpoints", []).unwrap();
     let restored = store.load("run").unwrap();
-    assert_eq!(restored.nodes["task"].status, "completed");
+    assert_eq!(restored.nodes["task"].status.as_str(), "completed");
     assert_eq!(restored.nodes["task"].head.as_deref(), Some("retained-head"));
 }

@@ -367,7 +367,7 @@ mod tests {
         assert!(store
             .load(&state.run_id)
             .unwrap()
-            .environment_policy
+            .mode.compile_view().environment_policy
             .is_none());
         store
             .append(&mut state, EventKind::EnvironmentPolicyRequested)
@@ -383,14 +383,14 @@ mod tests {
             )
             .unwrap();
         let replay = store.load(&state.run_id).unwrap();
-        assert_eq!(replay.environment_policy.as_deref(), Some("automatic-lazy"));
+        assert_eq!(replay.mode.compile_view().environment_policy.as_deref(), Some("automatic-lazy"));
         assert_eq!(
             crate::snapshot_view::snapshot_metadata(&replay).unwrap()["environmentPolicy"],
             "automatic-lazy"
         );
         let checkpoint: Snapshot =
             serde_json::from_value(crate::snapshot_view::checkpoint_projection(&replay)).unwrap();
-        assert_eq!(checkpoint.config.unwrap().environment, environment);
+        assert_eq!(checkpoint.mode.compile_view().config.clone().unwrap().environment, environment);
         store
             .append(&mut state, EventKind::EnvironmentPolicyRequested)
             .unwrap();
@@ -407,7 +407,7 @@ mod tests {
             store
                 .load(&state.run_id)
                 .unwrap()
-                .config
+                .mode.compile_view().config.clone()
                 .unwrap()
                 .environment,
             environment
@@ -442,16 +442,16 @@ mod tests {
             .edit_draft_graph(graph.clone(), config.clone())
             .unwrap();
         assert_eq!(
-            runtime.state.config.as_ref().unwrap().environment,
+            runtime.state.mode.compile_view().config.as_ref().unwrap().environment,
             environment
         );
         runtime
-            .save_default_config(runtime.state.config.as_ref().unwrap())
+            .save_default_config(runtime.state.mode.compile_view().config.as_ref().unwrap())
             .unwrap();
         let defaults = runtime.store.settings().unwrap().unwrap().config;
         assert!(defaults.environment.is_none());
         assert_eq!(
-            runtime.state.config.as_ref().unwrap().environment,
+            runtime.state.mode.compile_view().config.as_ref().unwrap().environment,
             environment
         );
         let mut injected = config;

@@ -4,7 +4,8 @@ import type { StartDirect } from "../direct/application/launch";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { t, localizeError } from "../../i18n";
 import { canDispatchFrom, captureDecision, currentObservation, sameVisit, type Decision } from "../../lib/runCapabilities";
-import { selectedMergerNode } from "../../lib/graphNodeIdentity";
+import { sameMergerTarget } from "../../lib/actor";
+import { selectedMergerTarget, latestMergerFor, mergerTargetFor } from "../../lib/graphNodeIdentity";
 import { plannerSteerOwner, requestKey } from "../../lib/steerDelivery";
 import { submissionId, type ComposerSubmission } from "./application/submission";
 import { deliverExecutionInput, executionSubmission, needsReadBack } from "./application/executionDelivery";
@@ -69,13 +70,14 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
         : !plannerRunning && !view.activityFacts?.plannerRunning && view.planType === "graph";
     }
     const { node } = destination.target;
-    const merger = selectedMergerNode(state.graph, state.mergers, selected, selectedMergerId);
+    const merger = selectedMergerTarget(state, selected, selectedMergerId);
     if (destination.kind === "continue" || (destination.kind === "steer" && destination.role === "merger")) {
-      const latest = view.mergers?.filter(item => item.node === node).at(-1);
-      return routeType === "graph" && merger === node && latest?.id === destination.target.executionId &&
+      const latest = latestMergerFor(view, destination.target.executionId);
+      return routeType === "graph" && !!merger && !!latest?.mergerTarget &&
+        sameMergerTarget(merger, latest.mergerTarget) && latest.id === destination.target.executionId &&
         executionDestination(view, "merger", node, latest)?.kind === destination.kind;
     }
-    if (merger || node !== (routeType === "serial" ? view.graph.nodes[0]?.id : selected)) return false;
+    if (merger || selectedMergerId || node !== (routeType === "serial" ? view.graph.nodes[0]?.id : selected)) return false;
     const latest = indexConversationBranch(view).byNode.get(node)?.executions.at(-1);
     const current = executionDestination(view, "task", node, latest);
     if (current?.kind !== destination.kind) return false;
@@ -118,7 +120,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
     // Publication pins physical inputs, not the whole conversation. The
     // backend can still admit a disjoint private task or a running Merger.
     if (state.workbench?.blocksEdits && (kind === "planner" || kind === "revision" ||
-        (kind === "continue" && target.node !== "merger"))) {
+        (kind === "continue" && mergerTargetFor(state, target.executionId)?.kind !== "publication"))) {
       setError(t("发布期间不能介入节点，请等待发布结束或处理发布失败。"));
       return false;
     }
@@ -204,14 +206,14 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
           // An exact retry can return a newer Run projection. Never resume
           // or select a replacement writer on the strength of this opening.
           const current = snapshots.latest(runId) ?? receipt;
-          const latest = current.mergers?.filter(item => item.node === node).at(-1);
+          const latest = latestMergerFor(current, target.executionId);
           if (accepted && accepted.execution_id !== latest?.id) return true;
         }
         const resume = kind === "continue" || (accepted && accepted.type !== "node_messaged");
         const snapshot = resume && cursor.resume && cursor.recoverySequence
           ? await resumeAcceptedConversation(receipt, generation, { runId, recoverySequence: cursor.recoverySequence }, cursor.resume) : receipt;
         if (kind === "continue" && isCurrent() && selectedMergerId === target.executionId) {
-          const next = snapshot.mergers?.filter(item => item.node === node).at(-1);
+          const next = latestMergerFor(snapshot, target.executionId);
           if (next && next.id !== target.executionId && (!accepted || next.id === accepted.execution_id)) {
             setSelectedMergerId(next.id);
           }
@@ -279,9 +281,12 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
       if (!sameVisit(cursor.source, view, foregroundGeneration.current) || !currentObservation(view, snapshots.latest(view.runId))) return false;
       if (session.target.kind === "planner" && !view.capabilities?.editPlanner.allowed) return false;
       if (session.routeType !== "graph") return true;
-      const merger = selectedMergerNode(state.graph, state.mergers, selected, selectedMergerId);
-      if (session.target.kind === "merger") return merger === session.target.node;
-      if (session.target.kind === "node") return !merger && selected === session.target.selector.node;
+      const merger = selectedMergerTarget(state, selected, selectedMergerId);
+      if (session.target.kind === "merger") {
+        const writer = mergerTargetFor(view, session.target.executionId);
+        return !!merger && !!writer && sameMergerTarget(merger, writer);
+      }
+      if (session.target.kind === "node") return !merger && !selectedMergerId && selected === session.target.selector.node;
       return session.target.kind === "unavailable" || !selected;
     },
     setSessionEntries, setGoal, setError, cancelEdit: handleCancelEditMessage, startPlanGoal, startDirect, run,

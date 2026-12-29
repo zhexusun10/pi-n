@@ -92,7 +92,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
                 .unwrap_err();
                 assert_eq!(error.as_str(), "prepared only");
             }
-            assert_eq!(runtime.state.isolated_workspaces == Some(false), mode == "source");
+            assert_eq!(runtime.state.mode.compile_view().isolated_workspaces == Some(false), mode == "source");
             runtime.state.run_id.clone()
         };
         let failed = fixture_graph("revise".into(), config.clone())
@@ -156,11 +156,11 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
                 },
             )
             .unwrap_or_else(|error| panic!("{mode}, drain={drain_at}: {error:?}"));
-        let planning = result.planning.as_ref().unwrap();
+        let planning = result.mode.compile_view().planning.as_ref().unwrap();
         assert_eq!(result.run_id, run_id);
         assert_eq!(planning.status.as_deref(), Some("success"));
         assert_eq!(planning.worktree, failed.worktree);
-        assert!(result.graph.nodes.iter().any(|node| node.id == "partial"));
+        assert!(result.mode.compile_view().graph.nodes.iter().any(|node| node.id == "partial"));
         assert_eq!(
             fs::read_to_string(workspace.join("continued.txt")).unwrap(),
             "Planner shares the active workspace"
@@ -177,8 +177,8 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
             "Planner continuation must not pause shared writers"
         );
         let replay = runtime.store.load(&run_id).unwrap();
-        assert_eq!(replay.planning, result.planning);
-        assert_eq!(replay.graph, result.graph);
+        assert_eq!(replay.mode.compile_view().planning, result.mode.compile_view().planning);
+        assert_eq!(replay.mode.compile_view().graph, result.mode.compile_view().graph);
     }
 }
 
@@ -241,7 +241,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .unwrap_err()
         .1
         .unwrap();
-    assert_eq!(current.runtime.lock().unwrap().state.graph.nodes.len(), 1);
+    assert_eq!(current.runtime.lock().unwrap().state.mode.compile_view().graph.nodes.len(), 1);
     let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _ = fixture_graph("revision".into(), config.clone())
             .revision(Some(run_id.clone()))
@@ -266,7 +266,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .lock()
         .unwrap()
         .state
-        .planning
+        .mode.compile_view().planning
         .clone()
         .unwrap();
     assert_eq!(interrupted.status.as_deref(), Some("failed"));
@@ -280,7 +280,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     assert!(result.approved());
     assert_eq!(
         result
-            .graph
+            .mode.compile_view().graph
             .nodes
             .iter()
             .map(|node| node.id.as_str())
@@ -445,7 +445,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .lock()
         .unwrap()
         .state
-        .planning
+        .mode.compile_view().planning
         .clone()
         .unwrap();
     assert_eq!(interrupted.status.as_deref(), Some("failed"));
@@ -481,12 +481,12 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .unwrap();
     assert_eq!(result.run_id, run_id);
     assert_eq!(
-        result.planning.as_ref().and_then(|planning| planning.continued_from.as_deref()),
+        result.mode.compile_view().planning.as_ref().and_then(|planning| planning.continued_from.as_deref()),
         Some(failed_again.planning_id.as_str())
     );
     assert_eq!(
         result
-            .graph
+            .mode.compile_view().graph
             .nodes
             .iter()
             .map(|node| node.id.as_str())
@@ -503,7 +503,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .1
         .unwrap();
     assert_eq!(
-        resumed.runtime.lock().unwrap().state.graph.nodes.len(),
+        resumed.runtime.lock().unwrap().state.mode.compile_view().graph.nodes.len(),
         3,
         "failed draft never commits"
     );
@@ -515,7 +515,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     assert_eq!(result.run_id, run_id);
     assert_eq!(
         result
-            .graph
+            .mode.compile_view().graph
             .nodes
             .iter()
             .map(|node| node.id.as_str())
@@ -596,10 +596,10 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     let run_id = turn1.run_id.clone();
     assert_eq!(turn1.phase, "completed");
     assert!(!turn1.approved());
-    assert!(turn1.graph.nodes.is_empty());
+    assert!(turn1.mode.compile_view().graph.nodes.is_empty());
     assert_eq!(turn1.original_goal, "Why did CI fail?");
     assert_eq!(
-        turn1.planning.as_ref().and_then(|p| p.status.as_deref()),
+        turn1.mode.compile_view().planning.as_ref().and_then(|p| p.status.as_deref()),
         Some("success")
     );
     // An empty graph cannot be approved until it has nodes.
@@ -613,10 +613,10 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     assert_eq!(turn2.run_id, run_id);
     assert_eq!(turn2.phase, "completed");
     assert!(!turn2.approved());
-    assert!(turn2.graph.nodes.is_empty());
+    assert!(turn2.mode.compile_view().graph.nodes.is_empty());
     assert_eq!(turn2.original_goal, "Why did CI fail?");
     assert_eq!(
-        turn2.planning.as_ref().and_then(|p| p.goal.as_deref()),
+        turn2.mode.compile_view().planning.as_ref().and_then(|p| p.goal.as_deref()),
         Some("Skip macOS-15")
     );
 
@@ -631,7 +631,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     assert_eq!(turn3.original_goal, "Why did CI fail?");
     assert_eq!(
         turn3
-            .graph
+            .mode.compile_view().graph
             .nodes
             .iter()
             .map(|n| n.id.as_str())

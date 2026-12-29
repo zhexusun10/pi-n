@@ -95,7 +95,7 @@ fn private_runtime(root: &Path) -> Runtime {
 fn finish_private_publication(runtime: &mut Runtime) {
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, RunPhase::Publishing);
-    assert!(!runtime.state.publication.as_ref().unwrap().heads.is_empty());
+    assert!(!runtime.state.mode.compile_view().publication.as_ref().unwrap().heads.is_empty());
     runtime
         .emit(EventKind::PublicationCompleted {
             head: "published-head".into(),
@@ -350,9 +350,9 @@ fn compiler_reports_each_transitive_dependency() {
             },
         },
     );
-    assert_eq!(historical.graph, candidate);
+    assert_eq!(historical.mode.compile_view().graph, candidate);
     assert!(
-        historical.plan.is_none(),
+        historical.mode.compile_view().plan.is_none(),
         "Replay uses the same strict compiler as new graphs"
     );
     candidate
@@ -520,7 +520,7 @@ fn compiler_describes_feedback_invalidation_without_following_feedback_edges() {
     finish_wave(&mut runtime, "<ACCEPT>");
     let unaffected = ["backend", "spec"].map(|name| {
         let node = &runtime.state.nodes[name];
-        (node.status.clone(), node.revision)
+        (node.status, node.revision)
     });
     let jobs = runtime.jobs().unwrap();
     for job in jobs {
@@ -554,7 +554,7 @@ fn compiler_describes_feedback_invalidation_without_following_feedback_edges() {
     assert_eq!(
         ["backend", "spec"].map(|name| {
             let node = &runtime.state.nodes[name];
-            (node.status.clone(), node.revision)
+            (node.status, node.revision)
         }),
         unaffected
     );
@@ -737,12 +737,12 @@ fn invalid_replacement_leaves_current_graph_unchanged() {
     let temp = TempDir::new().unwrap();
     let mut runtime = private_runtime(temp.path());
     let original = runtime.state.run_id.clone();
-    let original_graph = runtime.state.graph.clone();
+    let original_graph = runtime.state.mode.compile_view().graph.clone();
     let mut invalid = graph();
     invalid.nodes[0].task.clear();
     assert!(runtime.create(invalid, config()).is_err());
     assert_eq!(runtime.state.run_id, original);
-    assert_eq!(runtime.state.graph, original_graph);
+    assert_eq!(runtime.state.mode.compile_view().graph, original_graph);
 }
 
 #[test]
@@ -774,9 +774,9 @@ fn feedback_reexecutes_only_the_affected_branch_in_fresh_private_workspaces() {
     finish_wave(&mut runtime, "<ACCEPT>");
     finish_wave(&mut runtime, "<ACCEPT>");
     finish_wave(&mut runtime, "Add empty state\n<FEEDBACK>");
-    assert_eq!(runtime.state.nodes["frontend"].status, "dirty");
-    assert_eq!(runtime.state.nodes["review"].status, "dirty");
-    assert_eq!(runtime.state.nodes["backend"].status, "completed");
+    assert_eq!(runtime.state.nodes["frontend"].status.as_str(), "dirty");
+    assert_eq!(runtime.state.nodes["review"].status.as_str(), "dirty");
+    assert_eq!(runtime.state.nodes["backend"].status.as_str(), "completed");
     finish_wave(&mut runtime, "<ACCEPT>");
     finish_wave(&mut runtime, "<ACCEPT>");
     finish_private_publication(&mut runtime);
@@ -873,20 +873,20 @@ fn exhausted_feedback_continues_downstream_without_rework_or_text_injection() {
             )
             .unwrap()
             .unwrap();
-        let counts = runtime.state.feedback.counts.clone();
+        let counts = runtime.state.mode.compile_view().feedback.counts.clone();
         let event_count = runtime.state.events.len();
         let frontend_head = runtime.state.nodes["frontend"].head.clone();
         runtime.apply_feedback(&from, &final_output).unwrap();
-        assert_eq!(runtime.state.nodes["review"].status, "completed");
+        assert_eq!(runtime.state.nodes["review"].status.as_str(), "completed");
         assert!(runtime.state.nodes["review"].error.is_none());
         assert_eq!(runtime.state.nodes["frontend"].head, frontend_head);
-        assert_eq!(runtime.state.nodes["frontend"].status, "completed");
-        assert_eq!(runtime.state.nodes["backend"].status, "completed");
-        assert_eq!(runtime.state.feedback.counts, counts);
+        assert_eq!(runtime.state.nodes["frontend"].status.as_str(), "completed");
+        assert_eq!(runtime.state.nodes["backend"].status.as_str(), "completed");
+        assert_eq!(runtime.state.mode.compile_view().feedback.counts, counts);
         assert_eq!(
             runtime
                 .state
-                .feedback.counts
+                .mode.compile_view().feedback.counts
                 .get("review->frontend")
                 .copied()
                 .unwrap_or(0),
@@ -940,7 +940,7 @@ fn exhausted_feedback_continues_downstream_without_rework_or_text_injection() {
                 )
                 .unwrap();
         }
-        assert_eq!(runtime.state.feedback.counts, counts);
+        assert_eq!(runtime.state.mode.compile_view().feedback.counts, counts);
         assert_eq!(
             runtime
                 .state
@@ -1003,15 +1003,15 @@ fn exhausted_feedback_does_not_wait_for_running_siblings() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(runtime.state.nodes["related"].status, "running");
+    assert_eq!(runtime.state.nodes["related"].status.as_str(), "running");
     assert!(!runtime.feedback_source_busy(&from));
     runtime.apply_feedback(&from, &output).unwrap();
     let consumer = runtime.jobs().unwrap().remove(0);
     assert_eq!(consumer.execution.node, "consumer");
     assert_eq!(consumer.task, "consumer");
-    assert_eq!(runtime.state.nodes["owner"].status, "completed");
-    assert_eq!(runtime.state.nodes["related"].status, "running");
-    assert!(runtime.state.feedback.counts.is_empty());
+    assert_eq!(runtime.state.nodes["owner"].status.as_str(), "completed");
+    assert_eq!(runtime.state.nodes["related"].status.as_str(), "running");
+    assert!(runtime.state.mode.compile_view().feedback.counts.is_empty());
 }
 
 #[test]
@@ -1045,7 +1045,7 @@ fn exhausted_budget_does_not_mask_execution_or_protocol_failures() {
         finish_wave(&mut runtime, "<ACCEPT>");
         let review = runtime.jobs().unwrap().remove(0);
         assert!(runtime.finish(&review.execution, result).unwrap().is_none());
-        assert_eq!(runtime.state.nodes["review"].status, "failed");
+        assert_eq!(runtime.state.nodes["review"].status.as_str(), "failed");
         assert_eq!(runtime.state.executions.last().unwrap().status, "failed");
         assert!(!runtime
             .state
@@ -1053,7 +1053,7 @@ fn exhausted_budget_does_not_mask_execution_or_protocol_failures() {
             .iter()
             .any(|event| matches!(event.kind, EventKind::FeedbackExhausted { .. })));
         assert!(runtime.jobs().unwrap().is_empty());
-        assert_eq!(runtime.state.nodes["consumer"].status, "blocked");
+        assert_eq!(runtime.state.nodes["consumer"].status.as_str(), "blocked");
         assert_eq!(runtime.state.phase, RunPhase::NeedsAttention);
     }
 }
@@ -1073,8 +1073,8 @@ fn acceptance_at_exhausted_budget_is_not_a_skipped_feedback_warning() {
     finish_wave(&mut runtime, "<ACCEPT>");
     finish_wave(&mut runtime, "<ACCEPT>");
     finish_wave(&mut runtime, "Summary\n<ACCEPT>");
-    assert_eq!(runtime.state.nodes["review"].status, "completed");
-    assert!(runtime.state.feedback.counts.is_empty());
+    assert_eq!(runtime.state.nodes["review"].status.as_str(), "completed");
+    assert!(runtime.state.mode.compile_view().feedback.counts.is_empty());
     assert!(!runtime
         .state
         .events
@@ -1107,9 +1107,9 @@ fn failure_propagates_but_independent_work_remains_ready() {
         runtime.finish(&job.execution, result).unwrap();
     }
     runtime.jobs().unwrap();
-    assert_eq!(runtime.state.nodes["frontend"].status, "failed");
-    assert_eq!(runtime.state.nodes["review"].status, "blocked");
-    assert_eq!(runtime.state.nodes["backend"].status, "completed");
+    assert_eq!(runtime.state.nodes["frontend"].status.as_str(), "failed");
+    assert_eq!(runtime.state.nodes["review"].status.as_str(), "blocked");
+    assert_eq!(runtime.state.nodes["backend"].status.as_str(), "completed");
 }
 
 #[test]
@@ -1130,7 +1130,7 @@ fn pause_drains_and_intervention_preserves_history() {
     // Passive input must not bypass pause or dependencies.
     runtime.intervene("frontend", "Use Svelte").unwrap();
     assert!(runtime.state.paused);
-    assert_eq!(runtime.state.nodes["frontend"].status, "waiting");
+    assert_eq!(runtime.state.nodes["frontend"].status.as_str(), "waiting");
     assert_eq!(runtime.state.nodes["frontend"].revision, 1);
     assert!(runtime.jobs().unwrap().is_empty());
     runtime.intervene("spec", "Use Svelte").unwrap();
@@ -1138,7 +1138,7 @@ fn pause_drains_and_intervention_preserves_history() {
     // Both follow-ups share one invalidation.
     assert_eq!(runtime.state.nodes["spec"].revision, 2);
     assert_eq!(runtime.state.nodes["backend"].revision, 1);
-    assert_eq!(runtime.state.nodes["backend"].status, "waiting");
+    assert_eq!(runtime.state.nodes["backend"].status.as_str(), "waiting");
     assert_eq!(runtime.state.executions.len(), 1);
     assert_eq!(runtime.state.nodes["spec"].instruction, "Use Svelte");
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
@@ -1220,13 +1220,13 @@ fn steer_does_not_invalidate_and_unrelated_running_node_does_not_block_follow_up
             images: None,
         })
         .unwrap();
-    assert_eq!(runtime.state.nodes["spec"].status, "running");
+    assert_eq!(runtime.state.nodes["spec"].status.as_str(), "running");
     assert!(runtime
         .state
-        .graph
+        .mode.compile_view().graph
         .nodes
         .iter()
-        .all(|node| runtime.state.nodes[&node.id].status != "dirty"));
+        .all(|node| runtime.state.nodes[&node.id].status.as_str() != "dirty"));
     runtime
         .finish(
             &spec.execution,
@@ -1244,12 +1244,12 @@ fn steer_does_not_invalidate_and_unrelated_running_node_does_not_block_follow_up
             Ok(("frontend-head".into(), "completed".into())),
         )
         .unwrap();
-    assert_eq!(runtime.state.nodes["backend"].status, "running");
+    assert_eq!(runtime.state.nodes["backend"].status.as_str(), "running");
     runtime.intervene("frontend", "new instruction").unwrap();
-    assert_eq!(runtime.state.nodes["frontend"].status, "dirty");
-    assert_eq!(runtime.state.nodes["review"].status, "waiting");
+    assert_eq!(runtime.state.nodes["frontend"].status.as_str(), "dirty");
+    assert_eq!(runtime.state.nodes["review"].status.as_str(), "waiting");
     assert_eq!(runtime.state.nodes["review"].revision, 1);
-    assert_eq!(runtime.state.nodes["backend"].status, "running");
+    assert_eq!(runtime.state.nodes["backend"].status.as_str(), "running");
 }
 
 #[test]
@@ -1316,7 +1316,7 @@ fn sqlite_replay_restores_state_and_crash_marks_running_attempt_failed() {
     assert_eq!(serde_json::to_value(recovered.store.load(&recovered.state.run_id).unwrap()).unwrap(), expected);
     recovered.recover_on_startup().unwrap();
     assert!(recovered.state.paused);
-    assert_eq!(recovered.state.nodes["spec"].status, "failed");
+    assert_eq!(recovered.state.nodes["spec"].status.as_str(), "failed");
     assert_eq!(recovered.state.executions[0].status, "failed");
 }
 
@@ -1614,7 +1614,7 @@ fn human_resolved_workspace_is_imported_before_fresh_execution() {
     assert!(workspace::git(&repository, &["cat-file", "-e", &resolved_head]).is_err());
 
     // finish records the block together with the failed attempt.
-    assert_eq!(runtime.state.nodes["worker"].status, "blocked");
+    assert_eq!(runtime.state.nodes["worker"].status.as_str(), "blocked");
     runtime.pause(true).unwrap();
     runtime.resolved("worker").unwrap();
     assert_eq!(

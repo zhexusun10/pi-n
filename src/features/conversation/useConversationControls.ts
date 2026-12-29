@@ -12,6 +12,7 @@ import { captureRunOwner } from "./application/runCommands";
 import type { PublishRunReceipt, RunContext } from "./application/runPublication";
 import type { ConversationWorkbench } from "./useConversationWorkbench";
 import type { RunInterrupt } from "./useRunInterrupt";
+import { directStopTarget } from "../../services/runControls";
 
 type StopScope = Parameters<RunInterrupt>;
 
@@ -30,6 +31,7 @@ export function useConversationControls(state: Snapshot, workbench: Pick<Convers
   const { routeType, selected } = workbench;
   const generation = foregroundGeneration.current;
   const connection = snapshots.connection;
+  const directStop = directStopTarget(state);
   const owner = useMemo(() => captureRunOwner(state, generation, connection), [state, generation, connection]);
   // Capture attempts and draft addresses from the click's render. The Stop
   // reply can already be terminal, or a new attempt can own the same node.
@@ -40,8 +42,17 @@ export function useConversationControls(state: Snapshot, workbench: Pick<Convers
     const queues = receipt.deliveryFacts?.stoppedQueues;
     if (!queues?.length) return;
     const merger = kind === "merger";
-    const attempts = merger ? state.mergers ?? [] : state.executions;
-    const clicked = new Map(attempts.filter(e => e.status === "running").map(e => [e.id, e.node]));
+    // A pre-dispatch Stop owns no live queue, even if an older writer is
+    // still draining. Only Compile's topology Pause can address many writers.
+    const clicked = new Map<string, string>();
+    if (state.planType === "serial") {
+      if (!directStop || !("executionId" in directStop)) return;
+      clicked.set(directStop.executionId, "task");
+    } else {
+      for (const e of merger ? state.mergers ?? [] : state.executions) {
+        if (e.status === "running") clicked.set(e.id, e.node);
+      }
+    }
     for (const { node, executionId: id, merger: ownerRole, recoveredBy } of queues) {
       if (recoveredBy || ownerRole !== merger || clicked.get(id) !== node ||
           (target && target !== node) || (executionId && executionId !== id)) continue;
@@ -83,5 +94,6 @@ export function useConversationControls(state: Snapshot, workbench: Pick<Convers
     dispatch(captureNodeRecovery(state, node, generation, config.repository, connection)),
     [dispatch, state, generation, config.repository, connection]);
 
-  return { interrupt, resumeNode, ports };
+  const canInterrupt = state.planType !== "serial" || state.runId.startsWith("pending-") || !!directStop;
+  return { interrupt: canInterrupt ? interrupt : undefined, resumeNode, ports };
 }

@@ -68,25 +68,19 @@ impl<'a> Recovery<'a> {
     }
 }
 
-fn intent<'a>(
-    state: &'a NodeState, resolved_private: bool, pending_followup: bool, repaired: bool,
-) -> Result<Intent<'a>, String> {
-    if state.edit_execution_id.is_some() {
-        if !state.human_instruction || state.feedback_continuation.is_some() {
-            return Err("Conflicting pending edit and recovery directives".into());
+fn intent(
+    state: &NodeState, resolved_private: bool, pending_followup: bool, repaired: bool,
+) -> Intent<'_> {
+    match state.turn.recovery() {
+        RecoveryState::Edit { .. } => Intent::Edit,
+        RecoveryState::Feedback { notice, .. } if !notice.dispatched => {
+            Intent::Feedback(&notice.anchor_execution_id)
         }
-        return Ok(Intent::Edit);
+        _ if !pending_followup && (state.turn.continuation() || resolved_private) => Intent::Continue,
+        RecoveryState::Feedback { .. } => Intent::Retry,
+        _ if pending_followup || repaired => Intent::Retry,
+        _ => Intent::Prompt,
     }
-    if let Some(notice) = state.feedback_continuation.as_ref().filter(|notice| !notice.dispatched) {
-        return Ok(Intent::Feedback(&notice.anchor_execution_id));
-    }
-    if (state.continuation || resolved_private) && !pending_followup {
-        return Ok(Intent::Continue);
-    }
-    if pending_followup || repaired || state.feedback_continuation.is_some() {
-        return Ok(Intent::Retry);
-    }
-    Ok(Intent::Prompt)
 }
 
 impl Runtime {
@@ -101,13 +95,13 @@ impl Runtime {
         if let Intent::Feedback(id) = intent {
             return anchor(id).map(Some).ok_or_else(|| "Feedback continuation history is unavailable".into());
         }
-        if matches!(intent, Intent::Continue) || state.feedback_continuation.is_some() {
+        if matches!(intent, Intent::Continue) || state.turn.feedback_continuation().is_some() {
             return Ok(self.state.executions.iter().rev().filter(eligible).find(|e| {
                 (e.status == "failed" || (resolved_private && e.status == "resolved"))
                     && e.completed_at.is_some()
             }));
         }
-        if !state.human_instruction { return Ok(None); }
+        if !state.turn.human_instruction() { return Ok(None); }
         let writer = self.state.node_edit_writer(node)
             .filter(|e| e.completed_at.is_some())
             .ok_or("No previous node session to continue")?;
@@ -127,7 +121,7 @@ impl Runtime {
             && self.retained_private_continuation(node).is_some_and(|previous| previous.status == "resolved");
         let repaired_merger = (request.target == DispatchTarget::Private)
             .then(|| self.repaired_node_merger(node)).flatten();
-        let intent = intent(state, resolved, self.state.node_has_pending_followup(node), repaired_merger.is_some())?;
+        let intent = intent(state, resolved, self.state.node_has_pending_followup(node), repaired_merger.is_some());
         let previous = self.recovery_writer(node, intent, resolved)?;
         let mut decision = match previous {
             Some(writer) => {

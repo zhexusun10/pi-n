@@ -42,14 +42,14 @@ impl Writer {
             if runtime.is_serial() || state.run_id != session {
                 return Err(changed());
             }
-            return Ok(Self::Planner { planning_id: state.planning_id.clone() });
+            return Ok(Self::Planner { planning_id: state.mode.compile_view().planning_id.clone() });
         };
         let execution = state.node_edit_writer(name).ok_or_else(changed)?;
         let task = state.nodes.get(name).ok_or_else(changed)?;
         // Editing can explicitly stop this exact attempt. Idle commands
         // cannot borrow it, even briefly, while the attempt is running.
         if execution.session_id != session || (purpose != Purpose::Edit
-            && (execution.status == "running" || task.status == "running"))
+            && (execution.status == "running" || task.status == crate::model::NodePhase::Running))
         {
             return Err(changed());
         }

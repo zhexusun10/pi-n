@@ -33,7 +33,7 @@ impl Runtime {
         };
         if !self
             .state
-            .mergers
+            .mode.compile_view().mergers
             .iter()
             .any(|merger| merger.id == id && merger.status == "running")
         {

@@ -11,7 +11,7 @@ impl Runtime {
         if self.state.is_standalone(source) || self.feedback_resolved(&source.id) {
             return Ok(());
         }
-        let pending = self.state.feedback.pending.iter()
+        let pending = self.state.mode.compile_view().feedback.pending.iter()
             .find(|item| item.execution_id == source.id && item.from == from)
             .ok_or("Feedback source has no committed verdict")?
             .clone();
@@ -41,7 +41,7 @@ impl Runtime {
     }
 
     pub(crate) fn drain_feedback(&mut self) -> Result<(), String> {
-        self.resolve_feedback(self.state.feedback.pending.clone())
+        self.resolve_feedback(self.state.mode.compile_view().feedback.pending.clone())
     }
 
     /// Executions are appended in dispatch order. Pin the target that existed
@@ -72,15 +72,13 @@ impl Runtime {
                 && sender.after.as_ref() == Some(&pending.source_head)
                 && !self.state.is_standalone(sender)
                 && self.state.nodes.get(&pending.from).is_some_and(|node| {
-                    node.revision == sender.revision && node.status == "completed"
+                    node.revision == sender.revision && node.status == crate::model::NodePhase::Completed
                         && node.head.as_ref() == Some(&pending.source_head)
                 })
         })
-            && self.state.graph.edges.iter().any(|edge| {
-                edge.feedback && edge.from == pending.from && edge.to == pending.to
-            })
+            && self.state.compiled_graph().feedback_target(&pending.from) == Some(pending.to.as_str())
             && self.state.nodes.get(&pending.to).is_some_and(|node| {
-                node.status == "completed" && node.revision == pending.target_revision
+                node.status == crate::model::NodePhase::Completed && node.revision == pending.target_revision
             })
             // Directory handoff may move the target head, not the reviewed
             // execution. It must have preceded this sender and still be current.
@@ -94,7 +92,7 @@ impl Runtime {
     ) -> Result<(), String> {
         // A synchronous receipt can arrive after Stop, outside the driver's
         // dispatch gate. Never let automatic Invalidated clear that decision.
-        if self.state.feedback.pending.is_empty() || self.state.paused || self.state.stop_requested {
+        if self.state.mode.compile_view().feedback.pending.is_empty() || self.state.paused || self.state.stop_requested {
             return Ok(());
         }
         if let Some(reason) = self.publication_verification() {
@@ -105,7 +103,7 @@ impl Runtime {
         // Stale entries never claim the current target's place in this pass.
         let mut visited = BTreeSet::new();
         for pending in requests {
-            if !self.state.feedback.pending.iter().any(|p| p.execution_id == pending.execution_id) {
+            if !self.state.mode.compile_view().feedback.pending.iter().any(|p| p.execution_id == pending.execution_id) {
                 continue;
             }
             if !self.feedback_request_is_current(&pending) {
@@ -123,7 +121,7 @@ impl Runtime {
     fn resolve_feedback_batch(&mut self, pending: &PendingFeedback) -> Result<(), String> {
         let batch = self
             .state
-            .feedback.pending
+            .mode.compile_view().feedback.pending
             .iter()
             .filter(|candidate| {
                 candidate.execution_id == pending.execution_id
@@ -144,10 +142,9 @@ impl Runtime {
             let text = self.feedback_output(member)?;
             let edge = self
                 .state
-                .graph
-                .edges
-                .iter()
-                .find(|edge| edge.feedback && edge.from == member.from && edge.to == member.to)
+                .compiled_graph()
+                .feedback_edge(&member.from)
+                .filter(|edge| edge.to == member.to)
                 .ok_or("No feedback edge")?;
             let disposition;
             if !member.accepted && !policy::budget_available(&self.state, edge) {
@@ -158,13 +155,13 @@ impl Runtime {
                     execution_id: member.execution_id.clone(),
                     count: self
                         .state
-                        .feedback.counts
+                        .mode.compile_view().feedback.counts
                         .get(&crate::model::feedback_key(&member.from, &member.to))
                         .copied()
                         .unwrap_or(0),
                     limit: self
                         .state
-                        .config
+                        .mode.compile_view().config
                         .as_ref()
                         .ok_or("Missing config")?
                         .max_feedback
@@ -207,8 +204,8 @@ impl Runtime {
         // An in-flight handoff must keep its producers until its exact
         // receipt commits. Other branches may resolve feedback independently.
         if !doomed.is_empty()
-            && self.state.batch_handoff.is_some()
-            && self.state.publication.as_ref().is_some_and(|publication| {
+            && self.state.mode.compile_view().batch_handoff.is_some()
+            && self.state.mode.compile_view().publication.as_ref().is_some_and(|publication| {
                 self.state.executions.iter().any(|e| {
                     doomed.contains(&e.node)
                         && e.after

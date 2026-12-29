@@ -10,7 +10,7 @@ impl Runtime {
     }
 
     pub(crate) fn source_binding(&self) -> Option<workspace::SourceBinding> {
-        if let Some(branch) = &self.state.source_branch {
+        if let Some(branch) = &self.state.mode.compile_view().source_branch {
             return Some(workspace::SourceBinding::Branch(branch.clone()));
         }
         self.state.events.iter().any(|event| matches!(
@@ -25,7 +25,7 @@ impl Runtime {
         events: &mut Vec<EventKind>,
         source: workspace::RunSource,
     ) -> Result<(), String> {
-        if let Some(expected) = &self.state.source_branch {
+        if let Some(expected) = &self.state.mode.compile_view().source_branch {
             if source.branch.as_ref() != Some(expected) {
                 return Err(format!(
                     "Source branch changed; restore {expected} before continuing"

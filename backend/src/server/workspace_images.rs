@@ -596,7 +596,7 @@ mod tests {
         }
         let mut runtime = Runtime::open(&temp.path().join("data")).unwrap();
         runtime.state.run_id = "image-run".into();
-        runtime.state.config = Some(
+        runtime.state.mode.compile_mut().config = Some(
             serde_json::from_value(serde_json::json!({
                 "repository": source, "model": "test", "maxParallel": 1
             }))
@@ -605,6 +605,7 @@ mod tests {
         runtime.state.executions = [(&first, "first"), (&other, "other")]
             .into_iter()
             .map(|(root, id)| Execution {
+                merger_target: None,
                 id: id.into(),
                 node: id.into(),
                 revision: 1,

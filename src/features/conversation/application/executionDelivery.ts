@@ -16,6 +16,7 @@ export function executionSubmission(message: ChatMessage, destination: Target, r
   const row = kind === "steer" ? newExecutionSteer(message, target.executionId, requestId)
     : { ...withoutSteerIdentity(message), steerRequestId: requestId };
   return { ...row, runId: target.runId, node: target.node,
+    ...(kind === "continue" && { mergerPredecessorId: target.executionId }),
     conversationKind: kind === "steer" ? destination.role : kind === "continue" ? "merger" as const : "task" as const };
 }
 

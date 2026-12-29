@@ -10,8 +10,8 @@ fn shared_workspaces_do_not_require_snapshots_or_environments_at_any_width() {
         for count in [1, 2, 3, 4] {
             let (_temp, source, mut runtime) =
                 adaptive(git, shared_graph(&["a", "b", "c", "d"][..count], &[]), true, 0);
-            assert!(runtime.state.base.is_empty());
-            assert!(runtime.state.environment_baseline.is_none());
+            assert!(runtime.state.mode.compile_view().base.is_empty());
+            assert!(runtime.state.mode.compile_view().environment_baseline.is_none());
             let jobs = runtime.jobs().unwrap();
             assert_eq!(jobs.len(), count);
             for job in &jobs {
@@ -34,7 +34,7 @@ fn shared_workspaces_do_not_require_snapshots_or_environments_at_any_width() {
             }
             for job in jobs {
                 finish_shared(&mut runtime, &job, "done");
-                let statuses = runtime.planner_node_statuses(&runtime.state.graph);
+                let statuses = runtime.planner_node_statuses(&runtime.state.mode.compile_view().graph);
                 assert_eq!(statuses[&job.execution.node], "completed");
             }
             runtime.jobs().unwrap();
@@ -51,7 +51,7 @@ fn shared_workspaces_do_not_require_snapshots_or_environments_at_any_width() {
                     .store
                     .load(&runtime.state.run_id)
                     .unwrap()
-                    .isolated_workspaces,
+                    .mode.compile_view().isolated_workspaces,
                 Some(false)
             );
             let id = runtime.state.run_id.clone();
@@ -114,7 +114,7 @@ fn shared_source_dispatches_ready_children_while_unrelated_sibling_runs() {
             );
             assert_eq!(runtime.state.nodes["landing"].status, "running");
             assert_eq!(runtime.state.nodes["integration"].status, "waiting");
-            assert_eq!(runtime.state.isolated_workspaces, Some(false));
+            assert_eq!(runtime.state.mode.compile_view().isolated_workspaces, Some(false));
             assert!(children.iter().all(|job| job.in_source()
                 && Path::new(&job.execution.worktree) == source
                 && job.config.environment.is_none()
@@ -143,7 +143,7 @@ fn shared_source_dispatches_ready_children_while_unrelated_sibling_runs() {
             finish_shared(&mut runtime, &integration, "done");
             runtime.jobs().unwrap();
             assert_eq!(runtime.state.phase, "completed");
-            assert!(runtime.state.environment_baseline.is_none());
+            assert!(runtime.state.mode.compile_view().environment_baseline.is_none());
             assert!(!runtime.run_workspace_root().exists());
             assert!(!runtime
                 .state
@@ -295,14 +295,14 @@ fn shared_replenishment_waits_for_idle_before_isolating_seven_children() {
             let first = usize::from(!fast_first);
             finish_shared(&mut runtime, &roots[first], "done");
             assert!(runtime.jobs().unwrap().is_empty());
-            assert_eq!(runtime.state.isolated_workspaces, Some(false));
-            assert!(runtime.state.environment_baseline.is_none());
+            assert_eq!(runtime.state.mode.compile_view().isolated_workspaces, Some(false));
+            assert!(runtime.state.mode.compile_view().environment_baseline.is_none());
             assert!(!runtime.run_workspace_root().exists());
             runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
             finish_shared(&mut runtime, &roots[1 - first], "done");
             let children = runtime.jobs().unwrap();
             assert_eq!(children.len(), if limit == 0 { 7 } else { limit });
-            assert!(runtime.state.planner_workspaces());
+            assert!(runtime.state.is_compile());
             assert!(children.iter().all(|job| !job.in_source()
                 && Path::new(&job.execution.worktree) != source));
         }
@@ -364,8 +364,8 @@ fn shared_replenishment_respects_small_limits_and_disabled_isolation() {
         assert!(next.iter().all(|job| job.in_source()
             && Path::new(&job.execution.worktree) == source
             && job.expected_source_head.is_empty()));
-        assert_eq!(runtime.state.isolated_workspaces, Some(false));
-        assert!(runtime.state.environment_baseline.is_none());
+        assert_eq!(runtime.state.mode.compile_view().isolated_workspaces, Some(false));
+        assert!(runtime.state.mode.compile_view().environment_baseline.is_none());
         assert!(runtime.jobs().unwrap().is_empty());
         finish_shared(
             &mut runtime,
@@ -384,7 +384,7 @@ fn shared_replenishment_respects_small_limits_and_disabled_isolation() {
                 .state
                 .nodes
                 .values()
-                .filter(|node| node.status == "running")
+                .filter(|node| node.status == crate::model::NodePhase::Running)
                 .count(),
             capacity
         );
@@ -415,7 +415,7 @@ fn active_shared_batches_do_not_validate_source_without_dispatchable_work() {
             .state
             .nodes
             .values()
-            .any(|node| node.status == "running"));
+            .any(|node| node.status == crate::model::NodePhase::Running));
     }
 }
 
@@ -522,6 +522,7 @@ fn active_node_merger_excludes_its_target_until_it_finishes() {
     merger.id = Uuid::new_v4().to_string();
     merger.session_id = merger.id.clone();
     merger.node = "merge:child".into();
+    merger.merger_target = Some(crate::model::MergerTarget::Node("child".into()));
     runtime
         .emit(EventKind::MergerStarted {
             execution: merger.clone(),
@@ -578,7 +579,7 @@ fn shared_failure_retry_and_feedback_repair_can_refill_beside_unrelated_work() {
                 runtime.jobs().unwrap().is_empty(),
                 "repair must drain its affected running scope"
             );
-            assert_eq!(runtime.state.feedback.pending.len(), 1);
+            assert_eq!(runtime.state.mode.compile_view().feedback.pending.len(), 1);
             let related = reviews
                 .iter()
                 .find(|job| job.execution.node == "related")
@@ -607,8 +608,8 @@ fn shared_failure_retry_and_feedback_repair_can_refill_beside_unrelated_work() {
         );
         if feedback {
             assert_eq!(retry.task, "Feedback:\ncorrect the owner");
-            assert_eq!(runtime.state.feedback.counts["review->owner"], 1);
-            assert!(runtime.state.feedback.pending.is_empty());
+            assert_eq!(runtime.state.mode.compile_view().feedback.counts["review->owner"], 1);
+            assert!(runtime.state.mode.compile_view().feedback.pending.is_empty());
         } else {
             assert_eq!(retry.execution.session_id, owner.execution.session_id);
             assert_eq!(

@@ -7,12 +7,12 @@ fn reclaimed_git_shadow_follows_explicit_placement_not_width() {
     runtime.cleanup_worktrees().unwrap();
     runtime.reclaim_shadow(&source).unwrap();
     let shadow = workspace::shadow_repo_dir(&source).unwrap();
-    let config = runtime.state.config.as_mut().unwrap();
+    let config = runtime.state.mode.compile_mut().config.as_mut().unwrap();
     config.max_parallel = 4;
     config.isolated_workspaces_enabled = true;
 
     for (count, private) in [(4, false), (3, true)] {
-        let mut graph = runtime.state.graph.clone();
+        let mut graph = runtime.state.mode.compile_view().graph.clone();
         for index in 0..count {
             let id = format!("next-{count}-{index}");
             graph.nodes.push(Node {
@@ -194,7 +194,7 @@ fn disabled_isolation_and_worker_limit_apply_to_every_batch_including_revisions(
                 .store
                 .load(&runtime.state.run_id)
                 .unwrap()
-                .isolated_workspaces,
+                .mode.compile_view().isolated_workspaces,
             Some(false)
         );
     }
@@ -213,8 +213,8 @@ fn private_workspaces_require_graph_mode_and_opt_in() {
         config.isolated_workspaces_enabled = enabled;
         if route == "serial" {
             runtime.open_direct_fixture(plan.nodes.remove(0).task, config, None).unwrap();
-            assert_eq!(runtime.state.isolated_workspaces, Some(false));
-            assert!(runtime.state.graph.nodes.is_empty() && runtime.state.plan.is_none());
+            assert_eq!(runtime.state.mode.compile_view().isolated_workspaces, Some(false));
+            assert!(runtime.state.mode.compile_view().graph.nodes.is_empty() && runtime.state.mode.compile_view().plan.is_none());
             assert!(runtime.state.projected_graph().nodes[0].isolated_workspace.is_none());
         } else {
             runtime.create(plan, config).unwrap();
@@ -223,7 +223,7 @@ fn private_workspaces_require_graph_mode_and_opt_in() {
         }
         let job = runtime.jobs().unwrap().remove(0);
         assert_eq!(Path::new(&job.execution.worktree), source);
-        assert!(runtime.state.batch_handoff.is_none());
+        assert!(runtime.state.mode.compile_view().batch_handoff.is_none());
     }
 }
 
@@ -257,7 +257,7 @@ fn batches_switch_shared_private_shared_private_and_deliver_before_dependents_ru
         finish_shared(&mut runtime, &root, "done");
         let mut branches = runtime.jobs().unwrap();
         assert_eq!(branches.len(), 4);
-        assert_eq!(runtime.state.isolated_workspaces, Some(true));
+        assert_eq!(runtime.state.mode.compile_view().isolated_workspaces, Some(true));
         assert_eq!(
             branches
                 .iter()
@@ -289,7 +289,7 @@ fn batches_switch_shared_private_shared_private_and_deliver_before_dependents_ru
         runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
         deliver_batch(&mut runtime);
         assert!(
-            runtime.state.publication.is_none(),
+            runtime.state.mode.compile_view().publication.is_none(),
             "intermediate delivery must not render graph completion"
         );
         let join = runtime.jobs().unwrap().remove(0);
@@ -396,7 +396,7 @@ fn queued_and_recovered_source_followups_obey_explicit_placement() {
                 .unwrap();
             runtime.jobs().unwrap();
             runtime.resume_node("owner").unwrap();
-            assert!(runtime.state.nodes["owner"].source_direct_recovery);
+            assert!(runtime.state.nodes["owner"].turn.standalone());
         }
         runtime
             .revise_graph(
@@ -433,14 +433,14 @@ fn approval_is_filesystem_only_and_native_admission_waits_for_a_private_batch() 
     );
     plan.nodes[0].isolated_workspace = Some(false);
     let (_temp, _source, mut runtime) = adaptive(true, plan, true, 0);
-    assert!(runtime.state.environment_baseline.is_none());
-    assert!(runtime.state.config.as_ref().unwrap().environment.is_none());
+    assert!(runtime.state.mode.compile_view().environment_baseline.is_none());
+    assert!(runtime.state.mode.compile_view().config.as_ref().unwrap().environment.is_none());
     let root = runtime.jobs().unwrap().remove(0);
     assert!(root.config.environment.is_none());
     finish_shared(&mut runtime, &root, "done");
     let jobs = runtime.jobs().unwrap();
     assert_eq!(jobs.len(), 4);
-    assert!(runtime.state.environment_baseline.is_some());
+    assert!(runtime.state.mode.compile_view().environment_baseline.is_some());
     assert!(jobs
         .iter()
         .all(|job| job.config.environment.is_some() && job.plan.environment.selected.is_some()));
@@ -453,7 +453,7 @@ fn restored_private_selection_initializes_native_inputs_before_dispatch() {
     #[cfg(feature = "fixture")]
     runtime.emit(EventKind::EnvironmentPolicyRequested).unwrap();
     runtime.approve().unwrap();
-    assert!(runtime.state.environment_baseline.is_none());
+    assert!(runtime.state.mode.compile_view().environment_baseline.is_none());
     let root = runtime.root.clone();
     drop(runtime);
     let mut restored = Runtime::open(&root).unwrap();
@@ -463,7 +463,7 @@ fn restored_private_selection_initializes_native_inputs_before_dispatch() {
     assert!(!job.in_source());
     assert!(job.config.environment.is_some());
     assert!(job.plan.environment.selected.is_some());
-    assert!(restored.state.environment_baseline.is_some());
+    assert!(restored.state.mode.compile_view().environment_baseline.is_some());
     let initialized = restored
         .state
         .events

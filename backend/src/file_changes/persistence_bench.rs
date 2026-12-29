@@ -23,7 +23,7 @@ fn summary(execution: &str, files: usize, source: &str) -> FileChangeSummary {
                 additions: 2,
                 deletions: 1,
                 is_running: false,
-                nodes: vec!["worker".into()],
+                owners: vec![Actor::Task("worker".into())],
                 execution_ids: vec![execution.into()],
                 source: Some(source.into()),
                 content_version: None,

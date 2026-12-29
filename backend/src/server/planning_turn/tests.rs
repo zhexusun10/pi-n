@@ -97,7 +97,7 @@ fn batched_output_preserves_delivery_offsets_and_one_metrics_fold() {
         _ => None,
     });
     assert_eq!(offset, Some((first.len() + tools.len()) as u64));
-    let live = &state.planning.as_ref().unwrap().roles["planner"];
+    let live = &state.mode.compile_view().planning.as_ref().unwrap().roles["planner"];
     assert_eq!(live.usage, metrics.usage);
     assert_eq!(live.tools, metrics.tools);
 }
@@ -129,7 +129,7 @@ fn file_and_rpc_previews_share_deduplication_and_revoke_unsafe_delivery() {
                 .count(),
             1
         );
-        assert!(runtime.state.graph.nodes.is_empty());
+        assert!(runtime.state.mode.compile_view().graph.nodes.is_empty());
     }
 
     let db = rusqlite::Connection::open(turn.input.root.join("events.sqlite")).unwrap();
@@ -142,7 +142,7 @@ fn file_and_rpc_previews_share_deduplication_and_revoke_unsafe_delivery() {
     assert!(!preview.publish(&service, &owner.owner, Ok(&Graph::default())));
     {
         let mut runtime = service.runtime.lock().unwrap();
-        assert_eq!(runtime.state.preview_graph.as_ref(), Some(&draft));
+        assert_eq!(runtime.state.mode.compile_view().preview_graph.as_ref(), Some(&draft));
         assert!(runtime.planner_batch_gate.upgrade().is_none());
         runtime.planner_batch_gate = Arc::downgrade(&gate);
     }

@@ -97,7 +97,7 @@ fn admission_survives_a_lost_stream_and_restart_before_run_started() {
         api_transport::Begin::Reply(409, _)));
     let rt = restarted.runtime.lock().unwrap();
     let state = rt.store.load(&run).unwrap();
-    assert_eq!(state.planning_id.as_deref(), Some(attempt.as_str()));
+    assert_eq!(state.mode.compile_view().planning_id.as_deref(), Some(attempt.as_str()));
     assert_eq!(state.events.iter().filter(|event|
         matches!(event.kind, EventKind::PlanningStarted { .. })).count(), 1);
 }

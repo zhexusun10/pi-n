@@ -234,8 +234,11 @@ try {
       assert.equal(git(repository, 'show', ':user.txt'), 'staged');
       assert.equal((await readFile(join(repository, 'user.txt'), 'utf8')).trim(), 'unstaged latest');
     } else {
-      assert.ok(state.mergers.some(m => m.node === (label === 'NODE_FANIN' ? 'merge:join' : 'merger')
-        && m.status === 'completed'));
+      const target = label === 'NODE_FANIN' ? { kind: 'node', value: 'join' } : { kind: 'publication' };
+      const merger = state.mergers.find(m => m.status === 'completed'
+        && m.mergerTarget?.kind === target.kind && m.mergerTarget.value === target.value);
+      assert.deepEqual(merger?.mergerTarget, target);
+      assert.equal(merger.node, label === 'NODE_FANIN' ? 'merge:join' : 'merger');
       assert.equal((await readFile(join(repository, 'shared.txt'), 'utf8')).replaceAll('\r\n', '\n'), 'left\nright\n');
     }
     const deliveredHead = git(repository, 'rev-parse', 'HEAD');

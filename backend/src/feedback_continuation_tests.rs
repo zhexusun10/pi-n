@@ -29,7 +29,7 @@ fn configured(shared: bool) -> (TempDir, PathBuf, Runtime) {
         .collect(),
     };
     let (temp, source, mut runtime) = setup(true, graph.clone());
-    let mut config = runtime.state.config.clone().unwrap();
+    let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
     config.max_feedback = 2;
     runtime.edit_draft_graph(graph, config).unwrap();
     runtime.approve().unwrap();
@@ -48,7 +48,7 @@ fn finish(runtime: &mut Runtime, job: &Job, output: &str) {
     let head = if job.in_source() {
         String::new()
     } else {
-        runtime.state.base.clone()
+        runtime.state.mode.compile_view().base.clone()
     };
     runtime
         .finish(&job.execution, Ok((head, output.into())))
@@ -102,21 +102,19 @@ fn feedback_continuation_keeps_memory_but_rebuilds_inputs_in_dependency_order() 
             let (owner, review, related) = invalidate(&mut runtime, stopped);
             assert!(
                 runtime.state.nodes["review"]
-                    .feedback_continuation
-                    .as_ref()
+                    .turn.feedback_continuation()
                     .unwrap()
                     .sender
             );
             assert!(
                 !runtime.state.nodes["related"]
-                    .feedback_continuation
-                    .as_ref()
+                    .turn.feedback_continuation()
                     .unwrap()
                     .sender
             );
-            assert!(runtime.state.nodes["later"].feedback_continuation.is_none());
+            assert!(runtime.state.nodes["later"].turn.feedback_continuation().is_none());
             assert!(runtime.state.nodes["unrelated"]
-                .feedback_continuation
+                .turn.feedback_continuation()
                 .is_none());
             assert_eq!(runtime.state.nodes["unrelated"].status, "completed");
             let repair = runtime.jobs().unwrap().remove(0);
@@ -155,7 +153,7 @@ fn feedback_continuation_keeps_memory_but_rebuilds_inputs_in_dependency_order() 
                 assert_eq!(job.parent_heads,
                     runtime.state.nodes["owner"].head.iter()
                         .filter(|head| !job.in_source() && !head.is_empty()
-                            && !runtime.state.published.heads.contains(head))
+                            && !runtime.state.mode.compile_view().published.heads.contains(head))
                         .cloned().collect::<Vec<_>>(),
                     "shared or already-delivered inputs are carried by source, never an empty Git ref");
                 assert!(!runtime
@@ -279,8 +277,7 @@ fn feedback_continuation_unset_wording_never_sends_a_placeholder_or_restarts_tas
         .contains("message is not configured"));
     assert_eq!(runtime.state.executions.len(), count);
     assert!(runtime.state.nodes["review"]
-        .feedback_continuation
-        .as_ref()
+        .turn.feedback_continuation()
         .unwrap()
         .instruction
         .is_none());
@@ -431,7 +428,7 @@ fn feedback_continuation_keeps_queued_human_messages_even_after_wording_was_boun
     finish(&mut runtime, &repair, "repaired");
     let nodes = runtime
         .state
-        .graph
+        .mode.compile_view().graph
         .nodes
         .iter()
         .filter(|node| node.id == "review")
@@ -494,8 +491,7 @@ fn feedback_continuation_second_round_skips_only_an_unwritten_session_fork() {
         finish(&mut runtime, review, "another issue\n<FEEDBACK>");
         runtime.drain_feedback().unwrap();
         let input = runtime.state.nodes["related"]
-            .feedback_continuation
-            .as_ref()
+            .turn.feedback_continuation()
             .unwrap();
         assert_eq!(
             input.anchor_execution_id,
@@ -508,13 +504,12 @@ fn feedback_continuation_second_round_skips_only_an_unwritten_session_fork() {
         );
         assert_eq!(
             runtime.state.nodes["review"]
-                .feedback_continuation
-                .as_ref()
+                .turn.feedback_continuation()
                 .unwrap()
                 .anchor_execution_id,
             review.execution.id
         );
-        assert_eq!(runtime.state.feedback.counts["review->owner"], 2);
+        assert_eq!(runtime.state.mode.compile_view().feedback.counts["review->owner"], 2);
     }
 }
 
@@ -544,10 +539,10 @@ fn feedback_continuation_queue_is_atomic_with_invalidation_and_budget() {
         &runtime.state,
         &runtime.store.load(&runtime.state.run_id).unwrap(),
     ] {
-        assert!(snapshot.feedback.counts.is_empty());
-        assert_eq!(snapshot.feedback.pending.len(), 1);
+        assert!(snapshot.mode.compile_view().feedback.counts.is_empty());
+        assert_eq!(snapshot.mode.compile_view().feedback.pending.len(), 1);
         assert_eq!(snapshot.nodes["owner"].status, "completed");
-        assert!(snapshot.nodes["review"].feedback_continuation.is_none());
+        assert!(snapshot.nodes["review"].turn.feedback_continuation().is_none());
     }
     db.execute_batch("DROP TRIGGER reject_continuation")
         .unwrap();

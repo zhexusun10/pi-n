@@ -16,7 +16,7 @@ impl PublicationAttempt {
     pub(crate) fn capture(runtime: &Runtime, run: &str) -> Result<Self, String> {
         let publication = runtime
             .state
-            .publication
+            .mode.compile_view().publication
             .as_ref()
             .ok_or("Missing publication state")?;
         let start = runtime.authorize_publication(run, publication)?;
@@ -63,7 +63,7 @@ impl Runtime {
         publication: &Publication,
     ) -> Result<(), String> {
         if self.is_serial()
-            || self.state.config.as_ref().is_none_or(|config| {
+            || self.state.mode.compile_view().config.as_ref().is_none_or(|config| {
                 !crate::path_identity::same_repository_binding(
                     &config.repository,
                     &publication.repository,
@@ -74,7 +74,7 @@ impl Runtime {
         }
         if self
             .state
-            .batch_handoff
+            .mode.compile_view().batch_handoff
             .as_ref()
             .is_some_and(|handoff| !handoff.recovery_execution_ids.is_empty())
         {
@@ -97,7 +97,7 @@ impl Runtime {
     pub(crate) fn publication_ready(&self, peers_running: bool) -> bool {
         self.state.phase == RunPhase::Publishing
             && self.publication_verification().is_none()
-            && (!peers_running || self.state.planner_workspaces())
+            && (!peers_running || self.state.is_compile())
     }
 
     /// An error, like success, belongs to a single durable handoff. A
@@ -116,7 +116,7 @@ impl Runtime {
         }
         let publication = self
             .state
-            .publication
+            .mode.compile_view().publication
             .as_ref()
             .ok_or("Missing publication state")?;
         if self.publication_start(run, publication)? != start {
@@ -158,7 +158,7 @@ impl Runtime {
             || publication.heads.is_empty()
             || !matches!(&start.kind, EventKind::PublicationStarted { repository, heads }
                 if heads == &publication.heads && repository == &publication.repository)
-            || self.state.publication.as_ref().is_none_or(|current| {
+            || self.state.mode.compile_view().publication.as_ref().is_none_or(|current| {
                 current.heads != publication.heads
                     || current.repository != publication.repository
                     || current.started_at != start.timestamp
@@ -174,7 +174,7 @@ impl Runtime {
     pub(crate) fn publication_verification(&self) -> Option<&str> {
         if self.state.is_direct() { return None; }
         let (pending, reason) = self.unconfirmed_publication.as_ref()?;
-        let publication = self.state.publication.as_ref()?;
+        let publication = self.state.mode.compile_view().publication.as_ref()?;
         (self.publication_start(&self.state.run_id, publication).ok() == Some(*pending))
             .then_some(reason.as_str())
     }

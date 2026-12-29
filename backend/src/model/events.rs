@@ -197,15 +197,6 @@ run_events! {
         },
     }
     Execution {
-        /// The first private Git input fixes the checkout for all of this Run's
-        /// publications, including retries. A detached checkout uses its commit.
-        SourceBranchBound = "source_branch_bound" {
-            branch: String,
-        },
-        /// Native Planner writes survive a failed/cancelled revision too.
-        SourceSnapshotted = "source_snapshotted" {
-            head: String,
-        },
         Paused = "paused" {
             paused: bool,
         },
@@ -423,6 +414,15 @@ run_events! {
         },
     }
     Graph {
+        /// The first private Git input fixes the checkout for all of this Run's
+        /// publications, including retries. A detached checkout uses its commit.
+        SourceBranchBound = "source_branch_bound" {
+            branch: String,
+        },
+        /// Native Planner writes survive a failed/cancelled revision too.
+        SourceSnapshotted = "source_snapshotted" {
+            head: String,
+        },
         Created = "created" {
             goal: String,
             graph: Graph,
@@ -686,6 +686,7 @@ impl EventKind {
                 return Err("Unsupported Planner summary route".into());
             }
             Self::Started { execution, .. } | Self::MergerStarted { execution } => {
+                execution.validate_actor(matches!(self, Self::MergerStarted { .. }))?;
                 require_revision(execution.revision)?;
                 if !execution.output.is_empty() {
                     return Err("Executions must start without inline output".into());

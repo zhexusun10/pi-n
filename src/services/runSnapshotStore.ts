@@ -172,6 +172,7 @@ export class RunSnapshotStore {
       (shareJson(snapshot.graph, this.view.graph) !== snapshot.graph || shareJson(snapshot.plan, this.view.plan) !== snapshot.plan);
     this.showView(overlay ? revokeDecisions({
       ...snapshot, graph: this.view.graph, plan: this.view.plan,
+      ...("previewGraphView" in this.view && { previewGraphView: this.view.previewGraphView }),
     }) : snapshot);
   }
   // Every durable path (including receipts, full fallback and reconstructed

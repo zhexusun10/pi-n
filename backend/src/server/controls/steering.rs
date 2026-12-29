@@ -48,7 +48,7 @@ impl Input {
         let id = if self.action == ControlAction::Intervene {
             let running = state.executions.iter().rfind(|e| e.node == node && e.status == "running");
             match (execution, running) {
-                (None, None) if state.nodes.get(&node).is_some_and(|n| n.status != "running") => {
+                (None, None) if state.nodes.get(&node).is_some_and(|n| n.status != crate::model::NodePhase::Running) => {
                     return self.passive(command, runtime, &node);
                 }
                 (None, Some(task)) => &task.id,

@@ -17,6 +17,8 @@ function activeEvents(state: Snapshot, node: string) {
   return branch.index.byNode.get(node)?.filter(e => branch.keep(node, e)) ?? [];
 }
 
+const publication = { kind: 'publication' as const };
+const composition = { kind: 'node' as const, value: 'task' };
 const task = { id: 'task', task: 'Start' };
 const work = executionFixture({ id: 'e', node: task.id, sessionId: 's', status: 'running', startedAt: 10, completedAt: null });
 
@@ -24,7 +26,7 @@ test('Direct and node projections share message claims and transcript identity w
   const node = { id: 'merger', task: 'original' };
   const attempt = { ...work, id: 'work', node: node.id, startedAt: 1 };
   const state: Snapshot = { ...emptySnapshot, runId: 'run', originalGoal: 'original', graph: { nodes: [node], edges: [] },
-    executions: [attempt], mergers: [{ ...attempt, id: 'publish' }], events: [
+    executions: [attempt], mergers: [{ ...attempt, id: 'publish', mergerTarget: publication }], events: [
       { sequence: 1, timestamp: 1, type: 'node_messaged', queued: true, instruction: 'follow-up', node: node.id },
       { sequence: 2, timestamp: 2, type: 'started', execution: attempt, message_sequences: [1] },
       { sequence: 3, timestamp: 3, type: 'steered', execution_id: 'work', node: node.id, request_id: 'a', instruction: 'same' },
@@ -54,7 +56,7 @@ test('Direct and node projections share message claims and transcript identity w
     execution_id: 'publish', instruction: 'publication', request_id: 'publication' }] };
   const mixed = { ...input, state: merged, index: indexExecutionEvents(merged.events) };
   assert.deepEqual(projectNodeMessages(mixed, node.id, false), messages);
-  assert.deepEqual(projectNodeMessages(mixed, node.id, true).map(message => message.text), ['publication']);
+  assert.deepEqual(projectNodeMessages(mixed, node.id, publication).map(message => message.text), ['publication']);
   assert.deepEqual(projectSerialTurns(mixed, node, state.executions), turns,
     'the Direct projection cannot adopt a same-named Merger receipt as a follow-up');
   const optimistic: ChatMessage = { ...local, id: 'merger-only', conversationKind: 'merger', executionId: 'publish', text: 'local merger' };
@@ -255,11 +257,11 @@ test('many identical rewritten sends hand off by ID in Direct, task and Merger, 
   const local = ids.map(pending).reverse().map(row => ({ ...row, text: 'rewritten' }));
   const visibleRequests = new Set(ids.slice().reverse());
   for (const merger of [false, true]) {
-    const state = merger ? { ...run, executions: [], mergers: [work] } : { ...run, executions: [work, retry] };
+    const state = merger ? { ...run, executions: [], mergers: [{ ...work, mergerTarget: publication }] } : { ...run, executions: [work, retry] };
     const entries = merger ? local.map(row => ({ ...row, conversationKind: 'merger' as const })) : local;
     for (const copies of [entries, entries.slice(512), []]) {
       const input = projection(events, copies, state);
-      const rows = projectNodeMessages(input, task.id, merger);
+      const rows = projectNodeMessages(input, task.id, merger && publication);
       assert.deepEqual(idsOf(rows), ids);
       if (!merger) {
         const [initial] = projectSerialTurns(input, task, state.executions);
@@ -275,36 +277,55 @@ test('many identical rewritten sends hand off by ID in Direct, task and Merger, 
   }
 });
 
+test('same display names do not merge unrelated conflicts or optimistic continuations', () => {
+  const node = 'planner';
+  const first = { ...work, node, id: 'publication', mergerTarget: publication };
+  const second = { ...work, node, id: 'composition', mergerTarget: composition };
+  const renamed = { ...first, node: 'renamed', id: 'renamed' };
+  const local = [first, second].map(merger => ({
+    ...pending('pending-' + merger.id, 0), node, delivery: undefined, executionId: undefined,
+    conversationKind: 'merger' as const, mergerPredecessorId: merger.id,
+  }));
+  const events = [first, second, renamed].map((item, i) => ({
+    ...sent(item.id, i), node: item.node, execution_id: item.id,
+  }));
+  const input = projection(events, local, { ...run, mergers: [first, second, renamed] });
+  assert.deepEqual(idsOf(projectNodeMessages(input, node, publication)), ['publication', 'renamed', 'pending-publication']);
+  assert.deepEqual(idsOf(projectNodeMessages(input, node, composition)), ['composition', 'pending-composition']);
+  assert.deepEqual(projectNodeMessages(input, node, false), []);
+});
+
 test('a replacement Merger never inherits local input from a retired conflict', () => {
   const node = 'merge:task';
-  const old = { ...work, id: 'old-helper', node, status: 'failed' };
-  const current = { ...work, id: 'new-helper', node };
+  const old = { ...work, id: 'old-helper', node, status: 'failed', mergerTarget: composition };
+  const current = { ...work, id: 'new-helper', node, mergerTarget: composition };
   const events: GraphEvent[] = [
     { ...sent('old', 0), node, execution_id: old.id },
-    { ...sent('continued', 1), type: 'merger_continued', node, execution_id: old.id },
+    { ...sent('continued', 1), type: 'merger_continued', node, previous_execution_id: 'earlier', execution_id: old.id },
     { ...sent('live', 2), node, execution_id: current.id },
   ];
-  const copy = (id: string, executionId?: string): ChatMessage => ({
-    ...pending(id, 0), node, conversationKind: 'merger', executionId, delivery: executionId ? 'steered' : undefined,
+  const copy = (id: string, executionId?: string, mergerPredecessorId?: string): ChatMessage => ({
+    ...pending(id, 0), node, conversationKind: 'merger', executionId, mergerPredecessorId, delivery: executionId ? 'steered' : undefined,
   });
-  const local = [copy('old', old.id), copy('late', old.id), copy('continued'), copy('live', current.id), copy('pending')];
+  const local = [copy('old', old.id), copy('late', old.id), copy('continued', undefined, 'earlier'),
+    copy('live', current.id), copy('pending', undefined, current.id)];
   const input = projection(events, local, { ...run, mergers: [old, current], executionHistory: {
     retiredIds: [old.id], editSequences: [], removedInputSequences: [2, 3], prefixes: [],
   } });
-  const rows = projectNodeMessages(input, node, true);
+  const rows = projectNodeMessages(input, node, composition);
   assert.deepEqual(idsOf(rows), ['live', 'pending']);
   assert.deepEqual(rows[0].files, local[3].files);
 });
 
 test('a different Merger opening cannot acknowledge any identified send by time or contents', () => {
-  const mergers = [{ ...work, status: 'failed', completedAt: 12 }, { ...work, id: 'continued', attempt: 2, startedAt: 15 }];
+  const mergers = [{ ...work, mergerTarget: publication, status: 'failed', completedAt: 12 }, { ...work, mergerTarget: publication, id: 'continued', attempt: 2, startedAt: 15 }];
   const opening = { ...sent('prior', 0), type: 'merger_continued', previous_execution_id: work.id, execution_id: 'continued', timestamp: 16 };
-  const copy: ChatMessage = { ...pending('opening', 0), files: undefined, conversationKind: 'merger', timestamp: 14,
+  const copy: ChatMessage = { ...pending('opening', 0), files: undefined, conversationKind: 'merger', mergerPredecessorId: work.id, timestamp: 14,
     executionId: undefined, delivery: undefined };
   const live = { ...pending('live', 0), executionId: 'continued', timestamp: 17 };
   const input = projection([opening], [copy, live, { ...copy, id: 'next', steerRequestId: 'next', timestamp: 20 }],
     { ...run, executions: [], mergers });
-  const rows = projectNodeMessages(input, task.id, true);
+  const rows = projectNodeMessages(input, task.id, publication);
   assert.deepEqual(idsOf(rows), ['prior', 'opening', 'live', 'next']);
   assert.equal(rows[0].files, undefined);
   assert.equal(rows[0].id, 'event-2');
@@ -312,7 +333,7 @@ test('a different Merger opening cannot acknowledge any identified send by time 
 
 test('a version resend and its recall on a Merger retry never reparent the first live request', () => {
   const retry = { ...work, id: 'retry', attempt: 2 };
-  const mergers = [{ ...work, status: 'failed' }, retry];
+  const mergers = [{ ...work, mergerTarget: publication, status: 'failed' }, { ...retry, mergerTarget: publication }];
   const state = { ...run, executions: [], mergers };
   const original = { ...pending('a', 0), executionId: retry.id, id: 'event-2' };
   const resend = newExecutionSteer(original, retry.id, 'b');
@@ -320,7 +341,7 @@ test('a version resend and its recall on a Merger retry never reparent the first
   const events = ['a', 'b'].map((id, i) => ({ ...sent(id, i), images: undefined, execution_id: retry.id }));
   for (const entries of [selected, []]) {
     const before = projection(events, entries, state);
-    const rows = projectNodeMessages(before, task.id, true);
+    const rows = projectNodeMessages(before, task.id, publication);
     assert.deepEqual(idsOf(rows), ['a', 'b']);
     assert.deepEqual(projectNodeMessages(before, task.id, false), []);
     const turns = buildConversationTurns<ConversationTurnShape>({ initialTurn: { id: 't', isInitial: true, executions: [mergers[0]] },
@@ -329,7 +350,7 @@ test('a version resend and its recall on a Merger retry never reparent the first
     assert.deepEqual(turns.map(turn => turn.executions.map(exec => exec.id)), [['e', 'retry']]);
     const after = projection([...events, { type: 'node_steer_status', sequence: 4, timestamp: 4,
       execution_id: retry.id, request_id: 'b', status: 'withdrawn' }], entries, state);
-    assert.deepEqual(idsOf(projectNodeMessages(after, task.id, true)), ['a']);
+    assert.deepEqual(idsOf(projectNodeMessages(after, task.id, publication)), ['a']);
   }
 });
 

@@ -49,7 +49,7 @@ fn seed_run(service: &Arc<Service>, repo: &Path, worktree: &Path) -> String {
     let mut runtime = service.runtime.lock().unwrap();
     runtime.state.run_id = run_id.clone();
     runtime.state.phase = "running".into();
-    runtime.state.config = Some(
+    runtime.state.mode.compile_mut().config = Some(
         serde_json::from_value(serde_json::json!({
             "repository": repo,
             "model": "test/model",
@@ -65,6 +65,7 @@ fn seed_run(service: &Arc<Service>, repo: &Path, worktree: &Path) -> String {
         },
     );
     runtime.state.executions.push(Execution {
+        merger_target: None,
         id: Uuid::new_v4().to_string(),
         node: "worker".into(),
         revision: 1,
@@ -84,7 +85,8 @@ fn seed_run(service: &Arc<Service>, repo: &Path, worktree: &Path) -> String {
         completed_at: Some(1),
         metrics: None,
     });
-    runtime.state.mergers.push(Execution {
+    runtime.state.mode.compile_mut().mergers.push(Execution {
+        merger_target: Some(crate::model::MergerTarget::Node("worker".into())),
         id: Uuid::new_v4().to_string(),
         node: "merge:worker".into(),
         revision: 1,
@@ -205,7 +207,7 @@ fn direct_attachments_pin_the_run_repository_without_a_graph() {
             model: "test/model".into(),
             ..Default::default()
         }, None).unwrap();
-        assert!(runtime.state.config.is_none() && runtime.state.graph.nodes.is_empty());
+        assert!(runtime.state.mode.compile_view().config.is_none() && runtime.state.mode.compile_view().graph.nodes.is_empty());
         runtime.state.run_id.clone()
     };
     assert_eq!(super::resolve_repo_path(&service, None), repo);
@@ -236,13 +238,14 @@ fn run_scoped_uploads_work_for_planner_node_and_merger_even_during_publication_w
     let run_id = seed_run(&service, &repo, &worktree);
     service.runtime.lock().unwrap().state.phase = "publishing".into();
 
-    for node in [None, Some("worker"), Some("merge:worker")] {
-        let uploaded = dispatch(
-            &service,
-            UPLOAD,
-            upload_body(&repo, Some(&run_id), node, "Ynl0ZXM="),
-        )
-        .unwrap();
+    let mut merger = upload_body(&repo, Some(&run_id), None, "Ynl0ZXM=");
+    merger["mergerId"] = service.runtime.lock().unwrap().state.mode.compile_view().mergers[0].id.clone().into();
+    for body in [
+        upload_body(&repo, Some(&run_id), None, "Ynl0ZXM="),
+        upload_body(&repo, Some(&run_id), Some("worker"), "Ynl0ZXM="),
+        merger,
+    ] {
+        let uploaded = dispatch(&service, UPLOAD, body).unwrap();
         let path = uploaded["path"].as_str().unwrap();
         assert!(path.contains(&format!("/attachment-inputs/{run_id}/")));
         assert_eq!(fs::read(path).unwrap(), b"bytes");
@@ -261,6 +264,60 @@ fn run_scoped_uploads_work_for_planner_node_and_merger_even_during_publication_w
         .owned_cleanup_targets(&run_id)
         .unwrap();
     assert!(owned.contains(&Target::data(attachment_inputs::BUCKET, &run_id)));
+}
+
+#[test]
+fn graph_literal_node_attachments_are_independent_of_mergers() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    let service = service_with_root(&temp.path().join("data"));
+    let run = seed_run(&service, &repo, &repo);
+    // A real Merger alone must not authorize a task upload with the same name.
+    let merger_id = service.runtime.lock().unwrap().state.mode.compile_view().mergers[0].id.clone();
+    assert!(dispatch(&service, UPLOAD, upload_body(&repo, Some(&run), Some("merge:worker"), "YWI=")).is_err());
+    for name in ["merger", "merge:other", "merge:worker"] {
+        {
+            let mut runtime = service.runtime.lock().unwrap();
+            let state = &mut runtime.state;
+            state.nodes.insert(name.into(), NodeState::default());
+            let mut execution = state.executions[0].clone();
+            execution.id = Uuid::new_v4().to_string();
+            execution.node = name.into();
+            state.executions.push(execution);
+        }
+        let upload = upload_body(&repo, Some(&run), Some(name), "YWI=");
+        let saved = dispatch(&service, UPLOAD, upload.clone()).unwrap();
+        dispatch(&service, DELETE, serde_json::json!({
+            "repository": repo, "runId": run, "node": name, "filename": saved["path"],
+        })).unwrap();
+
+        let mut runtime = service.runtime.lock().unwrap();
+        let attempt = runtime.state.executions.last().unwrap().id.clone();
+        runtime.state.superseded_execution_ids.push(attempt);
+        drop(runtime);
+        assert!(dispatch(&service, UPLOAD, upload).is_err());
+    }
+
+    let mut merger = upload_body(&repo, Some(&run), None, "YWI=");
+    merger["mergerId"] = merger_id.into();
+    let saved = dispatch(&service, UPLOAD, merger.clone()).unwrap();
+    let delete = serde_json::json!({
+        "repository": repo, "runId": run, "filename": saved["path"], "mergerId": merger["mergerId"],
+    });
+    let worker_id = service.runtime.lock().unwrap().state.executions[0].id.clone();
+    for (command, body) in [(UPLOAD, &merger), (DELETE, &delete)] {
+        let mut invalid = body.clone();
+        invalid["node"] = "worker".into();
+        assert!(dispatch(&service, command, invalid).is_err());
+        let mut invalid = body.clone();
+        invalid["mergerId"] = worker_id.clone().into();
+        assert!(dispatch(&service, command, invalid).is_err());
+        let mut invalid = body.clone();
+        invalid.as_object_mut().unwrap().remove("runId");
+        assert!(dispatch(&service, command, invalid).is_err());
+    }
+    dispatch(&service, DELETE, delete).unwrap();
 }
 
 #[test]

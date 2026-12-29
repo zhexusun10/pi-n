@@ -9,7 +9,7 @@ mod merger;
 mod publication;
 mod validation;
 pub use merger::{continue_merger_for_node, resolve_with_merger};
-pub(crate) use merger::{merger_prompt, MergerContinuation, MergerRequest, MergerTarget, MergerResult, merger_terminal};
+pub(crate) use merger::{merger_prompt, MergerContinuation, MergerRequest, MergerResult, merger_terminal};
 pub use publication::publication_workspace;
 pub(crate) use publication::journal::RunDelivery;
 pub(crate) use validation::ResolutionError;
@@ -824,6 +824,7 @@ mod tests {
         let session_dir = temp.path().join("mergers").join(&prev_id);
         fs::create_dir_all(&session_dir).unwrap();
         let make_exec = |id: &str| crate::model::Execution {
+            merger_target: Some(crate::model::MergerTarget::Node("target".into())),
             id: id.into(),
             node: "merge:target".into(),
             revision: 1,
@@ -913,6 +914,7 @@ mod tests {
         let session_dir = temp.path().join("mergers").join(&prev_id);
         fs::create_dir_all(&session_dir).unwrap();
         let make_exec = |id: &str| crate::model::Execution {
+            merger_target: Some(crate::model::MergerTarget::Publication),
             id: id.into(),
             node: "merger".into(),
             revision: 1,

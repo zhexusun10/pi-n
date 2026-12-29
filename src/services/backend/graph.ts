@@ -14,5 +14,19 @@ export const graphApi = {
   },
   updateUnstartedNodeTask: (runId: string, node: string, oldTask: string, task: string, branchSequence: number) =>
     request("update_unstarted_node_task", { runId, node, oldTask, task, branchSequence }),
+  async previewManualNode(runId: string, eventCursor: number, node: ManualNodeRequest, signal?: AbortSignal) {
+    if (!wireId(runId) || !wireSequence(eventCursor)) throw new Error("Invalid manual node target");
+    const preview = await request("preview_manual_node", { runId, eventCursor, request: node }, signal);
+    if (preview?.runId !== runId || preview.eventCursor !== eventCursor ||
+        typeof preview.invalidFeedback !== "boolean" || !Array.isArray(preview.completed) ||
+        (preview.invalidFeedback && preview.completed.length !== 0) ||
+        preview.completed.some(item => !item || typeof item.id !== "string" || !item.id ||
+          !wireSequence(item.revision) || (item.head !== null && typeof item.head !== "string") ||
+          !wireId(item.executionId)) ||
+        new Set(preview.completed.map(item => item.id)).size !== preview.completed.length) {
+      throw new Error("Invalid manual node preview");
+    }
+    return preview;
+  },
   addManualNode: (runId: string, node: ManualNodeRequest) => request("add_manual_node", { runId, request: node }),
 };

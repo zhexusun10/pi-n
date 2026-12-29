@@ -80,7 +80,7 @@ fn session(runtime: &Runtime, repository: &Path) -> ApiResult<Option<(PathBuf, S
     let state = &runtime.state;
     let root = &runtime.root;
     state.events.iter().find_map(Event::planner_id)
-        .or(state.planning_id.as_deref())
+        .or(state.mode.compile_view().planning_id.as_deref())
         .filter(|id| is_valid_planning_id(id))
         .ok_or("No persisted Planner conversation")?;
     let (directory, session) = planner_session_for_workspace(root, repository, state)?;

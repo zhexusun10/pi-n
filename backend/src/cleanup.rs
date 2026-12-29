@@ -293,7 +293,7 @@ pub(crate) fn remember_event_with_plan_type(
         | EventKind::Started { .. }
         | EventKind::MergerStarted { .. }
         | EventKind::GraphRevised { .. }
-        | EventKind::ManualGraphRevised { .. } => state.config.as_ref(),
+        | EventKind::ManualGraphRevised { .. } => state.mode.compile_view().config.as_ref(),
         _ => None,
     };
     if let Some(config) = config.filter(|_| plan_type != Some("serial")) {
@@ -368,7 +368,7 @@ pub(crate) fn manifest(
     deleted: bool,
 ) -> Result<Manifest, String> {
     let mut targets = store.owned_cleanup_targets(&state.run_id)?;
-    if let Some(config) = state.config.as_ref().filter(|_| !state.is_direct()) {
+    if let Some(config) = state.mode.compile_view().config.as_ref().filter(|_| !state.is_direct()) {
         match configuration_targets(root, &state.run_id, config, true) {
             Ok(current) => targets.extend(current),
             Err(_)
@@ -380,7 +380,7 @@ pub(crate) fn manifest(
     }
     let planning = crate::workspace_cleanup::planning_ids(root, state)?;
     let unresolved_repository = state
-        .config
+        .mode.compile_view().config
         .as_ref()
         .filter(|config| {
             !state.is_direct()
@@ -396,7 +396,7 @@ pub(crate) fn manifest(
         for execution in &state.executions {
             targets.insert(Target::data("sessions", &execution.id));
         }
-        for execution in &state.mergers {
+        for execution in &state.mode.compile_view().mergers {
             targets.insert(Target::data("mergers", &execution.id));
         }
         for event in &state.events {
@@ -416,7 +416,7 @@ pub(crate) fn manifest(
         // Automatic discovery can materialize records before its first
         // EnvironmentPolicyResolved transaction commits (or after a crash).
         if !state.is_direct()
-            && state.environment_policy.is_some()
+            && state.mode.compile_view().environment_policy.is_some()
             && Uuid::parse_str(&state.run_id).is_ok()
         {
             targets.insert(Target::data("environments", &state.run_id));
@@ -517,11 +517,11 @@ impl RunRetention {
                 }
             }
         };
-        add(&state.base);
-        if let Some(head) = &state.published.head {
+        add(&state.mode.compile_view().base);
+        if let Some(head) = &state.mode.compile_view().published.head {
             add(head);
         }
-        for head in &state.published.heads {
+        for head in &state.mode.compile_view().published.heads {
             add(head);
         }
         for node in state.nodes.values() {
@@ -534,7 +534,7 @@ impl RunRetention {
                 }
             }
         }
-        for execution in state.executions.iter().chain(state.mergers.iter()) {
+        for execution in state.executions.iter().chain(state.mode.compile_view().mergers.iter()) {
             add(&execution.before);
             if let Some(head) = &execution.after {
                 add(head);
@@ -558,7 +558,7 @@ impl RunRetention {
                 _ => {}
             }
         }
-        if let Some(descriptor) = &state.published.result {
+        if let Some(descriptor) = &state.mode.compile_view().published.result {
             if !descriptor.result.code_ref.is_empty() {
                 protected.insert(descriptor.result.code_ref.clone());
                 retained_views.insert(descriptor.result.code_ref.clone());
@@ -570,7 +570,7 @@ impl RunRetention {
                 }
             }
         }
-        if let Some(exec) = &state.published.execution {
+        if let Some(exec) = &state.mode.compile_view().published.execution {
             if !exec.input.code_ref.is_empty() {
                 protected.insert(exec.input.code_ref.clone());
                 retained_views.insert(exec.input.code_ref.clone());
@@ -605,7 +605,7 @@ fn latest_batch_result_is_current(state: &Snapshot) -> bool {
 /// Explicit fixed-layout policies retain workspaces across completion.
 pub(crate) fn retains_managed_environment_workspaces(root: &Path, state: &Snapshot) -> bool {
     let Some(policy) = state
-        .config
+        .mode.compile_view().config
         .as_ref()
         .and_then(|config| config.environment.as_ref())
     else {
@@ -615,13 +615,13 @@ pub(crate) fn retains_managed_environment_workspaces(root: &Path, state: &Snapsh
         return true;
     }
     if state
-        .published.execution
+        .mode.compile_view().published.execution
         .as_ref()
         .is_some_and(|execution| matches!(execution.status.as_str(), "running" | "failed"))
     {
         return true;
     }
-    let Some(descriptor) = state.published.result.as_ref() else {
+    let Some(descriptor) = state.mode.compile_view().published.result.as_ref() else {
         return false;
     };
     if !latest_batch_result_is_current(state) {
@@ -637,12 +637,12 @@ pub(crate) fn retains_managed_environment_workspaces(root: &Path, state: &Snapsh
 
 pub(crate) fn has_undelivered_private_results(state: &Snapshot) -> bool {
     !state.undelivered_private_heads(None, None).is_empty()
-        || state.published.execution.as_ref().is_some_and(|execution| {
+        || state.mode.compile_view().published.execution.as_ref().is_some_and(|execution| {
             execution.status == "completed"
                 && execution.result.as_ref().is_some_and(|result| {
                     !result.code_ref.is_empty()
-                        && state.published.head.as_ref() != Some(&result.code_ref)
-                        && !state.published.heads.contains(&result.code_ref)
+                        && state.mode.compile_view().published.head.as_ref() != Some(&result.code_ref)
+                        && !state.mode.compile_view().published.heads.contains(&result.code_ref)
                 })
         })
 }
@@ -656,8 +656,8 @@ pub(crate) fn retains_workspaces(root: &Path, state: &Snapshot) -> bool {
     }
     let serial = state.is_direct();
     !serial
-        && (!state.feedback.pending.is_empty()
-            || state.nodes.values().any(|node| node.status != "completed")
+        && (!state.mode.compile_view().feedback.pending.is_empty()
+            || state.nodes.values().any(|node| node.status != crate::model::NodePhase::Completed)
             || has_undelivered_private_results(state))
 }
 
@@ -693,14 +693,14 @@ fn execute_inner(root: &Path, store: &Store, task: &Task, detach: bool) -> Resul
             if matches!(
                 state.phase,
                 RunPhase::Planning | RunPhase::Publishing | RunPhase::Merging | RunPhase::LaunchingResult
-            ) || state.nodes.values().any(|node| node.status == "running")
+            ) || state.nodes.values().any(|node| node.status == crate::model::NodePhase::Running)
                 || state
                     .executions
                     .iter()
-                    .chain(&state.mergers)
+                    .chain(&state.mode.compile_view().mergers)
                     .any(|execution| execution.status == "running")
                 || state
-                    .published.execution
+                    .mode.compile_view().published.execution
                     .as_ref()
                     .is_some_and(|execution| execution.status == "running")
             {

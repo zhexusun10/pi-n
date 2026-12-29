@@ -33,7 +33,7 @@ pub(super) fn merger_query(state: &Snapshot) -> String {
 }
 
 fn handoff_merger_query(state: &Snapshot) -> Option<String> {
-    let consumers = &state.batch_handoff.as_ref()?.consumers;
+    let consumers = &state.mode.compile_view().batch_handoff.as_ref()?.consumers;
     // Readers are pinned at dispatch. The current topology can include other
     // consumers that did not request this publication.
     (!consumers.is_empty())
@@ -42,7 +42,7 @@ fn handoff_merger_query(state: &Snapshot) -> Option<String> {
 
 fn handoff_objective(state: &Snapshot, targets: BTreeSet<&str>) -> String {
     let tasks: Vec<_> = state
-        .graph
+        .mode.compile_view().graph
         .nodes
         .iter()
         .filter(|node| targets.contains(node.id.as_str()))
@@ -137,8 +137,11 @@ mod tests {
 
     fn state(events: Vec<EventKind>) -> Snapshot {
         Snapshot {
+            mode: crate::model::CompileState {
+                graph: Graph::default(),
+                ..Default::default()
+            }.into(),
             original_goal: "Refactor login".into(),
-            graph: Graph::default(),
             events: events
                 .into_iter()
                 .enumerate()
@@ -154,7 +157,7 @@ mod tests {
 
     fn handoff_state() -> Snapshot {
         let mut snapshot = state(vec![planner_steer("global", "A global user follow-up")]);
-        snapshot.graph.nodes = [
+        snapshot.mode.compile_mut().graph.nodes = [
             ("left", "Implement the left branch"),
             ("right", "Implement the right branch"),
             ("qa", "Integrate both branches and run build plus visual QA"),
@@ -168,7 +171,7 @@ mod tests {
             task: task.into(),
         })
         .collect();
-        snapshot.graph.edges = [("left", "qa"), ("right", "qa"), ("qa", "later")]
+        snapshot.mode.compile_mut().graph.edges = [("left", "qa"), ("right", "qa"), ("qa", "later")]
             .into_iter()
             .map(|(from, to)| Edge {
                 from: from.into(),
@@ -177,7 +180,7 @@ mod tests {
             })
             .collect();
         snapshot.nodes = snapshot
-            .graph
+            .mode.compile_view().graph
             .nodes
             .iter()
             .map(|node| {
@@ -192,11 +195,11 @@ mod tests {
                 )
             })
             .collect();
-        snapshot.batch_handoff = Some(BatchHandoff {
+        snapshot.mode.compile_mut().batch_handoff = Some(BatchHandoff {
             recovery_execution_ids: vec![],
             consumers: vec!["qa".into()],
         });
-        snapshot.publication = Some(Publication {
+        snapshot.mode.compile_mut().publication = Some(Publication {
             repository: "/source".into(),
             heads: vec!["head-left".into(), "head-right".into()],
             status: "publishing".into(),
@@ -211,10 +214,10 @@ mod tests {
     #[test]
     fn dag_merger_objective_uses_only_the_readers_of_this_receipt() {
         let mut state = handoff_state();
-        for node in &mut state.graph.nodes {
+        for node in &mut state.mode.compile_mut().graph.nodes {
             node.isolated_workspace = Some(!matches!(node.id.as_str(), "qa" | "later"));
         }
-        state.graph.edges.push(Edge {
+        state.mode.compile_mut().graph.edges.push(Edge {
             from: "left".into(),
             to: "unrelated".into(),
             feedback: false,
@@ -223,7 +226,7 @@ mod tests {
         state.nodes.get_mut("unrelated").unwrap().status = "running".into();
         assert!(!merger_query(&state).contains("Node unrelated:"));
 
-        state.graph.edges.push(Edge {
+        state.mode.compile_mut().graph.edges.push(Edge {
             from: "right".into(),
             to: "later".into(),
             feedback: false,
@@ -231,7 +234,7 @@ mod tests {
         let query = merger_query(&state);
         assert!(query.contains("Node qa:"));
         assert!(!query.contains("Node unrelated:") && !query.contains("Node later:"));
-        state.batch_handoff.as_mut().unwrap().consumers.clear();
+        state.mode.compile_mut().batch_handoff.as_mut().unwrap().consumers.clear();
         assert!(merger_query(&state).starts_with(&state.original_goal));
     }
 
@@ -269,9 +272,9 @@ mod tests {
     #[test]
     fn handoff_merger_objective_uses_recorded_readers_even_after_feedback_drains() {
         let mut snapshot = handoff_state();
-        snapshot.batch_handoff.as_mut().unwrap().consumers = vec!["qa".into(), "left".into()];
+        snapshot.mode.compile_mut().batch_handoff.as_mut().unwrap().consumers = vec!["qa".into(), "left".into()];
         snapshot.nodes.get_mut("left").unwrap().status = "dirty".into();
-        snapshot.graph.edges.push(Edge {
+        snapshot.mode.compile_mut().graph.edges.push(Edge {
             from: "right".into(), to: "unrelated".into(), feedback: false,
         });
         let query = merger_query(&snapshot);
@@ -292,9 +295,9 @@ mod tests {
     #[test]
     fn final_batch_publication_keeps_user_goal_and_requests() {
         let mut snapshot = handoff_state();
-        snapshot.batch_handoff.as_mut().unwrap().consumers.clear();
+        snapshot.mode.compile_mut().batch_handoff.as_mut().unwrap().consumers.clear();
         for node in snapshot.nodes.values_mut() {
-            node.status = "completed".into();
+            node.status = crate::model::NodePhase::Completed;
         }
         let query = merger_query(&snapshot);
         assert!(query.starts_with("Refactor login\n\n<user further request>"));
@@ -316,7 +319,7 @@ mod tests {
         };
         append(EventKind::Created {
             goal: original.original_goal.clone(),
-            graph: original.graph.clone(),
+            graph: original.mode.compile_view().graph.clone(),
             config: serde_json::from_value(
                 serde_json::json!({"repository": "/source", "model": "fixture"}),
             )
@@ -349,10 +352,10 @@ mod tests {
         });
         append(EventKind::PublicationStarted {
             repository: "/source".into(),
-            heads: original.publication.unwrap().heads,
+            heads: original.mode.compile_view().publication.clone().unwrap().heads,
         });
         let execution: Execution = serde_json::from_value(serde_json::json!({
-            "id": "handoff-merger", "node": "merger", "revision": 1, "attempt": 1, "sessionId": "handoff-merger",
+            "id": "handoff-merger", "node": "merger", "mergerTarget": crate::model::MergerTarget::Publication, "revision": 1, "attempt": 1, "sessionId": "handoff-merger",
             "worktree": "/private", "before": "base", "status": "running", "startedAt": 0,
         })).unwrap();
         append(EventKind::MergerStarted { execution });
@@ -367,14 +370,14 @@ mod tests {
         };
         crate::model::apply(&mut snapshot, &event);
         snapshot
-            .graph
+            .mode.compile_mut().graph
             .nodes
             .iter_mut()
             .find(|node| node.id == "qa")
             .unwrap()
             .task = "A revised QA task".into();
         for node in snapshot.nodes.values_mut() {
-            node.status = "completed".into();
+            node.status = crate::model::NodePhase::Completed;
         }
         assert!(!merger_query(&snapshot).contains("Node qa:"));
         assert_eq!(merger_query_at_start(&snapshot, "handoff-merger"), before);

@@ -18,7 +18,8 @@ const directOpened = { type: "direct_opened", sequence: 1, timestamp: 1 };
 function admittedDirect(runId, goal, cursor = 1, paused = false) {
   const observation = runFixture(runId, cursor, paused
     ? { direct: "resume", canResume: true, allow: ["resume"] }
-    : { direct: "none", active: true, live: true });
+    : { direct: "none", active: true, live: true,
+        workbench: { directStop: { directStartIndex: 0, directStartSequence: cursor } } });
   return { ...empty, ...observation, config, planType: "serial", phase: paused ? "paused" : "running", paused,
     originalGoal: goal, graph: { nodes: [{ id: "task", task: goal }], edges: [] },
     nodes: { task: { status: "waiting", revision: 1, ...(paused ? { canResume: true } : { pendingWork: "dispatch" }) } },
@@ -1601,7 +1602,7 @@ test("sidebar summaries seed live status and watchdogs without polling settled R
   const snapshots = {
     done: { ...fast, ...settledFixture("done", 1) },
     background: { ...fast, ...runFixture("background", 1, { active: true, live: true, scheduling: true }), phase: "running" },
-    standalone: { ...fast, ...runFixture("standalone", 1, { active: true, live: true, activity: ["mergerRunning"] }), mergers: [{ id: "merger", node: "merger", status: "running", output: "" }] },
+    standalone: { ...fast, ...runFixture("standalone", 1, { active: true, live: true, activity: ["mergerRunning"] }), mergers: [{ id: "merger", node: "merger", mergerTarget: { kind: "publication" }, status: "running", output: "" }] },
   };
   const summaries = fixtureSummaries(Object.values(snapshots)).map(item => ({ ...item, title: item.runId }));
   const { context, page, errors, calls } = await app(async (route, command, body) => {
@@ -1609,6 +1610,10 @@ test("sidebar summaries seed live status and watchdogs without polling settled R
       await route.fulfill({ headers: { "x-pi-n-events": "1" }, json: { result: {
         ...bootstrap, snapshot: empty, conversations: summaries, runs: Object.keys(snapshots),
       } } });
+      return true;
+    }
+    if (command === "snapshot") {
+      await route.fulfill({ json: { result: snapshots[body.runId] } });
       return true;
     }
     if (command === "snapshot_if_changed") {
@@ -1624,15 +1629,22 @@ test("sidebar summaries seed live status and watchdogs without polling settled R
     snapshots.background = { ...snapshots.background, ...settledFixture("background", 2), phase: "completed" };
     // No SSE change is delivered: the bounded watchdog must see completion.
     await page.clock.runFor(4500);
-    await until(async () => await page.locator('[data-run-id="background"] .run-dot').count() === 0);
-    const withoutDotWidth = await page.locator('[data-run-id="background"] .run-title-text').evaluate(el => el.getBoundingClientRect().width);
-    assert.ok(withoutDotWidth > withDotWidth + 10,
-      `title should expand to fill the card after the pulse disappears (${withDotWidth} -> ${withoutDotWidth})`);
+    const card = page.locator('[data-run-id="background"]');
+    const unread = card.locator(".run-dot.is-unread");
+    await unread.waitFor();
+    assert.equal(await card.getAttribute("aria-description"), "Unread");
+    assert.equal(await unread.evaluate(el => getComputedStyle(el).animationName), "none");
+    assert.notEqual(await unread.evaluate(el => getComputedStyle(el).boxShadow), "none");
     const polls = calls.filter(call => call.command === "snapshot_if_changed").map(call => call.body.runId);
     assert.ok(polls.includes("background"));
     assert.ok(polls.includes("standalone"), "a running standalone Merger is watched even in completed phase");
     assert.equal(polls.includes("done"), false);
     assert.equal(calls.filter(call => call.command === "history").length, 0);
+    await unread.click();
+    await card.locator(".run-dot").waitFor({ state: "detached" });
+    const withoutDotWidth = await card.locator(".run-title-text").evaluate(el => el.getBoundingClientRect().width);
+    assert.ok(withoutDotWidth > withDotWidth + 10,
+      `title should expand after reading the result (${withDotWidth} -> ${withoutDotWidth})`);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -1716,7 +1728,7 @@ test("sidebar keeps the live dot through planning, follow-ups and standalone Mer
     // A settled source-direct edit also leaves `followup` behind it.
     edited: { ...fast, ...runFixture("edited", 1), phase: "followup" },
     // A standalone publication Merger leaves the Run phase `completed`.
-    standalone: { ...fast, ...runFixture("standalone", 1, { active: true, live: true, activity: ["mergerRunning"] }), mergers: [running] },
+    standalone: { ...fast, ...runFixture("standalone", 1, { active: true, live: true, activity: ["mergerRunning"] }), mergers: [{ ...running, mergerTarget: { kind: "publication" } }] },
     settled: { ...fast, ...settledFixture("settled", 1) },
   };
   const summaries = fixtureSummaries(Object.values(snapshots)).map(item => ({ ...item, title: item.runId }));
@@ -1740,15 +1752,15 @@ test("sidebar keeps the live dot through planning, follow-ups and standalone Mer
     assert.equal(await page.locator('[data-run-id="settled"] .run-dot').count(), 0, "a settled Run keeps its card quiet");
     assert.equal(await page.locator('[data-run-id="edited"] .run-dot').count(), 0, "a settled source-direct edit is not live work");
     snapshots.standalone = { ...snapshots.standalone, ...settledFixture("standalone", 2),
-      mergers: [{ ...running, status: "success" }] };
-    // No SSE change is delivered: the bounded watchdog must retire the dot.
+      mergers: [{ ...running, mergerTarget: { kind: "publication" }, status: "success" }] };
+    // No SSE change is delivered: the bounded watchdog must replace the pulse with the unread light.
     await page.clock.runFor(4500);
-    await until(async () => await page.locator('[data-run-id="standalone"] .run-dot').count() === 0);
+    await page.locator('[data-run-id="standalone"] .run-dot.is-unread').waitFor();
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
 
-test("sidebar shows the pulse immediately on submit, clears it on detached completion, and keeps scrollable cards unclipped", { timeout: 30_000 }, async () => {
+test("sidebar pulses immediately on submit, marks detached completion unread, and keeps scrollable cards unclipped", { timeout: 30_000 }, async () => {
   let releasePlan;
   const planGate = new Promise(resolve => { releasePlan = resolve; });
   const manySummaries = Array.from({ length: 50 }, (_, i) => ({
@@ -1802,15 +1814,14 @@ test("sidebar shows the pulse immediately on submit, clears it on detached compl
     assert.equal(await pendingCard.locator(".running-pulse").count(), 1, "pulse must appear immediately without waiting for backend");
     const pendingTitleWidth = await pendingCard.locator(".run-title-text").evaluate(el => el.getBoundingClientRect().width);
 
-    // Navigate away before planning finishes; completing in the background must retire the dot immediately.
+    // Navigating away before admission must leave an unread light on the durable card.
     await page.locator(".runs-label .sidebar-add-btn").click();
     releasePlan();
     const durableCard = page.locator('.run-item[data-run-id="fresh-run"]');
     await durableCard.waitFor();
-    await until(async () => await durableCard.locator(".run-dot").count() === 0);
+    await durableCard.locator(".run-dot.is-unread").waitFor();
     const settledTitleWidth = await durableCard.locator(".run-title-text").evaluate(el => el.getBoundingClientRect().width);
-    assert.ok(settledTitleWidth > pendingTitleWidth + 10,
-      `title should expand to occupy the full card after pulse disappears (${pendingTitleWidth} -> ${settledTitleWidth})`);
+    assert.equal(settledTitleWidth, pendingTitleWidth, "the steady light reuses the pulse slot");
     assert.deepEqual(errors, []);
   } finally {
     releasePlan();
@@ -2243,7 +2254,7 @@ for (const action of ["Settings save", "conversation reopen"]) test(`a delayed $
     current = completed;
     await page.clock.runFor(3_000);
     if (saving) await status.filter({ hasText: "Completed" }).waitFor();
-    else await card.locator(".run-dot").waitFor({ state: "detached" });
+    else await card.locator(".running-pulse").waitFor({ state: "detached" });
     await pending.fulfill({ json: { result: saving ? { ...bootstrap, snapshot: running } : running } });
     if (saving) await page.locator(".settings-modal").waitFor({ state: "detached" });
     await status.waitFor();

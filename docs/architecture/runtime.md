@@ -133,6 +133,30 @@ Replay describes what was recorded. Running locally requires additional checks:
   for the bound ID. Failed resume cleanup touches only new, complete,
   empty session files.
 
+### Mode data and graph edits
+
+`Snapshot` carries the common journal, executions, conversation and accounting
+facts. [RunData](../../backend/src/model/mode.rs) holds a single payload for
+the current entry. Direct owns the source profile. Compile owns the draft,
+immutable compiled topology, review, feedback, Merger attempts and publication
+evidence. The V1 decoder selects the configuration schema by `RunEntry` and
+validates the task projection before accepting a Direct checkpoint.
+
+[NodePhase, NodeTurn and RecoveryState](../../backend/src/model/node_state.rs)
+separate writer progress, intent and recovery. The V1 adapter checks the
+persisted combinations when reconstructing a turn. [Actor](../../backend/src/model/actor.rs)
+records ownership independently of card text. A publication Merger and a
+task called `merger` can coexist in the same Run.
+
+The Planner RPC and the file tool both call the
+[Rust graph editor](../../backend/src/compiler/edit.rs). The file adapter
+passes one observed graph, protection set and edit batch to `--edit-graph`.
+It prepares the report before replacing the file atomically. The Runtime
+projects the accepted graph under the same edit gate. The RPC persists the
+same candidate before acknowledging the edit. The browser uses the
+projection cursor to reject stale previews and keeps the previous graph
+while it waits for an accepted candidate.
+
 ### Workbench ownership
 
 [The conversation workbench](../../src/features/conversation/useConversationWorkbench.ts)
@@ -208,9 +232,16 @@ the message or edit. Retry only the resume. In Direct, use the live
 `workbench.directRecovery` action and its recovery sequence. A cold
 projection cannot certify that a process is still alive.
 
-Manual insertion confirms each affected completed result by node, revision,
-head and latest non-superseded completed `executionId` in dispatch order.
-Shared repairs can reuse both the revision and an empty head.
+For manual insertion the editor sends `preview_manual_node` with the
+displayed `runId`, `eventCursor` and proposed node. Rust compiles the
+candidate and computes which completed results would be invalidated,
+including potential reruns from a future feedback verdict. The preview
+writes nothing. Editing or leaving the form discards its pending preview.
+
+`add_manual_node` computes the same scope under the Run lock and verifies
+the exact confirmation set by node, revision, head and latest non-superseded
+completed `executionId` in dispatch order. Shared repairs can reuse both
+the revision and an empty head.
 
 ### Turn outcome and review
 
@@ -535,6 +566,10 @@ original instance and ticket; it cannot become a steer into a newer turn.
   continuation identifies the previous attempt and opens a new one.
   `MergerStarted` and `MergerContinued` commit together before launch.
   The opening is history, not a second live queue item.
+- Run attachments use the same composer destination for upload and deletion.
+  `node` names a literal task; `mergerId` identifies a Merger execution.
+  The selectors are mutually exclusive. A task named `merger` or `merge:join`
+  never borrows the corresponding Merger's identity.
 - `server/controls.rs` serializes competing submissions by Run, input family
   and request UUID, including across abort. The original submission owns
   the normalized text, ordered images, target, action, effective queue,
@@ -606,9 +641,12 @@ owner, request ID and selection.
 - Node and Merger Stop check the node, execution and writer kind. A task
   named `merger` is not a Merger. Targeted Merger Stop checks the original
   reservation; cancellation cannot relabel an independent failure.
-- Direct Stop uses `executionId` or the pre-dispatch pair `directStartIndex`
-  and `directStartSequence`. The index counts all prior executions, including
-  superseded ones. The cursor can be zero for a provisional opening.
+- For an admitted Direct Run, the workbench sends the observed
+  `workbench.directStop` unchanged. Absence means no Stop target. The backend
+  projects either `executionId` or the pre-dispatch pair `directStartIndex`
+  and `directStartSequence`, and rechecks the target under the Run lock.
+  After an edit, a retiring writer counts toward the dispatch index but
+  cannot receive the replacement turn's Stop or supply its draft queue.
   A click can cross the matching `Started`, not a pause, resume, requeue
   or replacement. A startup click waits for its own admission receipt.
   The first slot uses (0, 0) until the Run is known. A cross-mode selector
@@ -1290,6 +1328,19 @@ Replacing log or image bytes can leave both sequence and length unchanged,
 so readers also track repairs.
 
 ### Dependency dispatch and publication
+
+[CompiledGraph](../../backend/src/compiler/compiled.rs) owns the normalized
+graph, execution layers, terminal nodes, parent and child indexes and feedback
+routes for one revision. Parent order follows the original edges. Each
+scheduler pass combines those indexes with current writer and workspace facts.
+
+A graph change carries its validated artifact through the SQLite transaction.
+The reducer installs it only after commit, so a rollback leaves the previous
+revision available. A Planner turn pins the original artifact and can reuse
+it for an identical normalized graph. Approval, revision impact and active
+writers still require validation at commit. Journal replay rebuilds the
+artifact from graph events. Checkpoints restore the indexes from the saved
+graph and plan. A restored plan cannot authorize a new graph edit.
 
 Compile schedules ready nodes as inputs and slots become available.
 `scheduler/batch.rs` and `scheduler/dag.rs` rank work from one observation.

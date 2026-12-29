@@ -140,6 +140,7 @@ print(json.dumps({'type':'message_end','message':{'role':'assistant','content':[
         role_models: Default::default(),
     };
     let execution = Execution {
+        merger_target: None,
         id: uuid::Uuid::new_v4().to_string(),
         node: "review".into(),
         revision: 1,
@@ -472,7 +473,7 @@ sys.stdin.read()
     assert!(!output.contains("extension_ui_request"));
     let root = temp.path().to_str().unwrap();
     let summary =
-        crate::file_changes::parse_jsonl_file_changes(&output, "worker", "exec", root, root, false);
+        crate::file_changes::parse_jsonl_file_changes(&output, Some(&crate::model::Actor::Task("worker".into())), "exec", root, root, false);
     assert_eq!((summary.total_files, summary.total_additions), (2, 3));
     assert!(!output.contains("receipt-only") && !output.contains("pi_n_bash_result"));
     let compact = crate::compact_transcript::compact_transcript_chunk(&output, 0, false);

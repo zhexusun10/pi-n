@@ -111,7 +111,7 @@ impl Snapshot {
 
     pub(crate) fn topology_active(&self, facts: RunActivityFacts) -> bool {
         self.phase.owns_publication() || self.graph_scheduling() || facts.has_active_executions()
-            || (self.execution_admitted() && self.nodes.values().any(|n| n.status == "dirty"))
+            || (self.execution_admitted() && self.nodes.values().any(|n| n.status == crate::model::NodePhase::Dirty))
     }
 
     pub(crate) fn turn_live(&self, facts: RunActivityFacts) -> bool {
@@ -122,7 +122,7 @@ impl Snapshot {
         }
         if self.is_direct() && matches!(self.phase, RunPhase::Running | RunPhase::Followup) {
             return self.nodes.is_empty() || self.nodes.values().any(|n|
-                matches!(n.status.as_str(), "running" | "dirty" | "waiting"));
+                matches!(n.status, crate::model::NodePhase::Running | crate::model::NodePhase::Dirty | crate::model::NodePhase::Waiting));
         }
         self.scheduling_in_progress()
     }

@@ -10,6 +10,7 @@ import {
   getCachedFileChangeSummary,
   getInFlightFileChangePrefetch,
   invalidateFileDiffCache,
+  sameFileChange,
 } from "../services/fileChanges";
 
 export interface UseWorkspaceChangesOptions {
@@ -38,15 +39,6 @@ export interface WorkspaceChangesViewModel {
 const REFRESH_INTERVAL_MS = 2_000;
 const MAX_RETRY_INTERVAL_MS = 32_000;
 
-function sameStringList(a?: string[], b?: string[]): boolean {
-  if (a === b) return true;
-  if (!a || !b || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
 function sameSummaryTotals(a: FileChangeSummary, b: FileChangeSummary): boolean {
   return a.totalFiles === b.totalFiles &&
     Boolean(a.incomplete) === Boolean(b.incomplete) &&
@@ -70,17 +62,7 @@ function sameSummary(a: FileChangeSummary, b: FileChangeSummary): boolean {
   ) {
     return false;
   }
-  return a.files.every((file, i) => sameRow(file, b.files[i]));
-}
-
-function sameRow(left: FileChangeSummary["files"][number], right: FileChangeSummary["files"][number]) {
-  return left === right || (
-    left.path === right.path && left.oldPath === right.oldPath && left.status === right.status &&
-    left.additions === right.additions && left.deletions === right.deletions &&
-    Boolean(left.isRunning) === Boolean(right.isRunning) && left.source === right.source &&
-    left.contentVersion === right.contentVersion && sameStringList(left.nodes, right.nodes) &&
-    sameStringList(left.executionIds, right.executionIds)
-  );
+  return a.files.every((file, i) => sameFileChange(file, b.files[i]));
 }
 
 function hasRunningFile(summary: FileChangeSummary | undefined): boolean {
@@ -249,7 +231,7 @@ export function useWorkspaceChanges({
           const page = await readPage(offset, Math.min(MAX_FILE_CHANGES_PAGE_LIMIT, length - offset));
           if (matchesSlice(current, page, offset) && !(current.summary.isRunning && !page.summary.isRunning)) {
             const slice = page.summary.files;
-            const unchanged = slice.every((file, i) => sameRow(file, current.summary.files[offset + i]));
+            const unchanged = slice.every((file, i) => sameFileChange(file, current.summary.files[offset + i]));
             // Totals/active path may advance on every edit without changing rank.
             // Publish the current header without restarting the bounded sweep.
             const summary = unchanged && sameProjection(current, page) ? current.summary : {

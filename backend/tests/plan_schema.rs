@@ -78,7 +78,7 @@ fn checkpoint_with_root_nodes_loads_without_rewriting_events() {
 
     // A distinguishable projection proves that load uses the real writer's
     // checkpoint rather than silently replaying the journal.
-    state.base = "loaded-from-checkpoint".into();
+    state.mode.compile_mut().base = "loaded-from-checkpoint".into();
     store.append_batch(&mut state, vec![EventKind::ConversationRenamed {
         title: "current".into(),
     }; 128]).unwrap();
@@ -92,11 +92,11 @@ fn checkpoint_with_root_nodes_loads_without_rewriting_events() {
         .unwrap();
     let loaded = store.load(&state.run_id).unwrap();
     assert_eq!(
-        loaded.base, "loaded-from-checkpoint",
+        loaded.mode.compile_view().base, "loaded-from-checkpoint",
         "must load the checkpoint rather than silently replaying"
     );
     assert_eq!(
-        loaded.plan.as_ref().unwrap().root_nodes,
+        loaded.mode.compile_view().plan.as_ref().unwrap().root_nodes,
         vec!["build", "independent"]
     );
     let metadata = snapshot_metadata(&loaded).unwrap();

@@ -64,7 +64,7 @@ impl Runtime {
             RunPhase::Planning | RunPhase::Publishing | RunPhase::Merging | RunPhase::LaunchingResult
         ) || self
             .state
-            .publication
+            .mode.compile_view().publication
             .as_ref()
             .is_some_and(|publication| publication.status != "completed")
         {
@@ -72,7 +72,7 @@ impl Runtime {
         }
         if let Some(policy) = self
             .state
-            .config
+            .mode.compile_view().config
             .as_ref()
             .and_then(|config| config.environment.as_ref())
         {
@@ -235,12 +235,12 @@ impl Runtime {
         };
         if self
             .state
-            .mergers
+            .mode.compile_view().mergers
             .iter()
             .any(|merger| merger.status == "running" && matches_path(merger))
             || self
                 .state
-                .mergers
+                .mode.compile_view().mergers
                 .iter()
                 .rev()
                 .find(|merger| matches_path(merger))
@@ -267,15 +267,15 @@ impl Runtime {
         if !self.batch_workspaces()
             || self.state.phase != RunPhase::Completed
             || self.active()
-            || !self.state.feedback.pending.is_empty()
+            || !self.state.mode.compile_view().feedback.pending.is_empty()
             || self
                 .state
                 .nodes
                 .values()
-                .any(|node| node.status != "completed")
+                .any(|node| node.status != crate::model::NodePhase::Completed)
             || self
                 .state
-                .published.execution
+                .mode.compile_view().published.execution
                 .as_ref()
                 .is_some_and(|execution| matches!(execution.status.as_str(), "running" | "failed"))
         {
@@ -283,7 +283,7 @@ impl Runtime {
         }
         let policy = self
             .state
-            .config
+            .mode.compile_view().config
             .as_ref()
             .and_then(|config| config.environment.as_ref())?;
         let env_dir = self.root.join("environments").join(&self.state.run_id);
@@ -295,8 +295,8 @@ impl Runtime {
         let mut retained_env_refs = BTreeSet::new();
         let mut retained_launch_refs = BTreeSet::new();
         let mut results = Vec::new();
-        results.extend(self.state.environment_baseline.iter());
-        for execution in self.state.executions.iter().chain(&self.state.mergers) {
+        results.extend(self.state.mode.compile_view().environment_baseline.iter());
+        for execution in self.state.executions.iter().chain(&self.state.mode.compile_view().mergers) {
             results.extend(execution.input.iter().chain(execution.result.iter()));
         }
         results.extend(
@@ -305,11 +305,11 @@ impl Runtime {
                 .values()
                 .filter_map(|node| node.result.as_ref()),
         );
-        if let Some(execution) = &self.state.published.execution {
+        if let Some(execution) = &self.state.mode.compile_view().published.execution {
             results.push(&execution.input);
             results.extend(execution.result.iter());
         }
-        if let Some(descriptor) = &self.state.published.result {
+        if let Some(descriptor) = &self.state.mode.compile_view().published.result {
             results.push(&descriptor.result);
             results.extend(descriptor.entries.iter().map(|entry| &entry.result));
         }
@@ -366,7 +366,7 @@ impl Runtime {
 
     fn next_private_batch_hot_slots(&self) -> usize {
         self.state
-            .graph
+            .mode.compile_view().graph
             .nodes
             .iter()
             .filter(|node| {
@@ -376,17 +376,11 @@ impl Runtime {
                 let Some(state) = self.state.nodes.get(&node.id) else {
                     return false;
                 };
-                if matches!(state.status.as_str(), "completed" | "running") {
+                if matches!(state.status, crate::model::NodePhase::Completed | crate::model::NodePhase::Running) {
                     return false;
                 }
-                self.state.graph.edges.iter().all(|edge| {
-                    edge.feedback
-                        || edge.to != node.id
-                        || self
-                            .state
-                            .nodes
-                            .get(&edge.from)
-                            .is_some_and(|parent| parent.status == "completed")
+                self.state.compiled_graph().parents(&node.id).iter().all(|id| {
+                    self.state.nodes.get(id).is_some_and(|parent| parent.status == crate::model::NodePhase::Completed)
                 })
             })
             .count()
@@ -396,7 +390,7 @@ impl Runtime {
         let mut retained = BTreeSet::new();
         if let Some(execution) = self
             .state
-            .published.execution
+            .mode.compile_view().published.execution
             .as_ref()
             .filter(|e| matches!(e.status.as_str(), "running" | "failed"))
         {
@@ -408,7 +402,7 @@ impl Runtime {
         }
         let Some(policy) = self
             .state
-            .config
+            .mode.compile_view().config
             .as_ref()
             .and_then(|config| config.environment.as_ref())
         else {
@@ -423,7 +417,7 @@ impl Runtime {
                 .requires_fixed_layout(&result.launch_ref)
                 .unwrap_or(true)
         };
-        if let Some(descriptor) = self.state.published.result.as_ref() {
+        if let Some(descriptor) = self.state.mode.compile_view().published.result.as_ref() {
             if self.require_current_batch_result().is_ok() {
                 for result in std::iter::once(&descriptor.result)
                     .chain(descriptor.entries.iter().map(|entry| &entry.result))
@@ -438,7 +432,7 @@ impl Runtime {
                 }
             }
         }
-        for edge in &self.state.graph.edges {
+        for edge in &self.state.mode.compile_view().graph.edges {
             if edge.feedback {
                 continue;
             }
@@ -446,7 +440,7 @@ impl Runtime {
                 .state
                 .nodes
                 .get(&edge.to)
-                .is_some_and(|child| child.status != "completed")
+                .is_some_and(|child| child.status != crate::model::NodePhase::Completed)
             {
                 continue;
             }
@@ -482,7 +476,7 @@ impl Runtime {
     pub(crate) fn shadow_reclaimable(&self, repository: &Path) -> Result<bool, String> {
         if self.is_serial()
             || self.state.phase != RunPhase::Completed
-            || self.state.published.head.is_none()
+            || self.state.mode.compile_view().published.head.is_none()
         {
             return Ok(false);
         }

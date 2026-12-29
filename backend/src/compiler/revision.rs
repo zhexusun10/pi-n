@@ -46,6 +46,14 @@ pub(crate) struct RevisionDelta {
 
 impl RevisionDelta {
     pub fn between(previous: &Graph, candidate: &Graph) -> Self {
+        Self::indexed(previous, candidate, None)
+    }
+
+    pub(super) fn indexed(
+        previous: &Graph,
+        candidate: &Graph,
+        children: Option<&DependencyIndex>,
+    ) -> Self {
         let mut delta = Self::default();
         if previous == candidate {
             return delta;
@@ -70,7 +78,10 @@ impl RevisionDelta {
         // Walk all changed roots together. A new node is not itself a change
         // root, but can be downstream of one. Feedback never propagates here.
         if !pending.is_empty() {
-            delta.affected = DependencyIndex::children(candidate).reachable(pending);
+            delta.affected = match children {
+                Some(index) => index.reachable(pending),
+                None => DependencyIndex::children(candidate).reachable(pending),
+            };
             delta.affected.retain(|id| new.contains_key(id.as_str()));
         }
         delta.affected.extend(delta.removed.iter().cloned());

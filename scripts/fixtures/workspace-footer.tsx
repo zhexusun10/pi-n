@@ -2,8 +2,10 @@ import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
 import { executionFixture } from "./execution";
+import { fixtureGraphView } from "./graph-view";
+import { homeFixture } from "./run-snapshot";
 import { workbenchDefaults } from "./workbench";
-import { defaultConfig, emptySnapshot, publicationMergerCardId, type ChatMessage, type Execution, type LocalSnapshot, type Snapshot, type PlanningSummary, type RuntimeActivity, type SessionContext, type TokenUsage } from "../../src/types";
+import { defaultConfig, emptySnapshot, type ChatMessage, type Execution, type LocalSnapshot, type Snapshot, type PlanningSummary, type RuntimeActivity, type SessionContext, type TokenUsage } from "../../src/types";
 import { tokens } from "../../src/tokens";
 import "../../src/styles.css";
 import "../../src/styles-workbench.css";
@@ -70,7 +72,8 @@ function WorkspaceFooterFixture() {
     }
     bucket.consumedTokens = (bucket.consumedTokens ?? 0) + (usage.consumedTokens ?? 0);
   };
-  const mergers = merger ? executions.map(item => ({ ...item, node: mode === "merger" ? "merger" : "merge:task" })) : [];
+  const mergers: Execution[] = merger ? executions.map(item => ({ ...item, node: mode === "merger" ? "merger" : "merge:task",
+    mergerTarget: mode === "merger" ? { kind: "publication" as const } : { kind: "node" as const, value: "task" } })) : [];
   for (const item of merger ? mergers : executions) addUsage(item.sessionId, item.metrics?.usage);
   for (const turn of plannerTurns) {
     for (const role of Object.values(turn.roles)) addUsage(role.sessionId, role.usage);
@@ -118,6 +121,11 @@ function WorkspaceFooterFixture() {
       : hasRunId ? [{ type: "direct_opened", sequence: 1, timestamp: 1 }] : [],
     ...batchSnapshot,
   };
+  if (merger) {
+    state.workbench = { ...homeFixture().workbench, graphView: fixtureGraphView(state.graph, {
+      publication: mode === "merger" ? { producers: ["task"], consumers: [], handoff: false } : undefined,
+    }) };
+  }
   audit.confirmRun = () => { setHasRunId(true); setHasNode(true); setPlanning(false); };
   audit.createNode = () => { setHasNode(true); setPlanning(false); };
   audit.send = () => {
@@ -152,7 +160,7 @@ function WorkspaceFooterFixture() {
   };
   return <div style={{ height: 800, display: "flex" }}>
     <GraphWorkbench {...workbenchDefaults} state={state} activity={activity} routeType={graph ? "graph" : "serial"}
-      selected={mode === "merger" ? publicationMergerCardId : mode === "node-merger" ? "merger:task" : graph && !planner ? "task" : ""}
+      selected={mode === "merger" ? "merger:publication" : mode === "node-merger" ? "merger:task" : graph && !planner ? "task" : ""}
       selectedMergerId={mergerId} setSelectedMergerId={setMergerId}
       effectiveMessages={messages} isPlanning={graph && planning}
       config={config}

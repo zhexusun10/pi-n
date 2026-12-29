@@ -117,7 +117,7 @@ impl Runtime {
             feedback_workspace: None,
             copy_from_workspace: workspace.copy_from,
             // A preflight-only replacement still needs its dependency heads.
-            history_edit: state.edit_execution_id.is_some()
+            history_edit: state.turn.edit_execution_id().is_some()
                 && !matches!(workspace.input, WorkspaceInput::Dependencies),
             writer_seal: recovery.writer_seal,
             feedback_source: request.target != DispatchTarget::Direct

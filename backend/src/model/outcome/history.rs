@@ -1,7 +1,7 @@
 //! Append-only evidence index. Store attempt keys and positions, never
 //! duplicate graph or transcript payloads. Rebuilt with review
 //! ownership, not when a browser, Hook or adapter asks for an outcome.
-use super::super::{Event, EventKind, FailureKind, RunPhase, Snapshot};
+use super::super::{Actor, Event, EventKind, FailureKind, MergerTarget, RunPhase, Snapshot};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -18,8 +18,7 @@ pub(in crate::model) struct TurnHistory {
     // the publication Merger; neither start retires the other writer.
     // Each writer owns either its Started or its accepted failure until
     // replacement. Success removes only that writer, not a failed sibling.
-    workers: BTreeMap<String, usize>,
-    mergers: BTreeMap<String, usize>,
+    writers: BTreeMap<Actor, usize>,
     result: Option<usize>,
     publication: Option<usize>,
     handoff: bool,
@@ -57,19 +56,20 @@ impl TurnHistory {
             Settled => {}
             _ => return None,
         }
-        let workers = self.workers.iter().filter_map(|(name, &index)| {
-            let Failed { error, .. } = &state.events[index].kind else { return None };
-            let node = state.nodes.get(name)?;
-            (node.failure() == Some(error.kind()) && !node.dependency_blocked() && !node.admission_blocked())
-                .then_some((index, error.kind()))
-        });
-        let mergers = self.mergers.iter().filter_map(|(name, &index)| {
-            let MergerFailed { error, .. } = &state.events[index].kind else { return None };
-            let node = state.nodes.get(name.strip_prefix("merge:")?)?;
-            (node.status == "blocked" && !node.dependency_blocked() && !node.admission_blocked())
-                .then_some((index, error.kind()))
-        });
-        workers.chain(mergers).max_by_key(|&(index, _)| index).map(|(_, kind)| kind)
+        self.writers.iter().filter_map(|(actor, &index)| {
+            let (node, kind, current) = match (actor, &state.events[index].kind) {
+                (Actor::Task(name), Failed { error, .. }) => {
+                    let node = state.nodes.get(name)?;
+                    (node, error.kind(), node.failure() == Some(error.kind()))
+                }
+                (Actor::Merger(MergerTarget::Node(name)), MergerFailed { error, .. }) => {
+                    let node = state.nodes.get(name)?;
+                    (node, error.kind(), node.status == crate::model::NodePhase::Blocked)
+                }
+                _ => return None,
+            };
+            (current && !node.dependency_blocked() && !node.admission_blocked()).then_some((index, kind))
+        }).max_by_key(|&(index, _)| index).map(|(_, kind)| kind)
     }
 
     /// A cut retires the preceding answer, including an empty or unavailable
@@ -136,23 +136,21 @@ impl TurnHistory {
             | RecoveryQueued { nodes, .. } | WorkspaceResolved { nodes, .. }
             | ManualGraphRevised { invalidated: nodes, .. } => {
                 for node in nodes {
-                    self.workers.remove(node);
-                    self.mergers.remove(&format!("merge:{node}"));
+                    self.writers.remove(&Actor::Task(node.clone()));
+                    self.writers.remove(&Actor::Merger(MergerTarget::Node(node.clone())));
                 }
                 self.reset();
             }
             GraphRevised { graph, invalidated, .. } => {
                 let current = |name: &str| !invalidated.iter().any(|id| id == name) &&
                     graph.as_ref().is_none_or(|g| g.nodes.iter().any(|n| n.id == name));
-                self.workers.retain(|name, _| current(name));
-                self.mergers.retain(|name, _| name.strip_prefix("merge:").is_none_or(current));
+                self.writers.retain(|actor, _| match actor {
+                    Actor::Task(name) | Actor::Merger(MergerTarget::Node(name)) => current(name),
+                    Actor::Merger(MergerTarget::Publication) | Actor::Planner => true,
+                });
             }
-            Started { execution, .. } => {
-                self.workers.insert(execution.node.clone(), index);
-                self.reset();
-            }
-            MergerStarted { execution } => {
-                self.mergers.insert(execution.node.clone(), index);
+            Started { execution, .. } | MergerStarted { execution } => {
+                self.writers.insert(execution.actor(), index);
                 self.reset();
             }
             PlannerReviewStarted { .. } => self.stop_during_review = false,
@@ -168,24 +166,19 @@ impl TurnHistory {
             Finished { execution_id, .. } | MergerFinished { execution_id, .. }
             | Failed { execution_id: Some(execution_id), .. }
             | MergerFailed { execution_id, .. } => {
-                let writers = if matches!(event.kind, MergerFinished { .. } | MergerFailed { .. }) {
-                    &mut self.mergers
-                } else {
-                    &mut self.workers
-                };
-                let Some(owner) = writers.iter().find_map(|(name, &i)| {
+                let Some(owner) = self.writers.iter().find_map(|(actor, &i)| {
                     let attempt = match (&events[i].kind, &event.kind) {
-                        (Started { execution, .. }, Failed { node, .. }) if node == name => execution,
+                        (Started { execution, .. }, Failed { node, .. }) if node == &execution.node => execution,
                         (Started { execution, .. }, Finished { .. })
                         | (MergerStarted { execution }, MergerFailed { .. } | MergerFinished { .. }) => execution,
                         _ => return None,
                     };
-                    (&attempt.id == execution_id).then(|| name.clone())
+                    (&attempt.id == execution_id).then(|| actor.clone())
                 }) else { return false };
                 if matches!(event.kind, Failed { .. } | MergerFailed { .. }) {
-                    writers.insert(owner, index);
+                    self.writers.insert(owner, index);
                 } else {
-                    writers.remove(&owner);
+                    self.writers.remove(&owner);
                 }
             }
             BatchHandoffRequested { .. } => self.handoff = true,

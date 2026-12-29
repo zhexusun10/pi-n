@@ -133,7 +133,7 @@ impl NodeState {
     /// This is restoration evidence, not dispatch permission. A follow-up
     /// keeps its prior result until Finished compares the new output.
     pub(super) fn retains_graph_result(&self) -> bool {
-        self.status == "completed" || self.baseline_head.is_some()
+        self.status == NodePhase::Completed || self.baseline_head.is_some()
     }
 
     /// The repair owner and its provisional rechecks return to their own
@@ -144,18 +144,18 @@ impl NodeState {
         self.error = None;
         self.failure_kind = None;
         self.baseline_head = None;
-        self.status = "dirty".into();
+        self.status = NodePhase::Dirty;
         if let AfterWithdrawal::Repair(instruction) = next {
             self.restore_feedback_claims();
-            self.continuation = false;
+            self.turn.retry(self.turn.intent(), SessionMode::Prompt);
             self.instruction = instruction;
             return;
         }
         self.clear_turn_directive();
         if matches!(next, AfterWithdrawal::Completed) {
-            self.status = "completed".into();
+            self.status = NodePhase::Completed;
         } else if matches!(next, AfterWithdrawal::Followup) {
-            self.human_instruction = true;
+            self.turn.followup();
             self.baseline_head = self.head.clone();
         }
     }
@@ -246,28 +246,28 @@ impl Snapshot {
     /// publication only names the repaired head. Preserve those origins on
     /// later edits of the same unpublished result as well.
     pub(super) fn record_feedback_dependencies(&mut self, node: &str, head: &str) {
-        if head.is_empty() {
+        if !self.is_compile() || head.is_empty() {
             return;
         }
         let Some(state) = self.nodes.get(node) else {
             return;
         };
-        if state.feedback_inputs.is_empty() && self.feedback.dependencies.is_empty() {
+        if state.feedback_inputs.is_empty() && self.mode.compile_view().feedback.dependencies.is_empty() {
             return;
         }
         let mut senders = BTreeSet::new();
         for (id, input) in &state.feedback_inputs {
-            if !input.is_empty() && !self.published.heads.contains(input) {
+            if !input.is_empty() && !self.mode.compile_view().published.heads.contains(input) {
                 senders.insert(id.clone());
             }
         }
         for input in state.head.iter().chain(state.feedback_inputs.values()) {
-            if let Some(inherited) = self.feedback.dependencies.get(input) {
+            if let Some(inherited) = self.mode.compile_view().feedback.dependencies.get(input) {
                 senders.extend(inherited.iter().cloned());
             }
         }
         if !senders.is_empty() {
-            self.feedback.dependencies
+            self.mode.compile_mut().feedback.dependencies
                 .entry(head.to_owned())
                 .or_default()
                 .extend(senders);
@@ -307,7 +307,7 @@ impl Snapshot {
             let node = self.nodes.get_mut(&name).unwrap();
             let partial = matches!(change.next, AfterWithdrawal::Repair(_));
             node.refund_unstarted_feedback(
-                &name, &self.executions, &mut self.feedback.counts,
+                &name, &self.executions, &mut self.mode.compile_mut().feedback.counts,
                 |id| !partial || retired.contains(id),
             );
             if partial {
@@ -350,7 +350,7 @@ impl Snapshot {
             let name = attempt.node.as_str();
             let superseded = retired.contains(attempt.id.as_str());
             let completed = !superseded && attempt.status == "completed";
-            if completed && self.nodes.get(name).and_then(|n| n.feedback_continuation.as_ref())
+            if completed && self.nodes.get(name).and_then(|n| n.turn.feedback_continuation())
                 .is_some_and(|recheck| recheck.anchor_execution_id == attempt.id)
             {
                 anchors.insert(name, (index, attempt));
@@ -383,14 +383,15 @@ impl Snapshot {
 
         // Walk parents first. A join can retain its result through an
         // ordinary question, but not through an outstanding repair.
-        let scope = crate::compiler::DependencyIndex::children(&self.graph).reachable(withdrawn);
-        let parents = crate::compiler::DependencyIndex::parents(&self.graph);
-        for name in self.plan.iter().flat_map(|p| p.execution_batches.iter().flatten()) {
+        let compiled = self.compiled_graph();
+        let scope = compiled.child_index().reachable(withdrawn);
+        for name in compiled.plan().into_iter().flat_map(|p| p.execution_batches.iter().flatten()) {
             let node = &self.nodes[name];
-            let Some(recheck) = &node.feedback_continuation else { continue };
-            if !node.feedback_was_completed || node.status != "dirty" || recheck.dispatched
+            let Some(recheck) = node.turn.feedback_continuation() else { continue };
+            if !node.turn.has_completed_anchor() || node.status != NodePhase::Dirty || recheck.dispatched
                 || !scope.contains(name) || affected.contains(name)
-                || parents.neighbors(name).iter().any(|&p| {
+                || compiled.parents(name).iter().any(|p| {
+                    let p = p.as_str();
                     affected.contains(p) || !plan.changes.get(p).map_or_else(
                         || self.nodes[p].retains_graph_result(), Restoration::retains_result,
                     )

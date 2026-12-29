@@ -53,7 +53,7 @@ fn check_edited_reviewer(private: bool) {
     for state in [&rt.state, &replay] {
         assert_eq!(state.nodes["owner"].status, "completed");
         assert!(state.nodes["owner"].feedback_inputs.is_empty());
-        assert!(state.feedback.counts.is_empty());
+        assert!(state.mode.compile_view().feedback.counts.is_empty());
     }
     let mut fresh = rt.jobs().unwrap().remove(0);
     assert_eq!(fresh.task, "review again");
@@ -121,7 +121,7 @@ fn dag_turn_revision_withdraws_obsolete_reviewer_before_delivery() {
         let mut next = Vec::new();
         rt.collect_jobs(DispatchMode::PublicationOnly, &[], &mut next)
             .unwrap();
-        assert!(next.is_empty() && rt.state.publication.is_none());
+        assert!(next.is_empty() && rt.state.mode.compile_view().publication.is_none());
         assert_eq!(rt.state.nodes["owner"].feedback_inputs.len(), 1);
         rt.revise_graph(draft, PlanningSummary::default()).unwrap();
         let replay = rt.store.load(&rt.state.run_id).unwrap();
@@ -129,7 +129,7 @@ fn dag_turn_revision_withdraws_obsolete_reviewer_before_delivery() {
             assert!(state
                 .superseded_execution_ids
                 .contains(&review.execution.id));
-            assert!(state.feedback.counts.is_empty());
+            assert!(state.mode.compile_view().feedback.counts.is_empty());
             let owner = &state.nodes["owner"];
             assert_eq!(owner.status, "completed");
             assert_eq!(owner.head, original);
@@ -164,7 +164,7 @@ fn dag_turn_revision_withdraws_obsolete_reviewer_before_delivery() {
 fn dag_turn_target_revision_refunds_only_the_unstarted_feedback_round() {
     let mut plan = reviewed(&[]);
     let (_temp, _source, mut rt) = adaptive(false, plan.clone(), true, 1);
-    let mut config = rt.state.config.clone().unwrap();
+    let mut config = rt.state.mode.compile_view().config.clone().unwrap();
     config.max_feedback = 2;
     rt.create(plan.clone(), config).unwrap();
     rt.set_route("graph").unwrap();
@@ -174,10 +174,10 @@ fn dag_turn_target_revision_refunds_only_the_unstarted_feedback_round() {
         finish_shared(&mut rt, &job, output);
     }
     rt.drain_feedback().unwrap();
-    assert_eq!(rt.state.feedback.counts["review->owner"], 2);
+    assert_eq!(rt.state.mode.compile_view().feedback.counts["review->owner"], 2);
     rt.revise_graph(plan.clone(), PlanningSummary::default())
         .unwrap();
-    assert_eq!(rt.state.feedback.counts["review->owner"], 2);
+    assert_eq!(rt.state.mode.compile_view().feedback.counts["review->owner"], 2);
 
     // Both endpoints change, but only the undispatched second round is returned.
     plan.nodes[0].task = "new implementation".into();
@@ -185,7 +185,7 @@ fn dag_turn_target_revision_refunds_only_the_unstarted_feedback_round() {
     rt.revise_graph(plan, PlanningSummary::default()).unwrap();
     let replay = rt.store.load(&rt.state.run_id).unwrap();
     for state in [&rt.state, &replay] {
-        assert_eq!(state.feedback.counts["review->owner"], 1);
+        assert_eq!(state.mode.compile_view().feedback.counts["review->owner"], 1);
         assert!(state.nodes["owner"].feedback_inputs.is_empty());
     }
     for output in ["", "new request\n<FEEDBACK>"] {
@@ -194,7 +194,7 @@ fn dag_turn_target_revision_refunds_only_the_unstarted_feedback_round() {
     }
     let repair = rt.jobs().unwrap().remove(0);
     assert_eq!(repair.task, "Feedback:\nnew request");
-    assert_eq!(rt.state.feedback.counts["review->owner"], 2);
+    assert_eq!(rt.state.mode.compile_view().feedback.counts["review->owner"], 2);
 }
 
 fn reviewed_chain() -> Graph {
@@ -219,7 +219,7 @@ fn dag_turn_changed_upstream_withdraws_an_unstarted_repair_without_spending_its_
         finish_shared(&mut rt, &job, output);
     }
     rt.drain_feedback().unwrap();
-    assert_eq!(rt.state.feedback.counts["review->owner"], 1);
+    assert_eq!(rt.state.mode.compile_view().feedback.counts["review->owner"], 1);
 
     // The changed upstream result invalidates the pending repair just like
     // an upstream task revision, without changing any edges.
@@ -230,7 +230,7 @@ fn dag_turn_changed_upstream_withdraws_an_unstarted_repair_without_spending_its_
     let replay = rt.store.load(&rt.state.run_id).unwrap();
     for state in [&rt.state, &replay] {
         assert!(state.nodes["owner"].feedback_inputs.is_empty());
-        assert!(state.feedback.counts.is_empty());
+        assert!(state.mode.compile_view().feedback.counts.is_empty());
     }
     for output in ["", "current\n<FEEDBACK>"] {
         let job = rt.jobs().unwrap().remove(0);
@@ -271,7 +271,7 @@ fn dag_turn_upstream_revision_restores_repair_messages_in_order() {
     let replay = rt.store.load(&rt.state.run_id).unwrap();
     for state in [&rt.state, &replay] {
         // The repair was dispatched even though its user input was never delivered.
-        assert_eq!(state.feedback.counts["review->owner"], 1);
+        assert_eq!(state.mode.compile_view().feedback.counts["review->owner"], 1);
         let owner = &state.nodes["owner"];
         assert!(owner.feedback_claims.is_empty() && owner.feedback_inputs.is_empty());
         let queue = &owner.pending_messages;
@@ -383,14 +383,14 @@ fn dag_turn_resolving_private_conflict_preserves_failed_handoff_across_restart()
     .unwrap();
     finish_private(&mut rt, &jobs[0], "a.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
-    let pinned = rt.state.publication.as_ref().unwrap().heads.clone();
+    let pinned = rt.state.mode.compile_view().publication.as_ref().unwrap().heads.clone();
     rt.emit(EventKind::PublicationFailed {
         error: "source changed".into(),
     })
     .unwrap();
     let failure = rt.state.event_cursor();
     rt.resolved("b").unwrap();
-    assert!(rt.state.paused && rt.state.batch_handoff.is_some());
+    assert!(rt.state.paused && rt.state.mode.compile_view().batch_handoff.is_some());
     let assert_failed_delivery = |state: &Snapshot| {
         assert!(state.run_projection().capabilities.retry_publication.allowed);
         let outcome = state.turn_outcome(state.activity_facts());
@@ -407,14 +407,14 @@ fn dag_turn_resolving_private_conflict_preserves_failed_handoff_across_restart()
     assert_eq!(rt.state.phase, "publication_failed");
     assert_failed_delivery(&rt.state);
     assert_eq!(
-        rt.state.publication.as_ref().unwrap().error.as_deref(),
+        rt.state.mode.compile_view().publication.as_ref().unwrap().error.as_deref(),
         Some("source changed")
     );
     rt.retry_publication().unwrap();
     let in_flight = rt.state.turn_outcome(rt.state.activity_facts());
     assert_eq!(in_flight.status, crate::model::TurnStatus::Pending);
     assert_eq!(in_flight.sequence, None);
-    assert_eq!(rt.state.publication.as_ref().unwrap().heads, pinned);
+    assert_eq!(rt.state.mode.compile_view().publication.as_ref().unwrap().heads, pinned);
     deliver_batch(&mut rt);
     // The publication driver retires idle slots before the next dispatch.
     rt.retire_idle_workspace_slots().unwrap();
@@ -920,7 +920,7 @@ fn dag_turn_revised_opening_task_card_keeps_claimed_messages() {
     rt.edit_node_message("worker", &e.id, "worker", "updated task", None)
         .unwrap();
     rt.state = rt.store.load(&rt.state.run_id).unwrap();
-    assert_eq!(rt.state.graph.nodes[0].task, "updated task");
+    assert_eq!(rt.state.mode.compile_view().graph.nodes[0].task, "updated task");
     assert!(matches!(
         &rt.state.events.last().unwrap().kind,
         EventKind::ConversationEdited {
@@ -1210,9 +1210,9 @@ fn dag_turn_standalone_reviewer_and_its_retry_never_reopen_feedback() {
             finish_shared(&mut rt, &turn, "example\n<FEEDBACK>");
             rt.apply_feedback("review", "example\n<FEEDBACK>").unwrap();
         }
-        assert!(rt.state.feedback.pending.is_empty());
+        assert!(rt.state.mode.compile_view().feedback.pending.is_empty());
         assert!(rt.jobs().unwrap().is_empty());
-        assert!(rt.state.feedback.counts.is_empty());
+        assert!(rt.state.mode.compile_view().feedback.counts.is_empty());
         assert_eq!(rt.state.phase, "completed");
     }
 }
@@ -1312,7 +1312,7 @@ fn dag_turn_edit_of_blocked_standalone_reviewer_stays_standalone() {
         .unwrap();
         rt.state = rt.store.load(&rt.state.run_id).unwrap();
         assert_eq!(rt.state.superseded_execution_ids, [question.execution.id.clone()]);
-        assert_eq!(rt.state.graph, reviewed(&["review"]));
+        assert_eq!(rt.state.mode.compile_view().graph, reviewed(&["review"]));
         let writer = rt.state.node_edit_writer("review").unwrap();
         assert_eq!(writer.id, question.execution.id);
         assert_eq!(rt.state.node_session_origin(writer).id, review.execution.id);
@@ -1359,7 +1359,7 @@ fn dag_turn_edit_of_blocked_standalone_reviewer_stays_standalone() {
         assert_inherited(&writer, &file, &history);
         assert!(Path::new(&edited.execution.worktree).join("later.txt").is_file());
         assert_eq!(rt.state.nodes["review"].status, "completed");
-        assert!(rt.state.feedback.pending.is_empty());
+        assert!(rt.state.mode.compile_view().feedback.pending.is_empty());
         assert!(rt.jobs().unwrap().is_empty());
         deliver_batch(&mut rt);
         assert!(rt.jobs().unwrap().is_empty());
@@ -1589,6 +1589,7 @@ fn dag_turn_paused_questions_keep_their_own_recovery_after_merger_failure() {
     )
     .unwrap();
     let merger = Execution {
+        merger_target: Some(crate::model::MergerTarget::Node("review".into())),
         id: Uuid::new_v4().to_string(),
         node: "merge:review".into(),
         ..question.execution.clone()

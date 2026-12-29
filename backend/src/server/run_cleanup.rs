@@ -113,7 +113,7 @@ fn cold_interrupted_owner(runtime: &Runtime) -> ApiResult<bool> {
 /// attempt without acquiring its former scheduler or signalling its PID.
 fn interrupted_history(state: &Snapshot) -> bool {
     let facts = state.activity_facts();
-    let review = state.review_graph.is_some() && state.planning.is_some();
+    let review = state.mode.compile_view().review_graph.is_some() && state.mode.compile_view().planning.is_some();
     // Initial planning is reconciled separately from its request files. Do
     // not guess about an unexplained busy phase or a missing writer record.
     if ((state.phase == RunPhase::Planning || facts.planner_running) && !review)

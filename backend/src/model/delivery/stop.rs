@@ -8,7 +8,7 @@ pub(super) struct Stops<'a>(HashMap<&'a str, Evidence<'a>>);
 
 #[derive(Default)]
 struct Evidence<'a> {
-    start: Option<(i64, &'a str, bool)>,
+    start: Option<(i64, &'a super::Execution)>,
     stop: Option<i64>,
     terminal: Option<(i64, usize)>,
     claim: Option<&'a str>,
@@ -36,7 +36,8 @@ impl<'a> Stops<'a> {
                 let Some(row) = self.0.get_mut(execution.id.as_str()) else { return };
                 let merger = matches!(event.kind, MergerStarted { .. });
                 row.invalid |= execution.status != "running"
-                    || row.start.replace((sequence, &execution.node, merger)).is_some();
+                    || merger != execution.merger_target.is_some()
+                    || row.start.replace((sequence, execution)).is_some();
             }
             ExecutionStopRequested { execution_ids } => {
                 for id in execution_ids {
@@ -49,10 +50,10 @@ impl<'a> Stops<'a> {
             Failed { execution_id: Some(id), error, output_bytes, .. }
             | MergerFailed { execution_id: id, error, output_bytes, .. } => {
                 let Some(row) = self.0.get_mut(id.as_str()) else { return };
-                let Some((_, node, merger)) = row.start else { row.invalid = true; return };
+                let Some((_, start)) = row.start else { row.invalid = true; return };
                 row.invalid |= !error.user_interrupted() || row.stop.is_none()
-                    || merger != matches!(event.kind, MergerFailed { .. })
-                    || matches!(&event.kind, Failed { node: name, .. } if name != node)
+                    || start.merger_target.is_some() != matches!(event.kind, MergerFailed { .. })
+                    || matches!(&event.kind, Failed { node: name, .. } if name != &start.node)
                     || row.terminal.replace((sequence, *output_bytes)).is_some();
             }
             Finished { execution_id, .. } | MergerFinished { execution_id, .. } => {
@@ -62,7 +63,7 @@ impl<'a> Stops<'a> {
                 node, request_id, scope: WithdrawalScope::RecoverStopped { execution_id }, ..
             } => {
                 let Some(row) = self.0.get_mut(execution_id.as_str()) else { return };
-                row.invalid |= row.terminal.is_none() || row.start.map(|s| s.1) != node.as_deref()
+                row.invalid |= row.terminal.is_none() || row.start.map(|s| s.1.node.as_str()) != node.as_deref()
                     || row.claim.replace(request_id).is_some();
             }
             _ => {}
@@ -72,9 +73,11 @@ impl<'a> Stops<'a> {
     pub fn interrupted(&self, writer: Writer<'_>) -> Option<Interrupted<'a>> {
         let execution = writer.execution;
         let row = self.0.get(execution.id.as_str())?;
-        let (started, node, merger) = row.start?;
+        let (started, start) = row.start?;
         let stopped = row.stop?;
-        if row.invalid || !writer.stopped || writer.merger != merger || execution.node != node || started >= stopped {
+        if row.invalid || !writer.stopped || writer.merger != start.merger_target.is_some()
+            || execution.actor() != start.actor() || started >= stopped
+        {
             return None;
         }
         match (execution.status.as_str(), row.terminal) {

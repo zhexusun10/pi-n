@@ -81,7 +81,9 @@ export function recordedInputs() {
       }
       if (!event || (!raw && removed.has(event.sequence))) return;
       const target = event.target ?? event.node;
-      if (node && target && node !== target) return;
+      if (message.mergerPredecessorId && (event.type !== "merger_continued" ||
+          event.previous_execution_id !== message.mergerPredecessorId)) return;
+      if (node && target && node !== target && message.conversationKind !== "merger") return;
       if (executionId && executionOf(event) !== executionId) return;
       if (delivery && event.type !== delivery && !(id && delivery === "node_messaged" && event.type === "steered")) return;
       return event;

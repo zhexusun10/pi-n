@@ -360,33 +360,33 @@ impl<'a> DeliveryWriters<'a> {
         let stopped: HashSet<_> = state.execution_stop_requests.iter().map(String::as_str).collect();
         let mut seen = HashSet::new();
         let mut executions = HashMap::new();
-        for (history, merger) in [(&state.executions, false), (&state.mergers, true)] {
+        for (history, merger) in [(&state.executions, false), (&state.mode.compile_view().mergers, true)] {
             let mut latest = HashMap::new();
             for writer in history.iter().rev() {
                 let id = writer.id.as_str();
-                let node = writer.node.as_str();
+                let actor = writer.actor();
                 let unique = seen.insert(id);
                 if !unique { executions.remove(id); }
                 let live = writer.status == "running" && !superseded.contains(id);
-                if let Some(&newer) = latest.get(node) {
+                if let Some(&newer) = latest.get(&actor) {
                     // An older running attempt makes the latest one ambiguous.
                     if live { executions.remove(newer); }
                     continue;
                 }
-                latest.insert(node, id);
+                latest.insert(actor, id);
                 // Stop fences live RPC immediately, but a draining writer or
                 // its terminal failure may still own the original draft slot.
                 let interrupted = stopped.contains(id);
                 if !unique || superseded.contains(id)
                     || !(live || interrupted && writer.status == "failed") { continue; }
-                let current = if merger {
-                    node.strip_prefix("merge:").is_none_or(|target| {
-                        state.nodes.get(target).is_some_and(|n| n.revision == writer.revision)
-                    })
-                } else {
-                    state.nodes.get(node).is_some_and(|n| {
-                        n.revision == writer.revision && (interrupted || n.status == "running")
-                    })
+                let current = match (&writer.merger_target, merger) {
+                    (Some(super::MergerTarget::Publication), true) => true,
+                    (Some(super::MergerTarget::Node(target)), true) => state.nodes.get(target)
+                        .is_some_and(|n| n.revision == writer.revision),
+                    (None, false) => state.nodes.get(&writer.node).is_some_and(|n| {
+                        n.revision == writer.revision && (interrupted || n.status == crate::model::NodePhase::Running)
+                    }),
+                    _ => false,
                 };
                 if current {
                     executions.insert(id, Writer { execution: writer, merger, stopped: interrupted });
@@ -426,7 +426,7 @@ impl Snapshot {
     pub(crate) fn delivery_planner(&self) -> Option<&str> {
         let plan = self.current_planning()?;
         let id = plan.planning_id.as_str();
-        (self.planner_workspaces() && self.current_planning_id() == Some(id)
+        (self.is_compile() && self.current_planning_id() == Some(id)
             && plan.status.as_deref() == Some("running")
             && plan.run_id.as_deref().is_none_or(|owner| owner == self.run_id)).then_some(id)
     }
@@ -959,10 +959,14 @@ mod tests {
         use crate::model::{NodeState, PlanningSummary};
         use serde_json::json;
         let mut state = Snapshot {
-            planning_id: Some("plan".into()),
-            planning: Some(PlanningSummary {
-                planning_id: "plan".into(), status: Some("running".into()), ..Default::default()
-            }),
+            lifecycle: crate::model::RunState::fixture("planning", false),
+            mode: crate::model::CompileState {
+                planning_id: Some("plan".into()),
+                planning: Some(PlanningSummary {
+                    planning_id: "plan".into(), status: Some("running".into()), ..Default::default()
+                }),
+                ..Default::default()
+            }.into(),
             ..Default::default()
         };
         state.nodes.insert("task".into(), NodeState {
@@ -976,7 +980,9 @@ mod tests {
         append(&mut state, EventKind::Started {
             execution: worker.clone(), message_sequences: None, fresh_restart: false,
         });
-        state.mergers.push(Execution { id: "merge".into(), ..worker });
+        state.mode.compile_mut().mergers.push(Execution {
+            id: "merge".into(), merger_target: Some(crate::model::MergerTarget::Publication), ..worker
+        });
         for target in [DeliveryTarget::Planner("plan"), DeliveryTarget::Execution("worker"),
             DeliveryTarget::Execution("merge")] {
             admit(&mut state, target);
@@ -1014,7 +1020,7 @@ mod tests {
         assert_eq!(ambiguous.current_delivery_writer("task", "merge"), Some(true));
         ambiguous.superseded_execution_ids.push("worker".into());
         assert_eq!(ambiguous.current_delivery_writer("task", "newer"), Some(false));
-        ambiguous.mergers[0].id = "newer".into();
+        ambiguous.mode.compile_mut().mergers[0].id = "newer".into();
         assert_eq!(ambiguous.current_delivery_writer("task", "newer"), None);
         state.execution_stop_requests.push("worker".into());
         let queues = |s: &Snapshot| crate::snapshot_view::snapshot_metadata(s).unwrap()
@@ -1022,7 +1028,7 @@ mod tests {
         assert_eq!(queues(&state), json!([]), "the checkpoint alone cannot prove a stop");
         append(&mut state, EventKind::ExecutionStopRequested { execution_ids: vec!["worker".into()] });
         assert_eq!(queues(&state), json!([{ "node": "task", "executionId": "worker", "merger": false }]));
-        state.planning.as_mut().unwrap().status = Some("failed".into());
+        state.mode.compile_mut().planning.as_mut().unwrap().status = Some("failed".into());
         assert!(!request.queued_for(&state, Some("task")));
         assert!(!planner.queued_for(&state, None));
         assert!(merger.queued_for(&state, Some("task")));

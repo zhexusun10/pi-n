@@ -547,7 +547,7 @@ fn reclaim_source_snapshot(service: &Arc<Service>, repository: &std::path::Path)
                 Some((
                     runtime.app.clone(),
                     runtime.state.run_id.clone(),
-                    runtime.state.published.head.is_some(),
+                    runtime.state.mode.compile_view().published.head.is_some(),
                 ))
             } else {
                 None
@@ -630,22 +630,16 @@ fn get_merger_prompt(
         }
         let merger = runtime
             .state
-            .mergers
+            .mode.compile_view().mergers
             .iter()
             .find(|m| m.id == execution_id)
             .ok_or_else(|| ApiError::missing("Merger execution not found in run"))?;
-        let target_node_name = merger.node.strip_prefix("merge:").unwrap_or(&merger.node);
-        let target_task = if merger.node == "merger" {
-            publication_driver::merger_query_at_start(&runtime.state, &merger.id)
-        } else {
-            runtime
-                .state
-                .graph
-                .nodes
-                .iter()
-                .find(|n| n.id == target_node_name)
-                .map(|n| n.task.clone())
-                .unwrap_or_else(|| runtime.state.original_goal.clone())
+        let target_task = match merger.merger_target.as_ref().ok_or("Missing Merger target")? {
+            crate::model::MergerTarget::Publication => {
+                publication_driver::merger_query_at_start(&runtime.state, &merger.id)
+            }
+            crate::model::MergerTarget::Node(node) => runtime.state.task_text(node)
+                .unwrap_or(&runtime.state.original_goal).to_owned(),
         };
         let fallback = crate::graph_merge::merger_prompt(&target_task, false);
         (runtime.root.join("mergers"), fallback)

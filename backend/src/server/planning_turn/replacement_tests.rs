@@ -202,7 +202,7 @@ fn planner_replacement_survives_unclaimed_and_claimed_restarts() {
         let turn = Lifecycle::acquire_revision(&owner, &run).unwrap();
         assert!(admission::admit(&turn, revision(Some(seq))).is_err());
         let rt = owner.runtime.lock().unwrap();
-        let final_plan = rt.state.planning.as_ref().unwrap();
+        let final_plan = rt.state.mode.compile_view().planning.as_ref().unwrap();
         assert_eq!(final_plan.planning_id, reserved);
         assert_eq!(final_plan.status.as_deref(), Some("failed"));
         let meta = crate::snapshot_view::snapshot_metadata(&rt.state).unwrap();

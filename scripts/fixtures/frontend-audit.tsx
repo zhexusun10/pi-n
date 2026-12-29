@@ -1,3 +1,4 @@
+import { fixtureGraphView } from "./graph-view";
 import { fixtureConfig, planningActivity, runFixture, workerActivity } from "./run-snapshot.ts";
 import React, { useCallback, useState } from "react";
 import { flushSync } from "react-dom";
@@ -527,7 +528,10 @@ function UnrunNodeFixture() {
 
 function PollingFixture() {
   const initial = (runId: string): Snapshot => ({
-    ...emptySnapshot, ...runFixture(runId, 1, { active: true, live: true, scheduling: true }),
+    ...emptySnapshot, ...runFixture(runId, 1, {
+      active: true, live: true, scheduling: true,
+      workbench: { graphView: fixtureGraphView(emptyGraph) },
+    }),
     config: fixtureConfig({ repository: "/a" }), planType: "graph", approved: true, phase: "running", title: "Initial",
     events: [{ type: "created", sequence: 1, timestamp: 1 }],
   });

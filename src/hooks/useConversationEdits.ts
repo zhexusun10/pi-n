@@ -14,6 +14,7 @@ import {
   branchEditedMessageEntries, editedMessage, openingEdit,
   sessionEntriesAfterNodeEdit,
 } from "../services/conversationBranch";
+import { latestMergerFor } from "../lib/graphNodeIdentity";
 import { directStopTarget } from "../services/runControls";
 import { sameVisit, captureDecision, runPermissions, capabilityReason } from "../lib/runCapabilities";
 import { withoutSteerIdentity } from "../lib/steerDelivery";
@@ -116,13 +117,13 @@ export function useConversationEdits({
       return isCurrent() && stillOwns(session, cursor) && edit.isCurrent?.() !== false;
     };
     const acceptReceipt = (snapshot: Snapshot) => publishRunReceipt(snapshot, { runId, generation }).current();
-    const finishAcceptedEdit = async (receipt: Snapshot, merger?: { id: string; node: string }) => {
+    const finishAcceptedEdit = async (receipt: Snapshot, merger?: { id: string }) => {
       // The accepted branch is durable even if resuming it later fails.
       closeEditor();
       const snapshot = await resumeAcceptedConversation(receipt, generation, { runId, recoverySequence: cursor.recoverySequence! }, cursor.resume);
       if (!isCurrent()) return false;
       if (merger && stillOwns(session, cursor)) {
-        const next = snapshot.mergers?.filter(item => item.node === merger.node).at(-1);
+        const next = latestMergerFor(snapshot, merger.id);
         if (next?.id === merger.id) setSelectedMergerId(next.id);
       }
       return true;
@@ -187,7 +188,7 @@ export function useConversationEdits({
           if (delivery.outcome === "rejected") return reportEditError(delivery.message);
           const { receipt, sent } = delivery;
           if (!acceptReceipt(receipt)) return false;
-          const latest = receipt.mergers?.filter(m => m.node === target.node).at(-1);
+          const latest = latestMergerFor(receipt, target.executionId);
           const running = destination.kind === "steer";
           const acceptedId = running ? target.executionId : sent?.execution_id;
           if (acceptedId && latest?.id !== acceptedId) {

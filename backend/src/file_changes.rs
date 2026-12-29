@@ -1,7 +1,7 @@
 //! Authoritative file-change tracking across Git snapshots, live working trees,
 //! and execution/planning tool-call transcripts (`write`, `edit`, `bash`).
 
-use crate::model::{Execution, Snapshot};
+use crate::model::{Actor, Execution, Snapshot};
 use crate::process_control::within_deadline;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -12,7 +12,7 @@ use std::{
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct FileChangeItem {
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -27,9 +27,9 @@ pub struct FileChangeItem {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(optional, as = "Option<_>")]
     pub is_running: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", deserialize_with = "file_owners")]
     #[ts(optional, as = "Option<_>")]
-    pub nodes: Vec<String>,
+    pub owners: Vec<Actor>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub execution_ids: Vec<String>,
@@ -42,6 +42,14 @@ pub struct FileChangeItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub content_version: Option<String>,
+}
+
+fn file_owners<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<Vec<Actor>, D::Error> {
+    let owners = Vec::<Actor>::deserialize(reader)?;
+    if !owners.iter().all(Actor::valid) {
+        return Err(serde::de::Error::custom("Invalid file owner"));
+    }
+    Ok(owners)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq, ts_rs::TS)]
@@ -998,7 +1006,7 @@ fn path_change_item(
     path: String,
     old_path: Option<String>,
     status: &str,
-    node: &str,
+    owner: Option<&Actor>,
     execution_id: &str,
 ) -> FileChangeItem {
     FileChangeItem {
@@ -1008,11 +1016,7 @@ fn path_change_item(
         additions: 0,
         deletions: 0,
         is_running: false,
-        nodes: if node.is_empty() {
-            vec![]
-        } else {
-            vec![node.into()]
-        },
+        owners: owner.cloned().into_iter().collect(),
         execution_ids: if execution_id.is_empty() {
             vec![]
         } else {
@@ -1032,7 +1036,7 @@ fn parse_bash_command_changes(
     command: &str,
     worktree: &str,
     repository: &str,
-    node: &str,
+    owner: Option<&Actor>,
     execution_id: &str,
 ) -> BashChanges {
     let mut items = Vec::new();
@@ -1063,7 +1067,7 @@ fn parse_bash_command_changes(
         for raw in bash_candidates::interpreter_leads(chunk) {
             for cwd in active_cwds {
                 if let Some(path) = resolve_bash_path(&raw, cwd.as_deref(), worktree, repository) {
-                    items.push(candidate_item(path, node, execution_id));
+                    items.push(candidate_item(path, owner, execution_id));
                 }
             }
         }
@@ -1124,14 +1128,14 @@ fn parse_bash_command_changes(
                     .chain(operands.iter().copied());
                 for raw in targets {
                     if let Some(path) = write_path(raw) {
-                        items.push(candidate_item(path, node, execution_id));
+                        items.push(candidate_item(path, owner, execution_id));
                     }
                 }
                 match cmd {
                     "rm" | "unlink" | "del" | "Remove-Item" => {
                         for arg in bash_candidates::operands(args_slice) {
                             if let Some(path) = write_path(arg) {
-                                items.push(path_change_item(path, None, "deleted", node, execution_id));
+                                items.push(path_change_item(path, None, "deleted", owner, execution_id));
                             }
                         }
                     }
@@ -1140,7 +1144,7 @@ fn parse_bash_command_changes(
                         match (operands.next(), operands.next(), operands.next()) {
                             (Some(source), Some(dest), None) => {
                                 if let (Some(old_path), Some(new_path)) = (write_path(source), write_path(dest)) {
-                                    items.push(path_change_item(new_path, Some(old_path), "renamed", node, execution_id));
+                                    items.push(path_change_item(new_path, Some(old_path), "renamed", owner, execution_id));
                                 }
                             }
                             _ => unresolved_write = true,
@@ -1194,8 +1198,8 @@ fn parse_bash_command_changes(
     BashChanges { items, unresolved_write }
 }
 
-fn candidate_item(path: String, node: &str, execution_id: &str) -> FileChangeItem {
-    let mut item = path_change_item(path, None, "modified", node, execution_id);
+fn candidate_item(path: String, owner: Option<&Actor>, execution_id: &str) -> FileChangeItem {
+    let mut item = path_change_item(path, None, "modified", owner, execution_id);
     item.source = Some(CANDIDATE_SOURCE.into());
     item
 }
@@ -1206,7 +1210,7 @@ fn build_tool_change_items(
     known_existing: &HashSet<String>,
     worktree: &str,
     repository: &str,
-    node: &str,
+    owner: Option<&Actor>,
     execution_id: &str,
 ) -> Vec<FileChangeItem> {
     match tool_name {
@@ -1229,11 +1233,7 @@ fn build_tool_change_items(
                 additions,
                 deletions: 0,
                 is_running: false,
-                nodes: if node.is_empty() {
-                    vec![]
-                } else {
-                    vec![node.into()]
-                },
+                owners: owner.cloned().into_iter().collect(),
                 execution_ids: if execution_id.is_empty() {
                     vec![]
                 } else {
@@ -1271,11 +1271,7 @@ fn build_tool_change_items(
                 additions: total_add,
                 deletions: total_del,
                 is_running: false,
-                nodes: if node.is_empty() {
-                    vec![]
-                } else {
-                    vec![node.into()]
-                },
+                owners: owner.cloned().into_iter().collect(),
                 execution_ids: if execution_id.is_empty() {
                     vec![]
                 } else {
@@ -1287,13 +1283,13 @@ fn build_tool_change_items(
         }
         "bash" => {
             let cmd = args["command"].as_str().unwrap_or_default();
-            parse_bash_command_changes(cmd, worktree, repository, node, execution_id).items
+            parse_bash_command_changes(cmd, worktree, repository, owner, execution_id).items
         }
         _ => Vec::new(),
     }
 }
 
-fn union_into(target: &mut Vec<String>, extra: Vec<String>) {
+fn union_into<T: PartialEq>(target: &mut Vec<T>, extra: Vec<T>) {
     for value in extra {
         if !target.contains(&value) {
             target.push(value);
@@ -1304,7 +1300,7 @@ fn union_into(target: &mut Vec<String>, extra: Vec<String>) {
 /// A lead never overrides a precise record, and a precise record replaces a
 /// lead. Provenance is unioned either way.
 fn merge_candidate_item(existing: &mut FileChangeItem, incoming: FileChangeItem) {
-    let nodes = incoming.nodes.clone();
+    let owners = incoming.owners.clone();
     let ids = incoming.execution_ids.clone();
     let running = incoming.is_running;
     if is_candidate(&incoming) {
@@ -1317,14 +1313,14 @@ fn merge_candidate_item(existing: &mut FileChangeItem, incoming: FileChangeItem)
             existing.source = incoming.source;
         }
     } else {
-        let old_nodes = std::mem::take(&mut existing.nodes);
+        let old_owners = std::mem::take(&mut existing.owners);
         let old_ids = std::mem::take(&mut existing.execution_ids);
         *existing = incoming;
-        union_into(&mut existing.nodes, old_nodes);
+        union_into(&mut existing.owners, old_owners);
         union_into(&mut existing.execution_ids, old_ids);
     }
     existing.is_running |= running;
-    union_into(&mut existing.nodes, nodes);
+    union_into(&mut existing.owners, owners);
     union_into(&mut existing.execution_ids, ids);
 }
 
@@ -1368,7 +1364,9 @@ pub(super) fn merge_file_item_into_folded(
             existing.old_path = incoming.old_path;
         }
         let old = Coverage::of(existing);
+        // A planning ID and an execution ID belong to separate namespaces.
         let same_writer = next == Coverage::Rewrite
+            && incoming.owners.iter().all(|owner| existing.owners.contains(owner))
             && incoming.execution_ids.iter().all(|id| existing.execution_ids.contains(id));
         match old.merge(next, same_writer) {
             Merge::Keep => {}
@@ -1393,16 +1391,8 @@ pub(super) fn merge_file_item_into_folded(
             }
         }
         existing.is_running |= incoming.is_running;
-        for n in incoming.nodes {
-            if !existing.nodes.contains(&n) {
-                existing.nodes.push(n);
-            }
-        }
-        for id in incoming.execution_ids {
-            if !existing.execution_ids.contains(&id) {
-                existing.execution_ids.push(id);
-            }
-        }
+        union_into(&mut existing.owners, incoming.owners);
+        union_into(&mut existing.execution_ids, incoming.execution_ids);
     } else {
         map.insert(incoming_key, incoming);
     }
@@ -1800,7 +1790,7 @@ fn commit_items(acc: &mut ChangeAccumulator, items: Vec<FileChangeItem>, failed:
 fn apply_jsonl(
     acc: &mut ChangeAccumulator,
     jsonl: &str,
-    node: &str,
+    owner: Option<&Actor>,
     execution_id: &str,
     worktree: &str,
     repository: &str,
@@ -1830,7 +1820,7 @@ fn apply_jsonl(
             use std::hash::{DefaultHasher, Hash, Hasher};
             let Some(command) = args["command"].as_str() else { return };
             let mut hash = DefaultHasher::new();
-            (command, worktree, repository, node, execution_id).hash(&mut hash);
+            (command, worktree, repository, owner, execution_id).hash(&mut hash);
             let key = hash.finish();
             if acc.pending.get(id).is_some_and(|p| p.bash_key == Some(key)) {
                 return;
@@ -1842,7 +1832,7 @@ fn apply_jsonl(
             None
         };
         let items = build_tool_change_items(
-            tool, args, &acc.known_existing, worktree, repository, node, execution_id,
+            tool, args, &acc.known_existing, worktree, repository, owner, execution_id,
         );
         if bash_key.is_none() && items.is_empty() {
             return;
@@ -1921,7 +1911,7 @@ fn apply_jsonl(
                         &acc.known_existing,
                         worktree,
                         repository,
-                        node,
+                        owner,
                         execution_id,
                     )
                 };
@@ -1936,7 +1926,7 @@ fn apply_jsonl(
                             if let Some(item) = net.item {
                                 acc.committed.insert(
                                     path,
-                                    operations::attach_owners(item, node, execution_id),
+                                    operations::attach_owners(item, owner, execution_id),
                                 );
                             }
                             continue;
@@ -1945,7 +1935,7 @@ fn apply_jsonl(
                     let first = !acc.committed.contains_key(&path)
                         && !acc.measured_from.contains_key(&path);
                     acc.incomplete |= !first;
-                    let item = operations::attach_owners(change.item, node, execution_id);
+                    let item = operations::attach_owners(change.item, owner, execution_id);
                     commit_items(acc, vec![item], is_error);
                     if first {
                         acc.measured_from.insert(path, id.to_owned());
@@ -2033,7 +2023,7 @@ fn accumulator_summary(acc: &ChangeAccumulator) -> FileChangeSummary {
 
 pub fn parse_jsonl_file_changes(
     jsonl: &str,
-    node: &str,
+    owner: Option<&Actor>,
     execution_id: &str,
     worktree: &str,
     repository: &str,
@@ -2046,7 +2036,7 @@ pub fn parse_jsonl_file_changes(
     apply_jsonl(
         &mut acc,
         jsonl,
-        node,
+        owner,
         execution_id,
         worktree,
         repository,
@@ -2128,19 +2118,8 @@ pub fn compute_git_changes(
     repo_or_worktree: &Path,
     before: &str,
     after: Option<&str>,
-    node: &str,
+    owner: Option<&Actor>,
     execution_id: &str,
-) -> Option<FileChangeSummary> {
-    compute_git_changes_inner(repo_or_worktree, before, after, node, execution_id, false)
-}
-
-fn compute_git_changes_inner(
-    repo_or_worktree: &Path,
-    before: &str,
-    after: Option<&str>,
-    node: &str,
-    execution_id: &str,
-    merger_commit: bool,
 ) -> Option<FileChangeSummary> {
     if before.is_empty() || !repo_or_worktree.exists() {
         return None;
@@ -2164,7 +2143,7 @@ fn compute_git_changes_inner(
         let leaf = path.rsplit('/').next().unwrap_or(path);
         leaf.eq_ignore_ascii_case(".DS_Store") || leaf.starts_with("._")
     };
-    let mut items_map = git_diff::parse(&diff, node, execution_id)?;
+    let mut items_map = git_diff::parse(&diff, owner, execution_id)?;
     if after.is_none() {
         stamp_working_tree_versions(repo_or_worktree, &mut items_map);
     }
@@ -2249,11 +2228,7 @@ fn compute_git_changes_inner(
                         additions,
                         deletions: 0,
                         is_running: false,
-                        nodes: if node.is_empty() {
-                            vec![]
-                        } else {
-                            vec![node.into()]
-                        },
+                        owners: owner.cloned().into_iter().collect(),
                         execution_ids: if execution_id.is_empty() {
                             vec![]
                         } else {
@@ -2267,7 +2242,7 @@ fn compute_git_changes_inner(
         }
     }
 
-    if merger_commit {
+    if matches!(owner, Some(Actor::Merger(_))) {
         if let Some(after_sha) = after.filter(|head| !head.is_empty()) {
             // For a 2-parent merge commit whose first parent is `before`, drop
             // files cleanly inherited unchanged from the incoming second parent
@@ -2346,7 +2321,7 @@ pub(crate) fn merge_summaries(
 pub fn update_from_log_text(
     run_id: &str,
     execution_id: &str,
-    node: &str,
+    owner: Option<&Actor>,
     worktree: &str,
     repository: &str,
     text: &str,
@@ -2376,7 +2351,7 @@ pub fn update_from_log_text(
     apply_jsonl(
         &mut acc,
         text,
-        node,
+        owner,
         execution_id,
         worktree,
         repository,
@@ -2659,7 +2634,7 @@ fn direct_baseline(run_id: &str, execution_id: &str) -> Option<DirectBaseline> {
 pub fn update_from_log_chunk(
     run_id: &str,
     execution_id: &str,
-    node: &str,
+    owner: Option<&Actor>,
     worktree: &str,
     repository: &str,
     chunk: &str,
@@ -2667,7 +2642,7 @@ pub fn update_from_log_chunk(
 ) {
     update_stream((run_id.into(), execution_id.into()), false, is_running, |acc| {
         acc.track_operation_snapshots |= should_track_operation_snapshots(worktree, repository);
-        apply_jsonl(acc, chunk, node, execution_id, worktree, repository, is_running);
+        apply_jsonl(acc, chunk, owner, execution_id, worktree, repository, is_running);
     });
 }
 
@@ -2793,7 +2768,7 @@ pub fn update_planning_from_log_chunk(
     record_planning_writer_start(run_id, planning_id, raw_root, None);
     update_stream((run_id.into(), planning_id.into()), true, true, |acc| {
         acc.track_operation_snapshots |= should_track_operation_snapshots(worktree, repository);
-        apply_jsonl(acc, chunk, "planner", planning_id, worktree, repository, true);
+        apply_jsonl(acc, chunk, Some(&Actor::Planner), planning_id, worktree, repository, true);
     });
 }
 
@@ -2820,7 +2795,7 @@ pub fn settle_planning(run_id: &str, planning_id: &str) {
 pub fn record_git_commit_changes(
     run_id: &str,
     execution_id: &str,
-    node: &str,
+    owner: Option<&Actor>,
     worktree: &Path,
     repository: &Path,
     before: &str,
@@ -2830,7 +2805,7 @@ pub fn record_git_commit_changes(
         return;
     }
     if let Some(summary) =
-        commit_change_summary(execution_id, node, worktree, repository, before, after, false)
+        commit_change_summary(execution_id, owner, worktree, repository, before, after)
     {
         if let Ok(mut guard) = cache().lock() {
             guard.note_mutation(run_id);
@@ -2843,12 +2818,11 @@ pub fn record_git_commit_changes(
 
 fn commit_change_summary(
     execution_id: &str,
-    node: &str,
+    owner: Option<&Actor>,
     worktree: &Path,
     repository: &Path,
     before: &str,
     after: &str,
-    merger_commit: bool,
 ) -> Option<FileChangeSummary> {
     if execution_id.is_empty() || before.is_empty() || after.is_empty() {
         return None;
@@ -2860,7 +2834,7 @@ fn commit_change_summary(
     };
     // An empty diff is a successful result too, not a reason to rerun Git
     // on every live poll. Failed reads remain uncached and retryable.
-    compute_git_changes_inner(target, before, Some(after), node, execution_id, merger_commit)
+    compute_git_changes(target, before, Some(after), owner, execution_id)
 }
 
 pub(crate) fn persist_publication_changes(
@@ -2880,7 +2854,7 @@ pub fn record_publication_git_changes(run_id: &str, repository: &Path, base: &st
     if run_id.is_empty() || base.is_empty() || head.is_empty() {
         return;
     }
-    if let Some(summary) = compute_git_changes(repository, base, Some(head), "", "") {
+    if let Some(summary) = compute_git_changes(repository, base, Some(head), None, "") {
         if let Ok(mut guard) = cache().lock() {
             // A slow display read can race a newer publication's authoritative save.
             if guard.publication_changes.contains_key(run_id) {
@@ -2950,16 +2924,13 @@ fn run_changes(
     let mut prefixes: HashMap<_, _> = history.planner.iter()
         .filter_map(|log| Some((&log.id, log.prefix_summary(root, repo)?)))
         .collect();
-    let selected = history.select(
-        state.executions.iter().chain(&state.mergers),
-        None,
-    );
+    let selected = history.select(state.attempts(), None);
     let mut retained = HashMap::new();
     for exec in &selected {
         let Some(end) = history.limit(&exec.id) else { continue };
         let summary = retained_transcript(
             reader, &state.run_id, &exec.id, end, &exec.output, exec.output_bytes,
-        ).map(|text| history::retained_summary(&text, &exec.node, &exec.id, &exec.worktree, repo))
+        ).map(|text| history::retained_summary(&text, Some(&exec.actor()), &exec.id, &exec.worktree, repo))
             .unwrap_or_else(|| FileChangeSummary::default().with_incomplete(true));
         retained.insert(&exec.id, summary);
     }
@@ -3174,7 +3145,7 @@ pub(crate) fn capture_warm_fence(
     scope: Option<&[String]>,
 ) -> Result<WarmFence, String> {
     let history = ChangeHistory::capture(state, scope);
-    let selected = history.select(state.executions.iter().chain(&state.mergers), scope);
+    let selected = history.select(state.attempts(), scope);
     let mut guard = cache()
         .try_lock()
         .map_err(|_| "File-change cache is busy; retry the read".to_string())?;
@@ -3248,7 +3219,7 @@ fn warm_execution_log(
     apply_jsonl(
         &mut acc,
         &text,
-        &exec.node,
+        Some(&exec.actor()),
         &exec.id,
         &exec.worktree,
         repository,
@@ -3306,12 +3277,7 @@ pub(crate) fn warm_scoped_changes(
         }
     }
 
-    for (is_merger, exec) in state
-        .executions
-        .iter()
-        .map(|exec| (false, exec))
-        .chain(state.mergers.iter().map(|exec| (true, exec)))
-    {
+    for exec in state.attempts() {
         // The capture already selected the branch and explicit scope.
         let Some(token) = fence.logs.get(&exec.id).copied() else {
             continue;
@@ -3340,12 +3306,11 @@ pub(crate) fn warm_scoped_changes(
         }
         if let Some(summary) = commit_change_summary(
             &exec.id,
-            &exec.node,
+            Some(&exec.actor()),
             Path::new(&exec.worktree),
             repo_path,
             &exec.before,
             after,
-            is_merger,
         ) {
             if let Ok(mut guard) = cache().lock() {
                 if !has_git(&guard) {

@@ -72,7 +72,7 @@ impl Snapshot {
     }
 
     fn compiled_proposal(&self) -> bool {
-        !self.graph.nodes.is_empty() && self.plan.is_some()
+        !self.mode.compile_view().graph.nodes.is_empty() && self.mode.compile_view().plan.is_some()
     }
 
     fn draft_blocker(&self, activity: RunActivityFacts, proposal: Option<i64>) -> Option<CapabilityReason> {
@@ -85,7 +85,7 @@ impl Snapshot {
             Some(Planning)
         } else if self.pending_planner_edit().is_some() {
             Some(PendingEdit)
-        } else if self.config.is_none() || proposal.is_none() {
+        } else if self.mode.compile_view().config.is_none() || proposal.is_none() {
             Some(NotDraft)
         } else {
             None
@@ -96,7 +96,7 @@ impl Snapshot {
         matches!(self.entry, crate::model::RunEntry::Compile { approved: false })
             && self.has_version()
             && (matches!(self.phase, RunPhase::Rejected | RunPhase::AwaitingApproval)
-                || (self.phase == RunPhase::Completed && self.graph.nodes.is_empty()))
+                || (self.phase == RunPhase::Completed && self.mode.compile_view().graph.nodes.is_empty()))
     }
 
     fn pause_conflict(&self, paused: bool) -> Option<Block> {
@@ -142,7 +142,7 @@ impl Snapshot {
         }
         if self.phase.owns_publication()
             || self.phase == RunPhase::Followup
-            || self.mergers.iter().any(|merger| merger.status == "running")
+            || self.mode.compile_view().mergers.iter().any(|merger| merger.status == "running")
             || self
                 .nodes
                 .values()
@@ -181,20 +181,20 @@ impl Snapshot {
         &self, repository: &Path, heads: &[String], check: WorkspaceCheck,
     ) -> Option<String> {
         if self.result_writer_active()
-            || self.executions.iter().chain(&self.mergers).any(|e| {
+            || self.executions.iter().chain(&self.mode.compile_view().mergers).any(|e| {
                 e.status == "running" && check.same(Path::new(&e.worktree), repository)
             })
             || self
-                .mergers
+                .mode.compile_view().mergers
                 .iter()
-                .any(|e| e.node == "merger" && e.status == "running")
+                .any(|e| e.is_publication_merger() && e.status == "running")
         {
             return Some(repository.to_string_lossy().into_owned());
         }
         let live: Vec<_> = self
             .executions
             .iter()
-            .chain(&self.mergers)
+            .chain(&self.mode.compile_view().mergers)
             .filter(|e| e.status == "running")
             .map(|e| Path::new(&e.worktree))
             .collect();
@@ -224,12 +224,12 @@ impl Snapshot {
     fn overlap_allowed(&self, check: WorkspaceCheck) -> bool {
         self.phase == RunPhase::PublicationFailed
             && !self.stop_requested
-            && self.planner_workspaces()
+            && self.is_compile()
             && self
-                .batch_handoff
+                .mode.compile_view().batch_handoff
                 .as_ref()
                 .is_some_and(|handoff| handoff.recovery_execution_ids.is_empty())
-            && self.publication.as_ref().is_some_and(|publication| {
+            && self.mode.compile_view().publication.as_ref().is_some_and(|publication| {
                 self.publication_conflict(Path::new(&publication.repository), &publication.heads, check)
                     .is_none()
             })
@@ -271,7 +271,7 @@ impl Snapshot {
             (activity.planner_running || phase == RunPhase::Planning).then_some(Planning);
         let pending = (graph && self.pending_planner_edit().is_some()).then_some(PendingEdit);
         let draft = self.draft_blocker(activity, approval_sequence);
-        let retry = if phase != RunPhase::PublicationFailed || self.publication.is_none() {
+        let retry = if phase != RunPhase::PublicationFailed || self.mode.compile_view().publication.is_none() {
             Some(NoPublication)
         } else if writers && !self.overlap_allowed(WorkspaceCheck::Recorded) {
             Some(if self.stop_requested {

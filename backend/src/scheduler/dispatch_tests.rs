@@ -1,5 +1,4 @@
 use super::*;
-use crate::compiler::DependencyIndex;
 use crate::model::{Edge, Node, NodeState, Plan, Publication};
 use std::collections::BTreeSet;
 use batch::{DispatchTarget, Placement};
@@ -12,7 +11,7 @@ fn graph(names: &[&str], edges: &[(&str, &str)]) -> Snapshot {
         ..Default::default()
     };
     for name in names {
-        state.graph.nodes.push(Node {
+        state.mode.compile_mut().graph.nodes.push(Node {
             id: (*name).into(),
             task: (*name).into(),
             isolated_workspace: None,
@@ -20,7 +19,7 @@ fn graph(names: &[&str], edges: &[(&str, &str)]) -> Snapshot {
         state.nodes.insert((*name).into(), NodeState::default());
     }
     for &(from, to) in edges {
-        state.graph.edges.push(Edge {
+        state.mode.compile_mut().graph.edges.push(Edge {
             from: from.into(),
             to: to.into(),
             feedback: false,
@@ -36,7 +35,6 @@ fn ids(names: &[&str]) -> BTreeSet<String> {
 fn decision(state: &Snapshot, slots: usize) -> Decision {
     decide(
         state,
-        &DependencyIndex::children(&state.graph),
         &BTreeSet::new(),
         slots,
     )
@@ -82,7 +80,7 @@ fn same_task_requires_its_own_entry_admission() {
     let mut graph = Snapshot::default();
     let route = |state: &Snapshot| ExecutionStrategy::select(state, Normal);
     assert_eq!(route(&graph), Wait);
-    assert!(direct.graph.nodes.is_empty() && direct.plan.is_none());
+    assert!(direct.mode.compile_view().graph.nodes.is_empty() && direct.mode.compile_view().plan.is_none());
     let task = direct.direct_node().unwrap();
     assert_eq!(task.id, "task");
     assert_eq!(task.task, direct.original_goal);
@@ -187,7 +185,7 @@ fn publication_consumes_only_ranked_readers_and_rechecks_all_private_heads() {
     let parents = vec!["producer".into()];
     for published in [false, true] {
         if published {
-            state.published.heads.push("input".into());
+            state.mode.compile_mut().published.heads.push("input".into());
         }
         let check = batch::admission_heads(&state, &parents, "a", DispatchTarget::SharedSource);
         assert_eq!(check.is_ok(), published);
@@ -217,7 +215,7 @@ fn publication_reserves_its_consumer_but_allows_disjoint_private_work() {
     parent.status = "completed".into();
     parent.head = Some("pinned".into());
     state.phase = "publishing".into();
-    state.publication = Some(Publication {
+    state.mode.compile_mut().publication = Some(Publication {
         repository: String::new(),
         heads: vec!["pinned".into()],
         status: "publishing".into(),
@@ -267,7 +265,7 @@ fn only_current_probes_reserve_a_slot_even_when_an_older_probe_is_draining() {
 #[test]
 fn a_sealed_peer_refills_once_during_capture_and_can_replace_a_failed_refresh() {
     let mut state = graph(&["edited", "sealed"], &[]);
-    state.nodes.get_mut("edited").unwrap().edit_execution_id = Some("prior".into());
+    state.nodes.get_mut("edited").unwrap().turn.edit("prior".into(), crate::model::TurnIntent::Scheduled);
     let private = ids(&["edited", "sealed"]);
     for (overlap, slots, retry, expected) in [
         (false, 2, false, vec!["edited", "sealed"]),
@@ -374,7 +372,7 @@ fn pending_and_failed_probes_do_not_hand_private_work_to_the_source() {
 #[test]
 fn source_capture_and_retained_retries_respect_independent_writers() {
     let mut state = graph(&["fresh", "retry", "source"], &[]);
-    state.nodes.get_mut("retry").unwrap().continuation = true;
+    state.nodes.get_mut("retry").unwrap().turn.retry(crate::model::TurnIntent::Scheduled, crate::model::SessionMode::Continue);
     for (busy, protected, clear, expected) in [
         (true, false, false, vec!["retry"]),
         (true, true, false, vec![]),
@@ -411,7 +409,7 @@ fn terminal_scope_does_not_deliver_a_discarded_branch_or_settle_a_preview() {
     for node in state.nodes.values_mut() {
         node.status = "completed".into();
     }
-    state.plan = Some(Plan {
+    state.mode.compile_mut().plan = Some(Plan {
         terminals: vec!["out".into(), "other".into()],
         root_nodes: vec!["a".into(), "b".into()],
         warnings: vec![],
@@ -458,12 +456,12 @@ fn pending_feedback_fences_only_possible_rework_and_its_readers() {
         &["target", "review", "reader", "consumer", "free"],
         &[("target", "reader"), ("review", "consumer")],
     );
-    state.graph.edges.push(Edge {
+    state.mode.compile_mut().graph.edges.push(Edge {
         from: "review".into(),
         to: "target".into(),
         feedback: true,
     });
-    state.config = Some(
+    state.mode.compile_mut().config = Some(
         serde_json::from_value(serde_json::json!({
             "repository": "unused", "model": "test/model", "maxParallel": 5, "maxFeedback": 1,
             "feedbackEnabled": true,
@@ -488,7 +486,7 @@ fn pending_feedback_fences_only_possible_rework_and_its_readers() {
         (true, true, false, vec!["target", "free"]),
         (true, false, true, vec!["target", "free"]),
     ] {
-        state.feedback.pending = if queued {
+        state.mode.compile_mut().feedback.pending = if queued {
             vec![crate::model::PendingFeedback {
                 accepted,
                 ..review.clone()
@@ -496,14 +494,14 @@ fn pending_feedback_fences_only_possible_rework_and_its_readers() {
         } else {
             vec![]
         };
-        state.feedback.counts.insert(
+        state.mode.compile_mut().feedback.counts.insert(
             crate::model::feedback_key("review", "target"),
             usize::from(spent),
         );
         let pending = if queued { &[][..] } else { &["review"][..] };
         let decision = decide_pending(&state, pending, 5);
         assert_eq!(names(&decision.ready), expected);
-        let held = feedback::held_nodes(&state, &DependencyIndex::children(&state.graph), pending);
+        let held = feedback::held_nodes(&state, pending);
         assert!(held.contains("review") && held.contains("consumer"));
         assert_eq!(held.contains("reader"), !(accepted || spent));
         assert!(

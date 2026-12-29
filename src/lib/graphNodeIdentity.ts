@@ -1,40 +1,57 @@
-import { publicationMergerCardId, type Graph, type Snapshot } from "../types";
+import type { GraphView } from "../services/apiContract.generated";
+import type { Execution, Graph, MergerTarget, Snapshot } from "../types";
+import { sameMergerTarget } from "./actor";
 
-type NodeGraph = Pick<Graph, "nodes">;
+type GraphOwner = Pick<Snapshot, "mergers" | "workbench" | "graph"> & { previewGraphView?: GraphView };
+
+export function workbenchGraph(state: GraphOwner) {
+  return state.previewGraphView ?? state.workbench?.graphView;
+}
 
 export function graphEdgeId(edge: Pick<Graph["edges"][number], "from" | "to" | "feedback">): string {
   return JSON.stringify([edge.from, edge.feedback ? "fb" : "dep", edge.to]);
 }
 
-/** Presentation-only helper IDs must never take a real task's graph identity. */
-export function graphCardIds(graph: NodeGraph) {
-  const taskIds = new Set(graph.nodes.map(node => node.id));
-  const occupied = new Set(taskIds);
-  const claim = (base: string) => {
-    let id = base;
-    while (occupied.has(id)) id += "#";
-    occupied.add(id);
-    return id;
-  };
-  // Reserve publication even before it runs, keeping node-helper IDs stable.
-  const publication = claim(publicationMergerCardId);
+/** Task IDs are literal. Only the backend can assign helpers or bind
+ * a card to a conflict. These indexes contain no naming convention. */
+export function graphCardIds(view?: GraphView, graph?: Graph) {
+  let publication: string | undefined;
   const mergers = new Map<string, string>();
-  for (const id of [...taskIds].sort()) mergers.set(id, claim(`merger:${id}`));
-  return { publication, mergers };
+  const targets = new Map<string, MergerTarget>();
+  // An uncommitted preview can claim an existing ID or remove its target.
+  // Wait for the next backend projection instead of reassigning the card.
+  const tasks = graph && new Set(graph.nodes.map(node => node.id));
+  for (const { id, target } of view?.mergerCards ?? []) {
+    if (tasks && (tasks.has(id) || (target.kind === "node" && !tasks.has(target.value)))) continue;
+    targets.set(id, target);
+    if (target.kind === "publication") publication = id;
+    else mergers.set(target.value, id);
+  }
+  return { publication, mergers, targets };
 }
 
-/** Resolve helper conversations by their execution or allocated card, not an ID prefix. */
-export function selectedMergerNode(
-  graph: NodeGraph,
-  mergers: Snapshot["mergers"],
+export function mergerTargetFor(state: Pick<Snapshot, "mergers">, executionId: string) {
+  return state.mergers?.find(row => row.id === executionId)?.mergerTarget;
+}
+
+/** A graph revision can reassign the previous card. A pinned execution
+ * continues to own the selection, including when that card disappears. */
+export function selectedMergerTarget(
+  state: GraphOwner,
   selected: string,
   selectedMergerId: string,
-  cards = graphCardIds(graph),
-): string | undefined {
+  cards = graphCardIds(workbenchGraph(state), state.graph),
+): MergerTarget | undefined {
   if (!selected) return;
-  const execution = selectedMergerId ? mergers?.find(merger => merger.id === selectedMergerId) : undefined;
-  if (execution?.node === "merger" || execution?.node.startsWith("merge:")) return execution.node;
-  if (graph.nodes.some(node => node.id === selected)) return;
-  if (selected === cards.publication) return "merger";
-  for (const [target, id] of cards.mergers) if (selected === id) return `merge:${target}`;
+  if (selectedMergerId) return mergerTargetFor(state, selectedMergerId);
+  return cards.targets.get(selected);
+}
+
+export function mergerAttemptsFor(rows: Execution[] | undefined, target?: MergerTarget) {
+  if (!target) return [];
+  return rows?.filter(row => row.mergerTarget && sameMergerTarget(row.mergerTarget, target)) ?? [];
+}
+
+export function latestMergerFor(state: Pick<Snapshot, "mergers">, executionId: string) {
+  return mergerAttemptsFor(state.mergers, mergerTargetFor(state, executionId)).at(-1);
 }

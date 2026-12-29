@@ -143,7 +143,7 @@ fn feedback_interruption_before_prepared_preserves_queued_text_and_image() {
     assert_eq!(worker.images.as_deref(), Some(std::slice::from_ref(&image)));
     finish_shared(&mut rt, &children[0], "please fix\n<FEEDBACK>");
     assert!(rt.jobs().unwrap().is_empty());
-    assert_eq!(rt.state.feedback.pending.len(), 1);
+    assert_eq!(rt.state.mode.compile_view().feedback.pending.len(), 1);
     // The sibling's checkout was stopped before Prepared or any model activity.
     rt.finish(&worker.execution, Err("stopped during preparation".into()))
         .unwrap();
@@ -199,7 +199,7 @@ fn withdrawing_the_only_review_does_not_restart_an_unchanged_completed_sibling()
     let mut during_edit = Vec::new();
     rt.collect_jobs(DispatchMode::PublicationOnly, &[], &mut during_edit)
         .unwrap();
-    assert!(during_edit.is_empty() && rt.state.publication.is_none());
+    assert!(during_edit.is_empty() && rt.state.mode.compile_view().publication.is_none());
     assert_eq!(rt.state.nodes["a"].feedback_inputs.len(), 1);
     let preview = rt.planner_node_statuses(&plan);
     assert_eq!(preview["a"], "completed");
@@ -207,7 +207,7 @@ fn withdrawing_the_only_review_does_not_restart_an_unchanged_completed_sibling()
     assert_eq!(rt.state.nodes["worker"].status, "dirty", "preview must not commit");
     rt.revise_graph(plan, PlanningSummary::default()).unwrap();
     rt.state = rt.store.load(&rt.state.run_id).unwrap();
-    assert!(rt.state.feedback.counts.is_empty());
+    assert!(rt.state.mode.compile_view().feedback.counts.is_empty());
     assert_eq!(rt.state.nodes["a"].status, "completed");
     assert!(rt.state.nodes["a"].feedback_inputs.is_empty());
     let next = rt.jobs().unwrap();
@@ -405,7 +405,7 @@ fn changing_the_only_reader_to_private_in_preview_defers_source_writeback() {
     rt.collect_jobs(DispatchMode::PublicationOnly, &[], &mut next)
         .unwrap();
     assert!(next.is_empty());
-    assert!(rt.state.publication.is_none());
+    assert!(rt.state.mode.compile_view().publication.is_none());
     rt.revise_graph(plan, PlanningSummary::default()).unwrap();
     assert_eq!(rt.state.nodes["slow"].status, "running");
     assert!(
@@ -486,7 +486,7 @@ fn preview_keeps_unaffected_readers_of_the_same_input() {
     assert!(jobs.is_empty());
     assert_eq!(
         rt.state
-            .batch_handoff
+            .mode.compile_view().batch_handoff
             .as_ref()
             .unwrap()
             .consumers.as_slice(),
@@ -705,7 +705,7 @@ fn finishing_shared_work_does_not_restart_a_pending_private_baseline() {
     let jobs = dispatch(&mut rt, &mut probes);
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].execution.node, "first");
-    assert!(rt.state.environment_baseline.is_some());
+    assert!(rt.state.mode.compile_view().environment_baseline.is_some());
     assert!(probes.take_background().is_none());
     assert!(dispatch(&mut rt, &mut probes).is_empty());
     let second = probes.take_background().unwrap();
@@ -744,7 +744,7 @@ fn shared_fanout_does_not_discard_an_in_progress_private_baseline() {
     let private = dispatch(&mut rt, &mut probes);
     assert_eq!(private.len(), 1);
     assert_eq!(private[0].execution.node, "private");
-    assert!(rt.state.environment_baseline.is_some());
+    assert!(rt.state.mode.compile_view().environment_baseline.is_some());
     assert!(probes.take_background().is_none());
 }
 
@@ -756,7 +756,7 @@ fn pending_baseline_only_reserves_slots_for_nodes_it_is_preparing() {
         &[("source", "waiting"), ("source", "shared")],
     );
     let (_tmp, source, mut rt) = adaptive(true, plan.clone(), true, 2);
-    let mut config = rt.state.config.clone().unwrap();
+    let mut config = rt.state.mode.compile_view().config.clone().unwrap();
     config.environment = crate::environment_automatic::resolve(&source, false)
         .unwrap()
         .0;
@@ -829,12 +829,12 @@ fn disk_backfill_does_not_take_a_pending_private_probes_slot() {
 fn clearing_and_refilling_a_dag_draft_keeps_the_shared_default() {
     let plan = planned(&["a"], &["a"], &[]);
     let (_tmp, _source, mut rt) = setup(false, plan.clone());
-    let mut config = rt.state.config.clone().unwrap();
+    let mut config = rt.state.mode.compile_view().config.clone().unwrap();
     config.max_parallel = 4;
     config.isolated_workspaces_enabled = true;
     rt.create(plan, config.clone()).unwrap();
     rt.set_route("graph").unwrap();
-    assert!(rt.state.planner_workspaces());
+    assert!(rt.state.is_compile());
     rt.edit_draft_graph(graph(&[], &[]), config.clone())
         .unwrap();
     rt.state = rt.store.load(&rt.state.run_id).unwrap();
@@ -846,7 +846,7 @@ fn clearing_and_refilling_a_dag_draft_keeps_the_shared_default() {
     assert!(
         jobs.iter().all(|j| j.in_source()),
         "dag = {}, isolated = {:?}",
-        rt.state.planner_workspaces(),
-        rt.state.isolated_workspaces
+        rt.state.is_compile(),
+        rt.state.mode.compile_view().isolated_workspaces
     );
 }

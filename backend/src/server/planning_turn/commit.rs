@@ -41,7 +41,9 @@ pub(super) fn commit(
     let change = if turn.input.kind.initial() {
         PendingGraph::Initial(graph)
     } else {
-        let plan = RevisionPlan::prepare(graph, &lifecycle.owner, &turn.input.request.config)?;
+        let plan = RevisionPlan::prepare_from(
+            graph, &lifecycle.owner, &turn.input.request.config, turn.input.original_graph.as_ref(),
+        )?;
         let service = lifecycle.service.clone();
         drain_revision(lifecycle, &plan, service.runtime.lock()?)?;
         PendingGraph::Revision(plan)

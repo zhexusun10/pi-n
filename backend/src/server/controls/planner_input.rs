@@ -20,12 +20,12 @@ pub(in crate::server) fn live_planner(
         return Err(changed());
     }
     let active = service.planning.load(Ordering::SeqCst);
-    let Some(summary) = state.planning.as_ref().filter(|p| {
-        p.planning_id == planning_id && state.planning_id.as_deref() == Some(planning_id)
+    let Some(summary) = state.mode.compile_view().planning.as_ref().filter(|p| {
+        p.planning_id == planning_id && state.mode.compile_view().planning_id.as_deref() == Some(planning_id)
     }) else {
         // A revision can publish run_started before PlannerWorkspaceSelected
         // replaces the settled summary. Never wait past a different live turn.
-        let running = state.planning.as_ref().and_then(|p| p.status.as_deref()) == Some("running");
+        let running = state.mode.compile_view().planning.as_ref().and_then(|p| p.status.as_deref()) == Some("running");
         if active && !running && published.as_deref() == Some(planning_id) {
             return Ok(None);
         }

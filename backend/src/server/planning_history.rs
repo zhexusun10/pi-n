@@ -177,7 +177,7 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
         if !request["revisionRunId"].is_null() && request["continuationInitial"] != true {
             if unrecorded {
                 let mut recovered = primary.open_run(&run_id)?;
-                if !recovered.state.is_direct() && recovered.state.review_graph.is_some() {
+                if !recovered.state.is_direct() && recovered.state.mode.compile_view().review_graph.is_some() {
                     recovered.recover_on_startup()?;
                 }
                 recovered.emit(EventKind::PlannerTurnAborted { planning: summary })?;
@@ -189,8 +189,8 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
             continue;
         }
         let mut recovered = primary.open_run(&run_id)?;
-        if recovered.state.planning_id.as_ref() == Some(&summary.planning_id)
-            && recovered.state.review_graph.is_some()
+        if recovered.state.mode.compile_view().planning_id.as_ref() == Some(&summary.planning_id)
+            && recovered.state.mode.compile_view().review_graph.is_some()
         {
             recovered.recover_on_startup()?;
             if primary.state.run_id == run_id {
@@ -199,14 +199,14 @@ pub(super) fn recover_plannings(service: &Arc<Service>) -> Result<(), String> {
             }
             continue;
         }
-        if recovered.state.planning_id.as_ref() == Some(&summary.planning_id)
+        if recovered.state.mode.compile_view().planning_id.as_ref() == Some(&summary.planning_id)
             && matches!(
                 recovered.state.phase,
                 RunPhase::Planning | RunPhase::PlanningFailed
             )
         {
             if recovered.state.phase != RunPhase::PlanningFailed
-                || recovered.state.planning.as_ref() != Some(&summary)
+                || recovered.state.mode.compile_view().planning.as_ref() != Some(&summary)
             {
                 recovered.emit(EventKind::PlanningFailed { planning: summary })?;
             }
@@ -414,8 +414,7 @@ pub(super) fn get_planning_output_with_options(
         }
     }
 
-    // Larger bounded backward pages reduce scrollback round trips. Live forward
-    // reads retain the existing 256 KiB ceiling and byte-cursor contract.
+    // Larger bounded backward pages reduce scrollback round trips.
     let max_limit = if tail {
         if projection.is_some() { 2 * 1024 * 1024 } else { 1024 * 1024 }
     } else {

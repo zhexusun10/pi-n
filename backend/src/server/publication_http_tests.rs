@@ -89,7 +89,7 @@ enum Cut {
 
 fn interrupt(service: &Arc<Service>, db: &Connection, before: &Snapshot, cut: Cut) -> String {
     let root = service.runtime.lock().unwrap().root.clone();
-    let publication = before.publication.as_ref().unwrap();
+    let publication = before.mode.compile_view().publication.as_ref().unwrap();
     let repo = Path::new(&publication.repository);
     let run = &before.run_id;
     let name = crate::graph_merge::publication_workspace(repo, &publication.heads).unwrap();
@@ -187,7 +187,7 @@ fn assert_outcome(
     result: &str,
     outbox: &[(i64, Option<String>)],
 ) {
-    assert_eq!(state.executions.len(), before.graph.nodes.len());
+    assert_eq!(state.executions.len(), before.mode.compile_view().graph.nodes.len());
     assert_eq!(
         state
             .events
@@ -197,8 +197,8 @@ fn assert_outcome(
         1
     );
     assert_eq!(
-        state.publication.as_ref().unwrap().heads,
-        before.publication.as_ref().unwrap().heads
+        state.mode.compile_view().publication.as_ref().unwrap().heads,
+        before.mode.compile_view().publication.as_ref().unwrap().heads
     );
     let completions = state
         .events
@@ -211,7 +211,7 @@ fn assert_outcome(
     if matches!(cut, Cut::Installed | Cut::Completed | Cut::CompletionOnly) {
         assert_eq!(state.phase, RunPhase::Completed);
         assert_eq!(completions, [result]);
-        assert_eq!(state.published.head.as_deref(), Some(result));
+        assert_eq!(state.mode.compile_view().published.head.as_deref(), Some(result));
         assert_eq!(outbox, [(state.event_cursor(), Some("completed".into()))]);
         if cut != Cut::Completed {
             assert!(matches!(
@@ -237,8 +237,8 @@ fn assert_outcome(
         assert!(outbox.is_empty());
     } else {
         assert_eq!(state.phase, RunPhase::PublicationFailed);
-        assert!(completions.is_empty() && state.published.head.is_none());
-        let error = state.publication.as_ref().unwrap().error.as_deref().unwrap();
+        assert!(completions.is_empty() && state.mode.compile_view().published.head.is_none());
+        let error = state.mode.compile_view().publication.as_ref().unwrap().error.as_deref().unwrap();
         assert!(error.contains("unknown") && error.contains("verify"), "{error}");
         assert!(outbox.is_empty());
     }
@@ -308,10 +308,10 @@ fn restart_with_selection(cut: Cut, selected_first: bool) {
     drop(lost); // discard the control socket without consuming its reply
     assert_eq!(receipt(&service, &token), accepted);
     let before = service.runtime.lock().unwrap().store.load(run).unwrap();
-    let publication = before.publication.as_ref().unwrap();
+    let publication = before.mode.compile_view().publication.as_ref().unwrap();
     assert_eq!(checkout(&repo), initial);
     assert!(fs::read_to_string(&file).unwrap().contains("offline delivery"));
-    assert_eq!(before.source_branch.as_ref(), Some(&initial.branch));
+    assert_eq!(before.mode.compile_view().source_branch.as_ref(), Some(&initial.branch));
     let queue = turns(&db, run);
     let cursor = before.event_cursor();
     let result = if cut == Cut::Completed {
@@ -324,7 +324,7 @@ fn restart_with_selection(cut: Cut, selected_first: bool) {
             before.events.last().unwrap().kind,
             EventKind::PublicationStarted { .. }
         ));
-        assert!(before.published.head.is_none());
+        assert!(before.mode.compile_view().published.head.is_none());
         assert!(!before
             .events
             .iter()

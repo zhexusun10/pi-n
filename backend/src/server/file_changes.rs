@@ -5,7 +5,7 @@ mod cache;
 use super::{argument, ApiError, ApiResult, Service};
 use crate::{
     file_changes as changes,
-    model::{Execution, Snapshot},
+    model::{CompileState, Execution, RunData, Snapshot},
     store::Store,
 };
 use cache::{Projection, RunRevision, Scope, Version};
@@ -143,21 +143,23 @@ mod bench;
 
 fn summary_state(state: &Snapshot) -> Snapshot {
     Snapshot {
+        mode: match &state.mode {
+            RunData::Direct(direct) => RunData::Direct(direct.clone()),
+            RunData::Empty => RunData::Empty,
+            RunData::Compile(graph) => CompileState {
+                config: graph.config.clone(),
+                base: graph.base.clone(),
+                latest_source_base: graph.latest_source_base.clone(),
+                publication: graph.publication.clone(),
+                mergers: graph.mergers.iter().map(Execution::clone_without_output).collect(),
+                ..Default::default()
+            }.into(),
+        },
         run_id: state.run_id.clone(),
         lifecycle: state.lifecycle,
-        direct: state.direct.clone(),
-        config: state.config.clone(),
-        base: state.base.clone(),
-        latest_source_base: state.latest_source_base.clone(),
-        publication: state.publication.clone(),
         superseded_execution_ids: state.superseded_execution_ids.clone(),
         executions: state
             .executions
-            .iter()
-            .map(Execution::clone_without_output)
-            .collect(),
-        mergers: state
-            .mergers
             .iter()
             .map(Execution::clone_without_output)
             .collect(),
@@ -180,10 +182,7 @@ fn build_projection(
     ).map_err(ApiError::internal)?;
 
     let summary = if let Some(ids) = &scope.executions {
-        let selected = fence.history.select(
-            state.executions.iter().chain(&state.mergers),
-            Some(ids),
-        );
+        let selected = fence.history.select(state.attempts(), Some(ids));
         let parts = selected.iter().map(|exec| {
             let cached =
                 changes::get_cached_execution_changes(&state.run_id, exec).unwrap_or_default();
@@ -192,7 +191,7 @@ fn build_projection(
                     Path::new(&exec.worktree),
                     &exec.before,
                     None,
-                    &exec.node,
+                    Some(&exec.actor()),
                     &exec.id,
                 ) {
                     return changes::merge_summaries([cached, live_git], true);

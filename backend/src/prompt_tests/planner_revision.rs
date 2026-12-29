@@ -50,7 +50,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     let run_id = runtime.state.run_id.clone();
     assert_eq!(pending_rework_note(&runtime.state, None), None);
     assert_eq!(pending_rework_note(&runtime.state, Some(&run_id)), Some(SHARED_REWORK_NOTE));
-    let base = runtime.state.base.clone();
+    let base = runtime.state.mode.compile_view().base.clone();
     let service = Arc::new(Service {
         runtime: Mutex::new(runtime),
         driving: AtomicBool::new(false),
@@ -63,13 +63,13 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         .run(&service)
         .unwrap();
     assert_eq!(snapshot.run_id, run_id);
-    assert_eq!(snapshot.base, base);
+    assert_eq!(snapshot.mode.compile_view().base, base);
     assert!(snapshot.approved());
     assert_eq!(snapshot.nodes["keep"].status, "waiting");
     assert_eq!(snapshot.nodes["added"].status, "waiting");
     let replay = service.runtime.lock().unwrap().store.load(&run_id).unwrap();
     assert!(replay.approved());
-    assert!(replay.graph.nodes.iter().any(|node| node.id == "added"));
+    assert!(replay.mode.compile_view().graph.nodes.iter().any(|node| node.id == "added"));
     assert_eq!(
         replay
             .events
@@ -168,7 +168,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         .run(&service)
         .unwrap();
     let run_id = first.run_id.clone();
-    let first_planning_id = first.planning_id.clone().unwrap();
+    let first_planning_id = first.mode.compile_view().planning_id.clone().unwrap();
     service.runtime.lock().unwrap().approve().unwrap();
     drive(service.clone());
     settle(&service);
@@ -176,8 +176,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         let runtime = service.runtime.lock().unwrap();
         assert_eq!(runtime.state.run_id, run_id);
         assert_eq!(runtime.state.phase, "completed");
-        assert_eq!(runtime.state.isolated_workspaces, Some(false));
-        assert!(runtime.state.published.head.is_none());
+        assert_eq!(runtime.state.mode.compile_view().isolated_workspaces, Some(false));
+        assert!(runtime.state.mode.compile_view().published.head.is_none());
         for execution in &runtime.state.executions {
             assert_eq!(PathBuf::from(&execution.worktree), repo);
             assert!(repo.join(format!("node-{}.txt", execution.id)).is_file());
@@ -194,17 +194,17 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     assert!(revised.approved());
     assert_eq!(revised.phase, "running");
     assert_ne!(
-        revised.planning_id.as_deref(),
+        revised.mode.compile_view().planning_id.as_deref(),
         Some(first_planning_id.as_str())
     );
     let first_node = revised
-        .graph
+        .mode.compile_view().graph
         .nodes
         .iter()
         .find(|node| node.id == "first")
         .unwrap();
     assert_eq!(first_node.task, "first v2");
-    assert!(revised.graph.nodes.iter().any(|node| node.id == "extra"));
+    assert!(revised.mode.compile_view().graph.nodes.iter().any(|node| node.id == "extra"));
     assert!(matches!(
         revised.nodes["first"].status.as_str(),
         "waiting" | "dirty"
@@ -324,7 +324,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         .unwrap();
     assert_eq!(revised.run_id, first.run_id);
     assert_eq!(
-        revised.planning.as_ref().unwrap().roles["planner"].model,
+        revised.mode.compile_view().planning.as_ref().unwrap().roles["planner"].model,
         "prov/second"
     );
     let trace = fs::read_to_string(temp.path().join("model-trace.txt")).unwrap();
@@ -393,39 +393,42 @@ fn manually_created_graph_uses_one_planner_session_even_before_first_revision_su
 #[test]
 fn planner_node_status_distinguishes_user_paused_and_failed_nodes() {
     let mut snapshot = Snapshot {
+        mode: crate::model::CompileState {
+            graph: Graph {
+                nodes: vec![
+                    Node {
+                        isolated_workspace: None,
+                        id: "completed_task".into(),
+                        task: "finished task".into(),
+                    },
+                    Node {
+                        isolated_workspace: None,
+                        id: "paused_task".into(),
+                        task: "manually stopped task".into(),
+                    },
+                    Node {
+                        isolated_workspace: None,
+                        id: "app_interrupted_task".into(),
+                        task: "interrupted task".into(),
+                    },
+                    Node {
+                        isolated_workspace: None,
+                        id: "failed_task".into(),
+                        task: "broken task".into(),
+                    },
+                    Node {
+                        isolated_workspace: None,
+                        id: "waiting_task".into(),
+                        task: "pending task".into(),
+                    },
+                ],
+                edges: vec![],
+            },
+            ..Default::default()
+        }.into(),
         run_id: "test-run".into(),
         lifecycle: crate::model::RunState::fixture("running", true),
         original_goal: "test goal".into(),
-        graph: Graph {
-            nodes: vec![
-                Node {
-                    isolated_workspace: None,
-                    id: "completed_task".into(),
-                    task: "finished task".into(),
-                },
-                Node {
-                    isolated_workspace: None,
-                    id: "paused_task".into(),
-                    task: "manually stopped task".into(),
-                },
-                Node {
-                    isolated_workspace: None,
-                    id: "app_interrupted_task".into(),
-                    task: "interrupted task".into(),
-                },
-                Node {
-                    isolated_workspace: None,
-                    id: "failed_task".into(),
-                    task: "broken task".into(),
-                },
-                Node {
-                    isolated_workspace: None,
-                    id: "waiting_task".into(),
-                    task: "pending task".into(),
-                },
-            ],
-            edges: vec![],
-        },
         ..Snapshot::default()
     };
 
@@ -499,24 +502,27 @@ fn planner_node_status_distinguishes_user_paused_and_failed_nodes() {
 #[test]
 fn planner_followup_context_is_omitted_when_there_is_no_active_work() {
     let mut snapshot = Snapshot {
+        mode: crate::model::CompileState {
+            graph: Graph {
+                nodes: vec![
+                    Node {
+                        isolated_workspace: None,
+                        id: "first".into(),
+                        task: "first".into(),
+                    },
+                    Node {
+                        isolated_workspace: None,
+                        id: "second".into(),
+                        task: "second".into(),
+                    },
+                ],
+                edges: vec![],
+            },
+            ..Default::default()
+        }.into(),
         run_id: "test-run".into(),
         lifecycle: crate::model::RunState::fixture("completed", true),
         original_goal: "test goal".into(),
-        graph: Graph {
-            nodes: vec![
-                Node {
-                    isolated_workspace: None,
-                    id: "first".into(),
-                    task: "first".into(),
-                },
-                Node {
-                    isolated_workspace: None,
-                    id: "second".into(),
-                    task: "second".into(),
-                },
-            ],
-            edges: vec![],
-        },
         ..Snapshot::default()
     };
     for name in ["first", "second"] {
@@ -557,11 +563,11 @@ fn planner_source_availability_tracks_the_current_result_not_previous_publicatio
         false,
     )
     .unwrap();
-    runtime.state.graph = candidate.clone();
+    runtime.state.mode.compile_mut().graph = candidate.clone();
     runtime.state.entry = crate::model::RunEntry::Compile { approved: true };
-    runtime.state.published.heads.push("old".into());
+    runtime.state.mode.compile_mut().published.heads.push("old".into());
     let node = runtime.state.nodes.entry("source".into()).or_default();
-    node.status = "completed".into();
+    node.status = crate::model::NodePhase::Completed;
     node.head = Some("old".into());
     runtime.state.executions.push(serde_json::from_value(serde_json::json!({
         "id":"attempt", "node":"source", "revision":1, "attempt":1, "sessionId":"session",
@@ -575,7 +581,7 @@ fn planner_source_availability_tracks_the_current_result_not_previous_publicatio
         assert_eq!(runtime.planner_node_statuses(&candidate)["source"], "awaiting_integration");
         assert_eq!(runtime.state.nodes["source"].status, "completed");
     }
-    runtime.state.published.heads.push("new".into());
+    runtime.state.mode.compile_mut().published.heads.push("new".into());
     assert_eq!(runtime.planner_node_statuses(&candidate)["source"], "completed");
     candidate.nodes[0].task = "Rework".into();
     assert_eq!(runtime.planner_node_statuses(&candidate)["source"], "waiting");
@@ -670,7 +676,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     let first = fixture_graph("initial".into(), config.clone())
         .run(&first_service)
         .unwrap();
-    let first_id = first.planning_id.clone().unwrap();
+    let first_id = first.mode.compile_view().planning_id.clone().unwrap();
     drop(first_service);
     // Reload from the event store, not a process-local session pointer.
     let service = make_service();
@@ -679,8 +685,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         .revision(Some(first.run_id.clone()))
         .run(&service)
         .unwrap();
-    assert_ne!(first_id, second.planning_id.clone().unwrap());
-    assert_eq!(second.graph.nodes.len(), 2);
+    assert_ne!(first_id, second.mode.compile_view().planning_id.clone().unwrap());
+    assert_eq!(second.mode.compile_view().graph.nodes.len(), 2);
     let trace = fs::read_to_string(temp.path().join("session-trace.txt")).unwrap();
     let lines: Vec<_> = trace.lines().collect();
     assert_eq!(lines.len(), 2);
@@ -693,7 +699,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         )
     );
     assert_eq!(lines[1], lines[0]);
-    for id in [&first_id, second.planning_id.as_ref().unwrap()] {
+    for id in [&first_id, second.mode.compile_view().planning_id.as_ref().unwrap()] {
         assert!(root
             .join("planning")
             .join(id)
@@ -702,7 +708,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     }
     assert!(!root
         .join("planning")
-        .join(second.planning_id.unwrap())
+        .join(second.mode.compile_view().planning_id.clone().unwrap())
         .join("planner-session")
         .exists());
 }
@@ -808,7 +814,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         "running"
     );
     assert_eq!(snapshot.nodes["pending"].status, "waiting");
-    let planning = snapshot.planning.as_ref().unwrap();
+    let planning = snapshot.mode.compile_view().planning.as_ref().unwrap();
     assert_eq!(
         PathBuf::from(planning.worktree.as_deref().unwrap())
             .canonicalize()
@@ -817,7 +823,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     );
     assert_eq!(
         snapshot
-            .graph
+            .mode.compile_view().graph
             .nodes
             .iter()
             .find(|node| node.id == "pending")

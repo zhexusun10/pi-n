@@ -689,7 +689,7 @@ fn path_baseline_inner(
         args.push("--");
         args.extend(chunk.iter().map(String::as_str));
         let output = run(&args).map_err(|_| ())?;
-        let mut parsed = super::git_diff::parse(&output, "", "").ok_or(())?;
+        let mut parsed = super::git_diff::parse(&output, None, "").ok_or(())?;
         if after.is_none() {
             super::stamp_working_tree_versions(root, &mut parsed);
         }
@@ -971,7 +971,7 @@ impl TranscriptDiffAccumulator {
         let names_target = || {
             event["toolName"] == "bash"
                 && event["args"]["command"].as_str().is_some_and(|command| {
-                    super::parse_bash_command_changes(command, worktree, repository, "", "")
+                    super::parse_bash_command_changes(command, worktree, repository, None, "")
                         .items
                         .iter()
                         .flat_map(|item| {

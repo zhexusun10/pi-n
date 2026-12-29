@@ -86,9 +86,8 @@ mod workspace_symlinks;
 mod workspace_view;
 
 /// Process-wide disposable data root for tests. Fixtures that create or
-/// materialize shadow Git metadata must call this first so no test writes into
-/// the checkout's `.pi-n`. Unit tests resolve it automatically through
-/// [`workspace::data_root`].
+/// materialize shadow Git metadata must call this first. Unit tests resolve it
+/// automatically through [`workspace::data_root`].
 #[cfg(any(test, feature = "fixture"))]
 #[doc(hidden)]
 pub fn ensure_test_data_root() -> std::path::PathBuf {

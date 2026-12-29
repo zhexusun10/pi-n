@@ -228,10 +228,10 @@ fn driver_private_nodes_hand_off_a_managed_workspace_before_delivery() {
     let (_temp, repo, service) = setup(true, true, false);
     {
         let mut runtime = service.runtime.lock().unwrap();
-        let mut graph = runtime.state.graph.clone();
+        let mut graph = runtime.state.mode.compile_view().graph.clone();
         graph.nodes.retain(|node| matches!(node.id.as_str(), "root" | "a"));
         graph.edges.retain(|edge| edge.to == "a");
-        let config = runtime.state.config.clone().unwrap();
+        let config = runtime.state.mode.compile_view().config.clone().unwrap();
         for node in &mut graph.nodes {
             node.isolated_workspace = Some(true);
         }
@@ -265,7 +265,7 @@ fn driver_delivers_private_batch_before_shared_join_without_leaking_environment(
         let state = wait_for_idle(&service);
         assert_eq!(state.phase, "completed", "{:?}", state.nodes);
         assert_eq!(state.executions.len(), 6);
-        assert_eq!(state.isolated_workspaces, Some(false));
+        assert_eq!(state.mode.compile_view().isolated_workspaces, Some(false));
         for name in ["root", "a", "b", "c", "d", "join"] {
             let audit: serde_json::Value = serde_json::from_slice(
                 &fs::read(temp.path().join(format!("audit-{name}.json"))).unwrap(),
@@ -295,10 +295,10 @@ fn driver_delivers_private_batch_before_shared_join_without_leaking_environment(
             head
         );
         assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
-        assert!(state.batch_handoff.is_none());
+        assert!(state.mode.compile_view().batch_handoff.is_none());
         let runtime = service.runtime.lock().unwrap();
         if !isolate {
-            assert!(state.environment_baseline.is_none());
+            assert!(state.mode.compile_view().environment_baseline.is_none());
             assert!(
                 !runtime
                     .root
@@ -558,7 +558,7 @@ fn assert_dag_slow_preflight(pause: bool) {
     let release = temp.path().join("release-probe");
     {
         let mut rt = service.runtime.lock().unwrap();
-        let mut config = rt.state.config.clone().unwrap();
+        let mut config = rt.state.mode.compile_view().config.clone().unwrap();
         config.max_parallel = 2;
         config.environment.as_mut().unwrap().baseline = vec![
             crate::native::trusted_node().unwrap().to_string_lossy().into_owned(),
@@ -573,7 +573,7 @@ fn assert_dag_slow_preflight(pause: bool) {
             started.to_string_lossy().into_owned(),
             release.to_string_lossy().into_owned(),
         ];
-        let mut graph = rt.state.graph.clone();
+        let mut graph = rt.state.mode.compile_view().graph.clone();
         graph.nodes.retain(|n| n.id != "d");
         for node in &mut graph.nodes {
             node.isolated_workspace = Some(node.id == "a");
@@ -606,10 +606,10 @@ fn assert_dag_slow_preflight(pause: bool) {
     assert_eq!(during.nodes["b"].status, "completed");
     assert_eq!(during.nodes["c"].status, "completed");
     assert_eq!(during.nodes["a"].status, "waiting");
-    assert!(during.environment_baseline.is_none());
+    assert!(during.mode.compile_view().environment_baseline.is_none());
     assert!(during.events.iter().any(|e| matches!(e.kind, EventKind::SourceSnapshotted { .. })));
     if pause {
-        assert!(after.paused && after.environment_baseline.is_none());
+        assert!(after.paused && after.mode.compile_view().environment_baseline.is_none());
         assert_eq!(after.nodes["a"].status, "waiting");
         let versions = temp.path().join("runtime/environments").join(&after.run_id).join("files/versions");
         assert!(!versions.exists() || fs::read_dir(versions).unwrap().next().is_none());
@@ -629,13 +629,13 @@ fn driver_dag_refills_after_blocking_one_private_candidate_beside_a_shared_write
     fs::write(temp.path().join("hold-b"), "hold").unwrap();
     {
         let mut rt = service.runtime.lock().unwrap();
-        let mut config = rt.state.config.clone().unwrap();
+        let mut config = rt.state.mode.compile_view().config.clone().unwrap();
         config.max_parallel = 2;
         let env = config.environment.as_mut().unwrap();
         // c requires a private environment from a shared parent and cannot start.
         env.best_effort = false;
         env.authority.insert("c".into(), "a".into());
-        let mut graph = rt.state.graph.clone();
+        let mut graph = rt.state.mode.compile_view().graph.clone();
         for node in &mut graph.nodes {
             node.isolated_workspace = Some(node.id == "c");
         }
@@ -687,7 +687,7 @@ fn assert_dag_handoff_while_private_node_runs(fail_once: bool) {
     fs::write(temp.path().join("hold-b"), "hold").unwrap();
     {
         let mut runtime = service.runtime.lock().unwrap();
-        let mut graph = runtime.state.graph.clone();
+        let mut graph = runtime.state.mode.compile_view().graph.clone();
         graph.nodes.retain(|n| n.id != "d");
         for node in &mut graph.nodes {
             node.isolated_workspace = Some(node.id != "c");
@@ -786,7 +786,7 @@ fn driver_dispatches_ready_child_before_unrelated_shared_worker_finishes() {
     fs::write(temp.path().join("hold-b"), "hold").unwrap();
     {
         let mut runtime = service.runtime.lock().unwrap();
-        let mut graph = runtime.state.graph.clone();
+        let mut graph = runtime.state.mode.compile_view().graph.clone();
         graph.edges = [
             ("root", "a"),
             ("root", "b"),
@@ -846,7 +846,7 @@ fn driver_drains_active_workers_before_reporting_invalid_source_binding() {
     fs::write(temp.path().join("hold-b"), "hold").unwrap();
     {
         let mut runtime = service.runtime.lock().unwrap();
-        let mut graph = runtime.state.graph.clone();
+        let mut graph = runtime.state.mode.compile_view().graph.clone();
         graph.edges.retain(|edge| {
             !(edge.from == "root" && edge.to == "c" || edge.from == "a" && edge.to == "join")
         });
@@ -876,7 +876,7 @@ fn driver_drains_active_workers_before_reporting_invalid_source_binding() {
             .lock()
             .unwrap()
             .state
-            .config
+            .mode.compile_mut().config
             .as_mut()
             .unwrap()
             .repository = temp
@@ -903,7 +903,7 @@ fn driver_drains_active_workers_before_reporting_invalid_source_binding() {
     assert_eq!(paused.nodes["join"].status, "waiting");
     {
         let mut runtime = service.runtime.lock().unwrap();
-        runtime.state.config.as_mut().unwrap().repository = repo.to_string_lossy().into_owned();
+        runtime.state.mode.compile_mut().config.as_mut().unwrap().repository = repo.to_string_lossy().into_owned();
         runtime.resume_scheduling().unwrap();
     }
     drive(service.clone());
@@ -929,7 +929,7 @@ fn driver_drains_unrelated_worker_before_reporting_missing_feedback_template() {
     fs::write(script, body).unwrap();
     {
         let mut runtime = service.runtime.lock().unwrap();
-        runtime.state.config.as_mut().unwrap().feedback_enabled = true;
+        runtime.state.mode.compile_mut().config.as_mut().unwrap().feedback_enabled = true;
         runtime
             .revise_graph(
                 Graph {
@@ -1071,9 +1071,9 @@ fn assert_driver_resumes_private_node(pause_run: bool, followup: bool) {
         let original = paused.executions.iter().find(|e| e.node == "a").unwrap();
         assert!(paused.execution_stop_requests.contains(&original.id));
         assert_eq!(original.status, "failed");
-        assert!(paused.publication.is_none());
+        assert!(paused.mode.compile_view().publication.is_none());
         assert_eq!(paused.paused, pause_run);
-        assert!(paused.batch_handoff.is_none());
+        assert!(paused.mode.compile_view().batch_handoff.is_none());
         if !pause_run {
             assert_eq!(paused.phase, "needs_attention");
             assert!(paused.can_resume_node("a"));
@@ -1101,7 +1101,7 @@ fn assert_driver_resumes_private_node(pause_run: bool, followup: bool) {
         assert_eq!(
             completed.phase, "completed",
             "{:?} {:?}",
-            completed.nodes, completed.publication
+            completed.nodes, completed.mode.compile_view().publication
         );
         let resumed = completed.executions.last().unwrap();
         assert_eq!(resumed.node, "a");
@@ -1170,7 +1170,7 @@ fn publication_summary_save_failure_retries_after_reopening() {
     drive(service.clone());
     let failed = wait_for_idle(&service);
     assert_eq!(failed.phase, "publication_failed");
-    assert!(failed.publication.as_ref().unwrap().error.as_deref().unwrap().contains("save the publication change summary"));
+    assert!(failed.mode.compile_view().publication.as_ref().unwrap().error.as_deref().unwrap().contains("save the publication change summary"));
     assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "a");
     let shadow = crate::workspace::shadow_repo_dir(&repo).unwrap();
     assert!(shadow.is_dir());
@@ -1182,7 +1182,7 @@ fn publication_summary_save_failure_retries_after_reopening() {
     service.runtime.lock().unwrap().retry_publication().unwrap();
     drive(service.clone());
     let completed = wait_for_idle(&service);
-    assert_eq!(completed.phase, "completed", "{:?}", completed.publication);
+    assert_eq!(completed.phase, "completed", "{:?}", completed.mode.compile_view().publication);
     assert_eq!(fs::read_to_string(repo.join("a.txt")).unwrap(), "user edit after delivery");
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(changes.join("changes.json")).unwrap()).unwrap();
     assert!(saved["publication"]["files"].as_array().unwrap().iter().any(|item| item["path"] == "a.txt"));
@@ -1263,7 +1263,7 @@ fn publication_merger_follows_saved_node_models_and_retry_after_restart() {
     )
     .unwrap();
     let completed = wait_for_idle(&service);
-    assert_eq!(completed.phase, "completed", "{:?}", completed.publication);
+    assert_eq!(completed.phase, "completed", "{:?}", completed.mode.compile_view().publication);
     assert_eq!(
         selections(),
         vec![
@@ -1271,7 +1271,7 @@ fn publication_merger_follows_saved_node_models_and_retry_after_restart() {
             ("replacement/retry".into(), "off".into()),
         ]
     );
-    assert_eq!(completed.config.as_ref().unwrap().model, "test/batches");
+    assert_eq!(completed.mode.compile_view().config.as_ref().unwrap().model, "test/batches");
     assert_eq!(
         completed.executions.len(),
         4,
@@ -1337,7 +1337,7 @@ fn assert_private_followup_during_publication(fail_publication: bool) {
         .lock()
         .unwrap()
         .state
-        .publication
+        .mode.compile_view().publication
         .clone()
         .unwrap();
     control(
@@ -1367,13 +1367,13 @@ fn assert_private_followup_during_publication(fail_publication: bool) {
         let runtime = service.runtime.lock().unwrap();
         assert_eq!(runtime.state.phase, "merging");
         assert_eq!(
-            runtime.state.publication.as_ref().unwrap().heads,
+            runtime.state.mode.compile_view().publication.as_ref().unwrap().heads,
             before.heads
         );
         let resumed = runtime.state.executions.last().unwrap();
         assert_eq!(resumed.worktree, original.worktree);
         assert_eq!(resumed.session_id, original.session_id);
-        assert!(runtime.state.mergers.iter().any(|e| e.status == "running"));
+        assert!(runtime.state.mode.compile_view().mergers.iter().any(|e| e.status == "running"));
         assert!(!repo.join("partial-a.txt").exists());
     }
     fs::write(temp.path().join("release-merger"), "release").unwrap();
@@ -1403,7 +1403,7 @@ fn assert_private_followup_during_publication(fail_publication: bool) {
         .unwrap();
         completed = wait_for_idle(&service);
     }
-    assert_eq!(completed.phase, "completed", "{:?}", completed.publication);
+    assert_eq!(completed.phase, "completed", "{:?}", completed.mode.compile_view().publication);
     assert_eq!(
         completed.executions.len(),
         5,
@@ -1464,7 +1464,7 @@ fn driver_retries_private_node_before_its_independent_sibling_finishes() {
             let state = service.runtime.lock().unwrap().state.clone();
             if state.nodes["a"].status == "completed" {
                 assert_eq!(state.nodes["b"].status, "running");
-                assert!(state.publication.is_none());
+                assert!(state.mode.compile_view().publication.is_none());
                 assert!(!repo.join("partial-a.txt").exists());
                 break;
             }
@@ -1550,7 +1550,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     let (run, mut config) = loop {
         let runtime = service.runtime.lock().unwrap();
         if temp.path().join("active-b").exists() && runtime.state.nodes["a"].status == "completed" {
-            break (runtime.state.run_id.clone(), runtime.state.config.clone().unwrap());
+            break (runtime.state.run_id.clone(), runtime.state.mode.compile_view().config.clone().unwrap());
         }
         assert!(Instant::now() < deadline && service.driving.load(Ordering::SeqCst));
         drop(runtime);
@@ -1563,7 +1563,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     fs::write(temp.path().join("release-b"), "release").unwrap();
     let settled = wait_for_idle(&service);
     let during = result.unwrap();
-    assert!(during.published.head.is_some());
+    assert!(during.mode.compile_view().published.head.is_some());
     assert_eq!(during.nodes["join"].status, "waiting");
     assert_eq!(settled.phase, "completed");
     assert_eq!(settled.nodes["join"].status, "completed");
@@ -1615,7 +1615,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     let planner = thread::spawn(move || {
         let runtime = planning_service.runtime.lock().unwrap();
         let run = runtime.state.run_id.clone();
-        let mut config = runtime.state.config.clone().unwrap();
+        let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
         drop(runtime);
         config.pi_args = vec![script.to_string_lossy().into_owned()];
         fixture_graph("revise".into(), config)
@@ -1638,7 +1638,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
     if fail {
         assert!(result.unwrap_err().0.message.contains("retry publication"));
         assert_eq!(settled.phase, "publication_failed");
-        assert_eq!(settled.publication.unwrap().status, "failed");
+        assert_eq!(settled.mode.compile_view().publication.clone().unwrap().status, "failed");
         assert!(!settled.nodes.contains_key("extra"));
         assert_eq!(fs::read_to_string(repo.join("base.txt")).unwrap(), "base");
         return;
@@ -1657,14 +1657,14 @@ fn driver_private_pipeline_finishes_independent_child_before_unrelated_retry() {
     fs::write(root.join("fail-b"), "fail").unwrap();
     {
         let mut runtime = service.runtime.lock().unwrap();
-        let mut graph = runtime.state.graph.clone();
+        let mut graph = runtime.state.mode.compile_view().graph.clone();
         graph.nodes.push(Node { isolated_workspace: Some(true), id: "child".into(), task: "child".into() });
         graph.edges.push(crate::model::Edge {
             from: "a".into(),
             to: "child".into(),
             feedback: false,
         });
-        let config = runtime.state.config.clone().unwrap();
+        let config = runtime.state.mode.compile_view().config.clone().unwrap();
         runtime.create(graph, config).unwrap();
         runtime.set_route("graph").unwrap();
         runtime.approve().unwrap();
@@ -1703,7 +1703,7 @@ fn driver_private_pipeline_starts_child_before_slow_peer_and_publishes_once() {
     fs::write(temp.path().join("hold-e"), "hold").unwrap();
     {
         let mut runtime = service.runtime.lock().unwrap();
-        let mut config = runtime.state.config.clone().unwrap();
+        let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
         config.max_parallel = 4;
         let graph = Graph {
             nodes: ["a", "b", "c", "d", "e", "child"]
@@ -1729,11 +1729,11 @@ fn driver_private_pipeline_starts_child_before_slow_peer_and_publishes_once() {
     let checks = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
         let state = service.runtime.lock().unwrap().state.clone();
         if temp.path().join("active-e").exists() && state.nodes["child"].status == "completed" {
-            assert!(state.graph.nodes.iter().find(|n| n.id == "child").unwrap().isolated_workspace == Some(true));
+            assert!(state.mode.compile_view().graph.nodes.iter().find(|n| n.id == "child").unwrap().isolated_workspace == Some(true));
             assert_eq!(state.nodes["e"].status, "running");
             let child = state.executions.iter().find(|e| e.node == "child").unwrap();
             assert_eq!(fs::read_to_string(Path::new(&child.worktree).join("a.txt")).unwrap(), "a");
-            assert!(state.publication.is_none());
+            assert!(state.mode.compile_view().publication.is_none());
             for name in ["a", "b", "c", "d", "child"] {
                 assert!(!repo.join(format!("{name}.txt")).exists());
             }
@@ -1773,7 +1773,7 @@ fn driver_recovers_source_prerequisite_after_independent_private_delivery() {
         fs::write(temp.path().join("hold-source-a"), "hold").unwrap();
         {
             let mut runtime = service.runtime.lock().unwrap();
-            let mut config = runtime.state.config.clone().unwrap();
+            let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
             config.max_parallel = 4;
             runtime
                 .create_with_goal(
@@ -1845,7 +1845,7 @@ fn driver_recovers_source_prerequisite_after_independent_private_delivery() {
         assert_eq!(
             completed.phase, "completed",
             "{:?} {:?}",
-            completed.nodes, completed.publication
+            completed.nodes, completed.mode.compile_view().publication
         );
         let retry = completed
             .executions
@@ -1893,7 +1893,7 @@ fn driver_retries_private_failure_in_place_after_delivering_successful_siblings(
             .iter()
             .find(|execution| execution.node == "a")
             .unwrap();
-        assert!(failed.publication.is_none() && failed.batch_handoff.is_none());
+        assert!(failed.mode.compile_view().publication.is_none() && failed.mode.compile_view().batch_handoff.is_none());
         assert!(!repo.join("partial-a.txt").exists());
         for name in ["b", "c", "d"] {
             assert_eq!(fs::read_to_string(repo.join(format!("{name}.txt"))).unwrap(), name);
@@ -1908,7 +1908,7 @@ fn driver_retries_private_failure_in_place_after_delivering_successful_siblings(
         assert_eq!(
             completed.phase, "completed",
             "{:?} {:?}",
-            completed.nodes, completed.publication
+            completed.nodes, completed.mode.compile_view().publication
         );
         assert_eq!(
             fs::read_to_string(repo.join("partial-a.txt")).unwrap(),

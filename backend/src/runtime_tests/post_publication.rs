@@ -18,7 +18,7 @@ pub(super) fn published_shared_task(git: bool) -> (TempDir, PathBuf, Runtime) {
     prepare_edit_job(&mut runtime, &mut private);
     finish_retained_turn(&mut runtime, &private);
     assert!(runtime.jobs().unwrap().is_empty());
-    let publication = runtime.state.publication.as_ref().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.as_ref().unwrap();
     let head = crate::graph_merge::merge_graph(&source, &publication.heads, || Err("unexpected conflict".into())).unwrap();
     runtime.emit(EventKind::PublicationCompleted { head }).unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
@@ -57,7 +57,7 @@ printf '%s\n' '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"c
     assert_eq!(runtime.state.nodes["task"].status, "completed");
     // A source-direct result is not a tracked Git change: the completed
     // publication survives the follow-up.
-    assert!(runtime.state.publication.is_some());
+    assert!(runtime.state.mode.compile_view().publication.is_some());
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn post_publication_direct_edit_keeps_downstream_and_publication() {
     runtime.reclaim_shadow(&source).unwrap();
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
     let child_head = runtime.state.nodes["child"].head.clone().unwrap();
-    let published = runtime.state.publication.clone().unwrap();
+    let published = runtime.state.mode.compile_view().publication.clone().unwrap();
     let publications = runtime
         .state
         .events
@@ -94,9 +94,9 @@ fn post_publication_direct_edit_keeps_downstream_and_publication() {
         runtime.state.nodes["child"].head.as_deref(),
         Some(child_head.as_str())
     );
-    assert!(runtime.state.publication.is_some());
+    assert!(runtime.state.mode.compile_view().publication.is_some());
     assert_eq!(
-        runtime.state.publication.as_ref().unwrap().head,
+        runtime.state.mode.compile_view().publication.as_ref().unwrap().head,
         published.head
     );
     assert_eq!(
@@ -104,7 +104,7 @@ fn post_publication_direct_edit_keeps_downstream_and_publication() {
             .store
             .load(&runtime.state.run_id)
             .unwrap()
-            .publication
+            .mode.compile_view().publication
             .as_ref()
             .unwrap()
             .head,
@@ -167,7 +167,7 @@ fn post_publication_planner_revision_materializes_only_on_dispatch() {
         .finish(&job.execution, Ok((head, "completed".into())))
         .unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     let published =
         crate::graph_merge::merge_graph(&source, &publication.heads, || Err("conflict".into()))
             .unwrap();
@@ -230,7 +230,7 @@ fn post_publication_revision_with_completed_parent_ignores_stale_commit() {
         finish_prepared_turn(&mut runtime, &job, name);
     }
     assert!(runtime.jobs().unwrap().is_empty());
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     let published =
         crate::graph_merge::merge_graph(&source, &publication.heads, || Err("conflict".into()))
             .unwrap();
@@ -269,7 +269,7 @@ fn post_publication_revision_with_completed_parent_ignores_stale_commit() {
     assert_eq!(job.execution.node, "late");
     assert!(job.in_source() || !job.expected_source_head.is_empty());
     assert!(job.parent_heads.is_empty());
-    assert!(runtime.state.published.heads.contains(&child_head));
+    assert!(runtime.state.mode.compile_view().published.heads.contains(&child_head));
     assert_admitted_source(&mut runtime, &mut job);
     let fresh = job.expected_source_head.clone();
     assert!(!fresh.is_empty());

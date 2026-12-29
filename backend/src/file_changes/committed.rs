@@ -47,7 +47,7 @@ pub(crate) fn on_committed(event: CommittedEvent<'_>, baselines: Option<&mut Def
                 update_from_log_chunk(
                     run,
                     &execution.id,
-                    &execution.node,
+                    Some(&execution.actor()),
                     &execution.worktree,
                     repository,
                     text,
@@ -127,10 +127,7 @@ pub(crate) fn on_committed(event: CommittedEvent<'_>, baselines: Option<&mut Def
         | EventKind::MergerFailed {
             execution_id: id, ..
         } => {
-            if let Some(exec) = state
-                .executions
-                .iter()
-                .chain(&state.mergers)
+            if let Some(exec) = state.attempts()
                 .find(|e| e.id == *id)
             {
                 settle_execution(run, exec, repository);

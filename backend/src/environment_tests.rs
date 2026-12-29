@@ -869,7 +869,7 @@ pub(super) fn setup(
     runtime.approve().unwrap();
     let policy = runtime
         .state
-        .config
+        .mode.compile_view().config
         .as_ref()
         .unwrap()
         .environment
@@ -930,7 +930,7 @@ fn shared_batch_cannot_launch_an_older_private_result() {
         run(&mut runtime, &job);
     }
     runtime.jobs().unwrap();
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     let head = crate::graph_merge::merge_graph_scoped(
         &source,
         &publication.heads,
@@ -942,7 +942,7 @@ fn shared_batch_cannot_launch_an_older_private_result() {
         .emit(EventKind::PublicationCompleted { head })
         .unwrap();
     runtime.jobs().unwrap();
-    assert!(runtime.state.published.result.is_some());
+    assert!(runtime.state.mode.compile_view().published.result.is_some());
     let shadow = workspace::shadow_repo_dir(&source).unwrap();
     assert!(runtime.store.is_shadow_repo_referenced(&shadow).unwrap());
     runtime.reclaim_shadow(&source).unwrap();
@@ -966,7 +966,7 @@ fn shared_batch_cannot_launch_an_older_private_result() {
     };
     assert!(error.contains("source"), "{error}");
     assert!(
-        runtime.state.published.execution.is_none(),
+        runtime.state.mode.compile_view().published.execution.is_none(),
         "refuse before reserving a result launch"
     );
     assert!(runtime
@@ -992,7 +992,7 @@ fn shared_batch_cannot_launch_an_older_private_result() {
 fn batch_business_result_republishes_code_and_remains_launchable_after_restart() {
     fn publish(runtime: &mut Runtime, source: &Path) {
         assert_eq!(runtime.state.phase, "publishing");
-        let publication = runtime.state.publication.clone().unwrap();
+        let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
         let job = runtime.publication_environment_input().unwrap().unwrap();
         job.validate().unwrap();
         let head = crate::graph_merge::merge_graph_scoped(
@@ -1002,7 +1002,7 @@ fn batch_business_result_republishes_code_and_remains_launchable_after_restart()
             |_| Err("unexpected publication conflict".into()),
         )
         .unwrap();
-        if runtime.state.published.execution.is_some() {
+        if runtime.state.mode.compile_view().published.execution.is_some() {
             // Accept an unchanged prior publication in another private entry,
             // but still reject unrecorded mutations of that sealed project.
             let sibling = Path::new(job.inputs.last().unwrap().1.layout.as_deref().unwrap());
@@ -1063,7 +1063,7 @@ fn batch_business_result_republishes_code_and_remains_launchable_after_restart()
         let outcome = crate::runtime::perform_result(&job, &control, |input|
             runtime.emit(EventKind::ResultExecutionPrepared { input }));
         runtime.finish_result(&job, &control, outcome).unwrap();
-        let result_head = runtime.state.published.execution.as_ref().unwrap()
+        let result_head = runtime.state.mode.compile_view().published.execution.as_ref().unwrap()
             .result.as_ref().unwrap().code_ref.clone();
         let root = runtime.root.clone();
         drop(runtime);
@@ -1073,7 +1073,7 @@ fn batch_business_result_republishes_code_and_remains_launchable_after_restart()
         assert!(runtime.jobs().unwrap().is_empty());
         assert_eq!(runtime.state.phase, "publishing");
         assert_eq!(
-            runtime.state.publication.as_ref().unwrap().heads,
+            runtime.state.mode.compile_view().publication.as_ref().unwrap().heads,
             std::slice::from_ref(&result_head)
         );
         assert!(runtime.start_result_entry(&[], Some(entry)).is_err());
@@ -1083,7 +1083,7 @@ fn batch_business_result_republishes_code_and_remains_launchable_after_restart()
         runtime.recover_on_startup().unwrap();
         assert_eq!(runtime.state.phase, "publication_failed");
         runtime.retry_publication().unwrap();
-        assert_eq!(runtime.state.publication.as_ref().unwrap().heads, [result_head]);
+        assert_eq!(runtime.state.mode.compile_view().publication.as_ref().unwrap().heads, [result_head]);
         publish(&mut runtime, &source);
         assert_eq!(fs::read_to_string(source.join("business.txt")).unwrap(),
             if entry == "A" { "first output" } else { "second output" });
@@ -1700,7 +1700,7 @@ fn empty_business_binding_keeps_ordinary_parallel_fanout_and_fanin_without_layou
         .all(|node| node.status == "completed"));
     let config = runtime
         .state
-        .config
+        .mode.compile_view().config
         .as_ref()
         .unwrap()
         .environment
@@ -1728,20 +1728,20 @@ fn future_model_settings_never_clear_a_legacy_runs_frozen_policy_or_composite_re
     );
     let job = runtime.jobs().unwrap().remove(0);
     run(&mut runtime, &job);
-    let policy = runtime.state.config.as_ref().unwrap().environment.clone();
-    let baseline = runtime.state.environment_baseline.clone();
+    let policy = runtime.state.mode.compile_view().config.as_ref().unwrap().environment.clone();
+    let baseline = runtime.state.mode.compile_view().environment_baseline.clone();
     let result = runtime.state.nodes["A"].result.clone().unwrap();
     let input = runtime.state.executions[0].input.clone();
-    let mut defaults = runtime.state.config.clone().unwrap();
+    let mut defaults = runtime.state.mode.compile_view().config.clone().unwrap();
     defaults.model = "local/future".into();
     runtime.save_default_config(&defaults).unwrap();
-    assert_eq!(runtime.state.config.as_ref().unwrap().environment, policy);
+    assert_eq!(runtime.state.mode.compile_view().config.as_ref().unwrap().environment, policy);
     assert_eq!(runtime.state.nodes["A"].result.as_ref(), Some(&result));
     let root = runtime.root.clone();
     drop(runtime);
     let restored = Runtime::open(&root).unwrap();
-    assert_eq!(restored.state.config.as_ref().unwrap().environment, policy);
-    assert_eq!(restored.state.environment_baseline, baseline);
+    assert_eq!(restored.state.mode.compile_view().config.as_ref().unwrap().environment, policy);
+    assert_eq!(restored.state.mode.compile_view().environment_baseline, baseline);
     assert_eq!(restored.state.nodes["A"].result.as_ref(), Some(&result));
     assert_eq!(restored.state.executions[0].input, input);
     assert_eq!(restored.state.executions[0].result.as_ref(), Some(&result));
@@ -1777,7 +1777,7 @@ fn replay_of_a_foreign_environment_is_not_host_admission() {
     };
     let mut state = Snapshot::default();
     apply(&mut state, &event);
-    let recorded = state.config.as_ref().unwrap();
+    let recorded = state.mode.compile_view().config.as_ref().unwrap();
     let policy = recorded.environment.as_ref().unwrap();
     assert_eq!(policy.platform, "foreign");
     assert_eq!(policy.resources.as_ref().unwrap().max_output_bytes, Some(8192));
@@ -1994,7 +1994,7 @@ fs.writeFileSync(process.env.GTEST_STATE+'/.cache/runtime','cache should not for
         );
     }
     assert!(runtime.jobs().unwrap().is_empty());
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     let head = crate::graph_merge::merge_graph_scoped(
         &source,
         &publication.heads,
@@ -2005,7 +2005,7 @@ fs.writeFileSync(process.env.GTEST_STATE+'/.cache/runtime','cache should not for
     runtime
         .emit(EventKind::PublicationCompleted { head })
         .unwrap();
-    assert!(runtime.state.published.result.is_some());
+    assert!(runtime.state.mode.compile_view().published.result.is_some());
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
     assert!(
@@ -2037,7 +2037,7 @@ fs.writeFileSync(process.env.GTEST_STATE+'/.cache/runtime','cache should not for
     }
     let rebuilt_policy = runtime
         .state
-        .config
+        .mode.compile_view().config
         .as_ref()
         .unwrap()
         .environment
@@ -2070,7 +2070,7 @@ fn dag_turn_private_node_with_only_shared_parents_uses_the_frozen_baseline() {
             policy,
             "if(!fs.existsSync('input.txt')) throw Error('missing shared files');",
         );
-        let config = rt.state.config.clone().unwrap();
+        let config = rt.state.mode.compile_view().config.clone().unwrap();
         rt.create(plan, config).unwrap();
         rt.set_route("graph").unwrap();
         rt.approve().unwrap();
@@ -2086,7 +2086,7 @@ fn dag_turn_private_node_with_only_shared_parents_uses_the_frozen_baseline() {
         } else {
             let private = jobs.remove(0);
             assert!(!private.in_source());
-            assert_eq!(private.plan.environment.selected, rt.state.environment_baseline);
+            assert_eq!(private.plan.environment.selected, rt.state.mode.compile_view().environment_baseline);
             run(&mut rt, &private);
         }
     }
@@ -2103,7 +2103,7 @@ fn compile_audit_retry_transient_admission_error() {
     rt.intervene("A", "keep this").unwrap();
     // Simulate temporarily inaccessible environment metadata without relying
     // on the test user's file permissions. No execution has claimed the input.
-    let launch = &rt.state.environment_baseline.as_ref().unwrap().launch_ref;
+    let launch = &rt.state.mode.compile_view().environment_baseline.as_ref().unwrap().launch_ref;
     let file = rt.root.join("environments").join(&rt.state.run_id)
         .join("launches").join(format!("{launch}.json"));
     let saved = fs::read(&file).unwrap();
@@ -2165,7 +2165,7 @@ fn dag_blocked_private_admission_releases_the_slot_for_a_shared_consumer() {
         policy(),
         "fs.writeFileSync('.env/version','1');",
     );
-    rt.state.config.as_mut().unwrap().max_parallel = 1;
+    rt.state.mode.compile_mut().config.as_mut().unwrap().max_parallel = 1;
     let root = rt.jobs().unwrap().remove(0);
     run(&mut rt, &root);
     // The critical path cannot relocate A's fixed environment. The reader
@@ -2175,7 +2175,7 @@ fn dag_blocked_private_admission_releases_the_slot_for_a_shared_consumer() {
     assert_eq!(rt.state.nodes["after"].status, "blocked");
     assert_eq!(rt.state.phase, "publishing");
     assert_eq!(
-        rt.state.publication.as_ref().unwrap().heads,
+        rt.state.mode.compile_view().publication.as_ref().unwrap().heads,
         [rt.state.nodes["A"].head.clone().unwrap()]
     );
 }
@@ -2361,7 +2361,7 @@ fn failed_native_initialization_retains_selection_and_partial_work_for_retry() {
         selected.environment_ref,
         runtime
             .state
-            .environment_baseline
+            .mode.compile_view().environment_baseline
             .as_ref()
             .unwrap()
             .environment_ref
@@ -2455,12 +2455,12 @@ if (!process.env.GTEST_STATE) {
     run(&mut runtime, &b);
     history(&runtime, &b, "REVIEW PRIVATE HISTORY");
     let b0 = runtime.state.executions[1].result.clone().unwrap();
-    assert_eq!(runtime.state.feedback.pending.len(), 1);
+    assert_eq!(runtime.state.mode.compile_view().feedback.pending.len(), 1);
     assert!(
         runtime.jobs().unwrap().is_empty(),
         "private feedback waits for batch delivery"
     );
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     let head = crate::graph_merge::merge_graph_scoped(
         &source,
         &publication.heads,
@@ -2510,7 +2510,7 @@ if (!process.env.GTEST_STATE) {
     .unwrap();
     assert!(history.contains("REVIEW PRIVATE HISTORY"));
     assert!(!history.contains("OWNER PRIVATE HISTORY"));
-    assert_eq!(runtime.state.feedback.counts["B->A"], 1);
+    assert_eq!(runtime.state.mode.compile_view().feedback.counts["B->A"], 1);
 }
 
 #[cfg(feature = "fixture")]
@@ -2556,7 +2556,7 @@ fn stale_result_events_do_not_advance_current_aliases_or_stop_a_new_generation()
         .unwrap();
     assert_eq!(runtime.state.nodes["A"].result.as_ref().unwrap(), &next);
     assert_eq!(
-        runtime.state.published.execution.as_ref().unwrap().args,
+        runtime.state.mode.compile_view().published.execution.as_ref().unwrap().args,
         vec!["entry-arg"]
     );
     assert_eq!(
@@ -2699,7 +2699,7 @@ fn snapshot_then_transaction_failure_never_commits_half_a_composite_result() {
     assert!(runtime.state.nodes["A"].result.is_none());
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
     assert!(replay.executions[0].result.is_none());
-    assert!(replay.feedback.pending.is_empty());
+    assert!(replay.mode.compile_view().feedback.pending.is_empty());
     assert!(Environments::new(&root, &runtime.state.run_id, &policy())
         .unwrap()
         .load_record(&job.execution.id, "after")

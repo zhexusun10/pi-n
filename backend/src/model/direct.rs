@@ -8,16 +8,57 @@ pub struct DirectState {
     pub config: DirectConfig,
 }
 
+/// A click addresses either the current writer or one observed dispatch.
+/// These are the exact, mutually exclusive fields of the Stop command.
+#[derive(Debug, Serialize, ts_rs::TS)]
+#[serde(untagged)]
+pub(crate) enum DirectStopTarget {
+    Writer {
+        #[serde(rename = "executionId")]
+        execution_id: String,
+    },
+    Dispatch {
+        #[serde(rename = "directStartIndex")]
+        direct_start_index: usize,
+        #[serde(rename = "directStartSequence")]
+        #[ts(type = "number")]
+        direct_start_sequence: i64,
+    },
+}
+
 impl Snapshot {
+    pub(crate) fn direct_dispatch_pending(&self) -> bool {
+        self.is_direct() && !self.paused && !self.stop_requested
+            && matches!(self.phase, RunPhase::Running | RunPhase::Followup)
+            && self.nodes.get("task").is_some_and(|node| node.status.ready())
+    }
+
+    pub(crate) fn direct_stop_target(&self) -> Option<DirectStopTarget> {
+        if !self.is_direct() || !self.has_version() || self.stop_requested {
+            return None;
+        }
+        // An edit can retire a writer before its terminal event. It still
+        // occupies a slot, but the click belongs to the queued replacement.
+        if self.direct_dispatch_pending() {
+            return Some(DirectStopTarget::Dispatch {
+                direct_start_index: self.executions.len(),
+                direct_start_sequence: self.event_cursor(),
+            });
+        }
+        let writer = self.executions.last().filter(|e| e.status == "running")?;
+        (self.current_delivery_writer("task", &writer.id) == Some(false))
+            .then(|| DirectStopTarget::Writer { execution_id: writer.id.clone() })
+    }
+
     pub fn direct_config(&self) -> Option<&DirectConfig> {
-        self.direct.as_ref().filter(|_| self.is_direct()).map(|d| &d.config)
+        self.mode.direct().filter(|_| self.is_direct()).map(|d| &d.config)
     }
 
     pub fn repository(&self) -> Option<&str> {
         if self.is_direct() {
             self.direct_config().map(|c| c.repository.as_str())
         } else {
-            self.config.as_ref().map(|c| c.repository.as_str())
+            self.mode.compile_view().config.as_ref().map(|c| c.repository.as_str())
         }
     }
 
@@ -25,7 +66,7 @@ impl Snapshot {
         if self.is_direct() {
             self.direct_config().map(ExecutionConfig::from)
         } else {
-            self.config.as_ref().map(ExecutionConfig::from)
+            self.mode.compile_view().config.as_ref().map(ExecutionConfig::from)
         }
     }
 
@@ -36,7 +77,7 @@ impl Snapshot {
         if self.is_direct() {
             return Some(RunModelConfig::from_execution(&self.execution_config()?));
         }
-        self.config.as_ref().map(RunModelConfig::from_config)
+        self.mode.compile_view().config.as_ref().map(RunModelConfig::from_config)
     }
 
     pub fn effective_execution_config(&self) -> Option<ExecutionConfig> {
@@ -55,7 +96,7 @@ impl Snapshot {
         if self.is_direct() {
             return BTreeSet::from([node.to_owned()]);
         }
-        crate::compiler::downstream(&self.graph, node)
+        self.compiled_graph().downstream(node)
     }
 
     pub(crate) fn direct_node(&self) -> Option<Node> {
@@ -68,19 +109,19 @@ impl Snapshot {
         if self.is_direct() {
             return (node == "task").then_some(self.original_goal.as_str());
         }
-        self.graph.nodes.iter().find(|item| item.id == node).map(|item| item.task.as_str())
+        self.mode.compile_view().graph.nodes.iter().find(|item| item.id == node).map(|item| item.task.as_str())
     }
 
     pub(crate) fn projected_graph(&self) -> Cow<'_, Graph> {
         if self.is_direct() {
             Cow::Owned(direct_graph(&self.original_goal))
         } else {
-            Cow::Borrowed(&self.graph)
+            Cow::Borrowed(&self.mode.compile_view().graph)
         }
     }
 
     pub(crate) fn projected_plan(&self) -> Cow<'_, Option<Plan>> {
-        if !self.is_direct() { return Cow::Borrowed(&self.plan); }
+        if !self.is_direct() { return Cow::Borrowed(&self.mode.compile_view().plan); }
         let slot = vec!["task".to_owned()];
         Cow::Owned(Some(Plan {
             execution_batches: vec![slot.clone()],

@@ -67,7 +67,7 @@ fn main() {
         "first load deserialized log text"
     );
     let events = first.events.len();
-    let executions = first.executions.len() + first.mergers.len();
+    let executions = first.attempts().count();
     assert!(
         executions > 0 || events >= 10_000,
         "benchmark must reference actual executions, not orphan log rows"
@@ -94,10 +94,7 @@ fn main() {
             "load deserialized log text"
         );
         assert_eq!(snapshot.events.len(), events);
-        assert!(snapshot
-            .executions
-            .iter()
-            .chain(&snapshot.mergers)
+        assert!(snapshot.attempts()
             .all(|e| e.output.is_empty()));
         assert!(ms < budget, "load {ms:.3} ms exceeds {budget} ms budget");
         timings.push(ms);

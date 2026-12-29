@@ -13,7 +13,8 @@ export function wireSnapshot(runId: string, cursor = runId ? 1 : 0): Snapshot {
 
 export function directSnapshot(runId: string, cursor = 1): Snapshot {
   return {
-    ...homeFixture(), ...runFixture(runId, cursor, { active: true, live: true, direct: "none" }),
+    ...homeFixture(), ...runFixture(runId, cursor, { active: true, live: true, direct: "none",
+      workbench: { directStop: { directStartIndex: 0, directStartSequence: cursor } } }),
     config: fixtureDirectConfig({ repository: "/direct" }), planType: "serial", phase: "running", originalGoal: "work",
     graph: { nodes: [{ id: "task", task: "work" }], edges: [] },
     nodes: { task: { status: "waiting", pendingWork: "dispatch", revision: 1, head: null, instruction: "", error: null, canResume: false } },

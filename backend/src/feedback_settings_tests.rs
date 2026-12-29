@@ -59,7 +59,7 @@ fn feedback_settings_gate_new_graphs_and_every_revision_entrypoint() {
         PlanningSummary::default(),
     ));
     assert_eq!(runtime.state.events.len(), count);
-    assert_eq!(runtime.state.graph, candidate(false));
+    assert_eq!(runtime.state.mode.compile_view().graph, candidate(false));
     runtime.approve().unwrap();
     let count = runtime.state.events.len();
     rejected(runtime.revise_graph(candidate(true), PlanningSummary::default()));
@@ -75,7 +75,7 @@ fn feedback_settings_gate_new_graphs_and_every_revision_entrypoint() {
     runtime
         .revise_graph(ordinary.clone(), PlanningSummary::default())
         .unwrap();
-    assert_eq!(runtime.state.graph, ordinary);
+    assert_eq!(runtime.state.mode.compile_view().graph, ordinary);
 }
 
 #[test]
@@ -94,17 +94,17 @@ fn feedback_settings_saved_opt_out_applies_to_new_runs_without_mutating_existing
         .unwrap_err()
         .contains("Enable Feedback"));
     assert_eq!(runtime.state.run_id, run_id);
-    assert_eq!(runtime.state.graph, candidate(true));
+    assert_eq!(runtime.state.mode.compile_view().graph, candidate(true));
     // Editing the existing draft keeps its frozen Run opt-in even after global opt-out.
     let mut retargeted = candidate(true);
     retargeted.edges.last_mut().unwrap().to = "b".into();
     runtime
         .edit_draft_graph(retargeted.clone(), disabled)
         .unwrap();
-    assert!(runtime.state.config.as_ref().unwrap().feedback_enabled);
+    assert!(runtime.state.mode.compile_view().config.as_ref().unwrap().feedback_enabled);
     let replay = runtime.store.load(&run_id).unwrap();
-    assert_eq!(replay.graph, retargeted);
-    let saved = replay.config.unwrap();
+    assert_eq!(replay.mode.compile_view().graph, retargeted);
+    let saved = replay.mode.compile_view().config.clone().unwrap();
     assert!(!saved.post_task_review);
     assert!(!saved.isolated_workspaces_enabled);
     runtime.approve().unwrap();
@@ -139,7 +139,7 @@ fn feedback_settings_revisions_respect_frozen_run_setting() {
         .revise_graph(candidate(true), PlanningSummary::default())
         .unwrap();
     assert_eq!(
-        runtime.store.load(&runtime.state.run_id).unwrap().graph,
+        runtime.store.load(&runtime.state.run_id).unwrap().mode.compile_view().graph,
         candidate(true)
     );
 

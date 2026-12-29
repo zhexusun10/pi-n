@@ -122,7 +122,7 @@ impl Runtime {
             (cut, branch)
         };
         if cut.first_turn && !self.state.is_direct() {
-            self.state.graph.validate_task(node, instruction)?;
+            self.state.mode.compile_view().graph.validate_task(node, instruction)?;
         }
         Ok(EditPlan {
             request,

@@ -45,7 +45,7 @@ fn execution_output_read_from_state(
     let Some(execution) = state
         .executions
         .iter()
-        .chain(&state.mergers)
+        .chain(&state.mode.compile_view().mergers)
         .find(|execution| execution.id == execution_id)
     else {
         // A Compile transfer owns one immutable Direct log, but no task.

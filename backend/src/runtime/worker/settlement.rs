@@ -59,7 +59,7 @@ impl Answer<'_> {
                 crate::file_changes::record_git_commit_changes(
                     &job.run_id,
                     &job.execution.id,
-                    &job.execution.node,
+                    Some(&job.execution.actor()),
                     path,
                     repository,
                     &before,

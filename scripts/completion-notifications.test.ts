@@ -1,3 +1,4 @@
+import { fixtureGraphView } from './fixtures/graph-view.ts';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { extractLastAssistantTextFromTranscript, selectFinalOutputSources } from '../src/services/notificationTranscript.ts';
@@ -27,6 +28,7 @@ const makeExecution = (overrides: Partial<Execution> = {}) => executionFixture({
   sessionId: 'sess-1', worktree: '/tmp/wt', before: 'abc', after: 'def', startedAt: 1000, completedAt: 2000, ...overrides,
 });
 
+const publication = { graphView: fixtureGraphView(emptySnapshot.graph) };
 const executionTurn = (sequence: number, executionId: string) =>
   completed(sequence, { sequence, source: { kind: 'execution', executionId } });
 const planningTurn = (sequence: number, planningId: string) =>
@@ -156,7 +158,7 @@ test('badge drops missing background conversations when polling stops', () => {
 
 test('only a new durable successful turn changes the notification marker', () => {
   const store = new RunSnapshotStore(emptySnapshot);
-  const past = makeSnapshot({ ...runFixture('run-1', 1, { turnOutcome: executionTurn(1, 'old') }),
+  const past = makeSnapshot({ ...runFixture('run-1', 1, { workbench: publication, turnOutcome: executionTurn(1, 'old') }),
     executions: [makeExecution({ id: 'old' })], events: [{ type: 'finished', sequence: 1, timestamp: 1, execution_id: 'old' }] });
   const id = past.runId;
   store.commit(past);
@@ -166,18 +168,18 @@ test('only a new durable successful turn changes the notification marker', () =>
   store.indicators.endLocalWork(token);
   assert.equal(store.indicators.get()[id].completion, undefined, 'a rejected optimistic request does not complete a turn');
 
-  const next = makeSnapshot({ ...past, ...runFixture(id, 2, { turnOutcome: executionTurn(2, 'new') }),
-    mergers: [makeExecution({ id: 'new' })], events: [...past.events, { type: 'merger_finished', sequence: 2, timestamp: 2, execution_id: 'new' }] });
+  const next = makeSnapshot({ ...past, ...runFixture(id, 2, { workbench: publication, turnOutcome: executionTurn(2, 'new') }),
+    mergers: [makeExecution({ mergerTarget: { kind: 'publication' }, id: 'new' })], events: [...past.events, { type: 'merger_finished', sequence: 2, timestamp: 2, execution_id: 'new' }] });
   store.commit(next);
   const completed = store.indicators.get()[id].completion;
   assert.ok(completed, 'a fast new turn still notifies without a running snapshot');
-  store.commit({ ...next, ...runFixture(id, 3, { turnOutcome: next.turnOutcome }),
+  store.commit({ ...next, ...runFixture(id, 3, { workbench: publication, turnOutcome: next.turnOutcome }),
     events: [...next.events, { type: 'conversation_renamed', sequence: 3, timestamp: 3 }] });
   assert.equal(store.indicators.get()[id].completion, completed);
-  store.commit({ ...next, ...runFixture(id, 4, { turnOutcome: { status: 'failed', sequence: 4 } }),
+  store.commit({ ...next, ...runFixture(id, 4, { workbench: publication, turnOutcome: { status: 'failed', sequence: 4 } }),
     events: [...next.events, { type: 'merger_failed', sequence: 4, timestamp: 4, execution_id: 'failed' }] });
   assert.equal(store.indicators.get()[id].completion, completed, 'a failed merger does not reuse a previous reply as a new completion');
-  store.commit({ ...next, ...runFixture(id, 5, { turnOutcome: past.turnOutcome }), supersededExecutionIds: ['new'], events: [...next.events, { type: 'invalidated', sequence: 5, timestamp: 5 }] });
+  store.commit({ ...next, ...runFixture(id, 5, { workbench: publication, turnOutcome: past.turnOutcome }), supersededExecutionIds: ['new'], events: [...next.events, { type: 'invalidated', sequence: 5, timestamp: 5 }] });
   assert.equal(store.indicators.get()[id].completion, completed, 'exposing an older success cannot announce it again');
 });
 
@@ -489,8 +491,8 @@ test('completion notifications keep the delivery before a Planner review that co
     async getPlanningOutput(id) { return answer(id); },
   }), 'worker');
 
-  const merged = { ...snapshot, ...runFixture(snapshot.runId, 7, { turnOutcome: executionTurn(7, 'merge') }),
-    mergers: [makeExecution({ id: 'merge', completedAt: 700 })],
+  const merged = { ...snapshot, ...runFixture(snapshot.runId, 7, { workbench: publication, turnOutcome: executionTurn(7, 'merge') }),
+    mergers: [makeExecution({ mergerTarget: { kind: 'publication' }, id: 'merge', completedAt: 700 })],
     events: [...snapshot.events, { type: 'merger_finished', execution_id: 'merge', sequence: 6, timestamp: 700 },
       { type: 'publication_completed', sequence: 7, timestamp: 720 }] };
   assert.equal(runCompletionEvidence(merged)?.key, 'event:7');
@@ -548,11 +550,11 @@ test('late Planner settlement cannot select a cut log as the notification source
 
 test('completion notifications skip execution attempts superseded by an edit or retry', async () => {
   const snapshot = makeSnapshot({
-    ...runFixture('run-1', 2, { turnOutcome: executionTurn(1, 'current') }),
+    ...runFixture('run-1', 2, { workbench: publication, turnOutcome: executionTurn(1, 'current') }),
     events: [{ type: 'finished', sequence: 1, timestamp: 1000, execution_id: 'current' },
       { type: 'merger_finished', sequence: 2, timestamp: 2000, execution_id: 'superseded' }],
     executions: [makeExecution({ id: 'current', completedAt: 1000 })],
-    mergers: [makeExecution({ id: 'superseded', completedAt: 2000 })],
+    mergers: [makeExecution({ mergerTarget: { kind: 'publication' }, id: 'superseded', completedAt: 2000 })],
     supersededExecutionIds: ['superseded'],
   });
   const requested: string[] = [];
@@ -789,7 +791,7 @@ test('browser notifications require permission and an unfocused tab or another o
   try {
     host.Notification = FakeNotification;
     await withDesktopGlobal(null, async () => {
-      // A focused tab stays quiet on the current conversation or landing page.
+      // A focused tab stays quiet for the current conversation.
       host.document = { hidden: false, visibilityState: 'visible', hasFocus: () => true };
       assert.equal(await sendCompletionNotification({ reply: 'Ready?', status: 'Conversation completed' }), false);
       assert.equal(await sendCompletionNotification({ reply: 'Ready?', status: 'Conversation completed', foregroundReason: 'otherWorkspace' }), false);

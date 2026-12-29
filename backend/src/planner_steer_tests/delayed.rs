@@ -397,7 +397,7 @@ fn delayed_planner_commands_cannot_cross_attempts_or_replay_on_a_new_owner() {
     let finish = pause_send(&s, interrupt.clone(), true);
     finish().unwrap();
     let final_state = b.worker.join().unwrap().unwrap();
-    assert_eq!(final_state.planning_id.as_ref(), Some(&b.plan));
+    assert_eq!(final_state.mode.compile_view().planning_id.as_ref(), Some(&b.plan));
     for (body, status) in [
         (&native, DeliveryStatus::Handled),
         (&follow, DeliveryStatus::Consumed),

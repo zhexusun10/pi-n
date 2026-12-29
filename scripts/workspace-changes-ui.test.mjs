@@ -763,8 +763,8 @@ test("expanding a file row lazy-loads its unified diff, caches re-expansions, an
         executionId: null,
         summary: {
           files: [
-            { path: "src/components/Button.tsx", status: "modified", additions: 2, deletions: 1, nodes: ["worker"] },
-            { path: "src/assets/logo.bin", status: "added", additions: 0, deletions: 0, nodes: ["worker"] },
+            { path: "src/components/Button.tsx", status: "modified", additions: 2, deletions: 1, owners: [{ kind: "task", value: "worker" }] },
+            { path: "src/assets/logo.bin", status: "added", additions: 0, deletions: 0, owners: [{ kind: "task", value: "worker" }] },
           ],
           totalFiles: 2, addedCount: 1, modifiedCount: 1, deletedCount: 0, renamedCount: 0,
           totalAdditions: 2, totalDeletions: 1, isRunning: false,
@@ -843,7 +843,7 @@ test("file rows show file-type icons and preview image files", { timeout: 30_000
     runId: "changes-run",
     executionId: null,
     summary: {
-      files: paths.map(path => ({ path, status: "modified", additions: 1, deletions: 0, nodes: ["worker"] })),
+      files: paths.map(path => ({ path, status: "modified", additions: 1, deletions: 0, owners: [{ kind: "task", value: "worker" }] })),
       totalFiles: paths.length, addedCount: 0, modifiedCount: paths.length, deletedCount: 0, renamedCount: 0,
       totalAdditions: paths.length, totalDeletions: 0, isRunning: false,
     },
@@ -988,7 +988,7 @@ test("clicking the open action opens a file in scope; deleted files omit the ope
     const scoped = await page.evaluate(() => window.changesAudit.openRequests[0]);
     assert.deepEqual(scoped, {
       runId: "changes-run", path: "src/components/Button.tsx",
-      executionIds: ["execution"], nodes: ["worker"],
+      executionIds: ["execution"], owners: [{ kind: "task", value: "worker" }],
     });
 
     // A deleted path has no surviving file to hand to the opener.
@@ -1002,7 +1002,35 @@ test("clicking the open action opens a file in scope; deleted files omit the ope
     assert.equal(aggregate.runId, "changes-run");
     assert.equal(aggregate.path, "src/components/Button.tsx");
     assert.equal("executionIds" in aggregate, false);
-    assert.deepEqual(aggregate.nodes, ["worker"]);
+    assert.deepEqual(aggregate.owners, [{ kind: "task", value: "worker" }]);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("open and diff preserve colliding task, Planner and Merger identities in a shared row", async () => {
+  const path = "src/identity.ts";
+  const owners = [
+    { kind: "task", value: "planner" },
+    { kind: "planner" },
+    { kind: "task", value: "merge:join" },
+    { kind: "merger", value: { kind: "node", value: "join" } },
+    { kind: "task", value: "merger" },
+    { kind: "merger", value: { kind: "publication" } },
+  ];
+  const changes = changesResult([path]);
+  changes.summary.files[0].owners = owners;
+  const diffs = [];
+  const { page, context, errors } = await fixture("graph", undefined, () => changes,
+    undefined, "networkidle", body => { diffs.push(body); return defaultDiffFor(body); });
+  try {
+    await page.getByTestId("workspace-changes-trigger").click();
+    const item = page.getByTestId("changed-file-item");
+    await item.locator(".changed-file-row").click();
+    await expect(item.getByTestId("changed-file-diff")).toContainText("return next;");
+    await item.locator(".changed-file-open-btn").click();
+    const target = { runId: "changes-run", path, owners };
+    assert.deepEqual(diffs[0], { ...target, status: "modified", compact: true, detail: "metadata" });
+    assert.deepEqual(await page.evaluate(() => window.changesAudit.openRequests), [target]);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });

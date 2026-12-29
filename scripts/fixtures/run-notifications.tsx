@@ -5,7 +5,6 @@ import { useDesktopUnreadBadge } from "../../src/hooks/useDesktopUnreadBadge";
 import { useRunCompletionNotifications } from "../../src/hooks/useRunCompletionNotifications";
 import { useRunIndicators } from "../../src/hooks/useRunIndicators";
 import { RunSnapshotStore } from "../../src/services/runSnapshotStore";
-import { workspaceKey } from "../../src/services/workspaceConversations";
 import { emptySnapshot, type WireSnapshot } from "../../src/types";
 import { invalidateBackendBaseUrl } from "../../src/services/apiBase";
 import { validateRunSnapshot } from "../../src/services/snapshotDelta";
@@ -37,15 +36,14 @@ function Notifications() {
   const { runIndicators } = useRunIndicators(store);
   const [enabled, setEnabled] = useState(true);
   useDesktopUnreadBadge(store, runIndicators, ["run", "other", "archived"], ["archived"]);
-  const [workspace, setWorkspace] = useState("");
-  useRunCompletionNotifications({ store, activeWorkspaceKey: workspaceKey(workspace),
-    completionNotifications: enabled, onOpenNotificationRun: () => {} });
-  Object.assign((window as any).notificationsAudit, { setEnabled, setWorkspace });
-  return <output data-working data-workspace={workspace}>{String(runIndicators.run?.working)}</output>;
+  useRunCompletionNotifications({ store, completionNotifications: enabled, onOpenNotificationRun: () => {} });
+  Object.assign((window as any).notificationsAudit, { setEnabled });
+  return <output data-working>{String(runIndicators.run?.working)}</output>;
 }
 
 const root = createRoot(document.getElementById("root")!);
 (window as any).notificationsAudit = { commit, remove: () => store.remove("run"), unmount: () => root.unmount(),
+  home: () => store.updateView(emptySnapshot),
   select: (id: string) => store.updateView(store.latest(id)!),
   snapshot,
   view: () => store.getView().runId,

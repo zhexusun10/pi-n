@@ -146,7 +146,7 @@ fn turn_with_action(
 }
 
 fn assert_planner_in_source(snapshot: &Snapshot, repo: &Path) {
-    let planning = snapshot.planning.as_ref().unwrap();
+    let planning = snapshot.mode.compile_view().planning.as_ref().unwrap();
     assert_eq!(
         Path::new(planning.worktree.as_deref().unwrap())
             .canonicalize()
@@ -159,7 +159,7 @@ fn assert_planner_in_source(snapshot: &Snapshot, repo: &Path) {
 fn planner_rejects_private_workspace_records_without_modifying_sessions() {
     let (temp, repo, service, config) = setup(false);
     let state = turn(&service, &config).unwrap();
-    let mut summary = serde_json::to_value(state.planning.as_ref().unwrap()).unwrap();
+    let mut summary = serde_json::to_value(state.mode.compile_view().planning.as_ref().unwrap()).unwrap();
     for (field, value) in [("workspaceExecutionId", serde_json::json!("worker")),
                            ("workspaceExplicit", serde_json::json!(true))] {
         summary[field] = value;
@@ -185,7 +185,7 @@ fn planner_workspace_stays_in_source_during_a_private_batch() {
         let mut jobs = runtime.jobs().unwrap();
         let right = jobs.pop().unwrap();
         complete(&mut runtime, jobs.pop().unwrap());
-        let statuses = runtime.planner_node_statuses(&runtime.state.graph);
+        let statuses = runtime.planner_node_statuses(&runtime.state.mode.compile_view().graph);
         assert_eq!(statuses["left"], "awaiting_integration");
         assert_eq!(statuses["right"], "running");
         right
@@ -262,8 +262,8 @@ fn planner_workspace_defaults_to_source_across_turns_and_reload() {
             1
         );
         assert_eq!(
-            replay.planning.unwrap().worktree,
-            final_turn.planning.unwrap().worktree
+            replay.mode.compile_view().planning.clone().unwrap().worktree,
+            final_turn.mode.compile_view().planning.clone().unwrap().worktree
         );
     }
 }
@@ -314,13 +314,13 @@ fn planner_workspace_writes_stay_in_source_on_success_and_failure() {
             let job = runtime.jobs().unwrap().remove(0);
             complete(&mut runtime, job)
         };
-        let graph = service.runtime.lock().unwrap().state.graph.clone();
+        let graph = service.runtime.lock().unwrap().state.mode.compile_view().graph.clone();
         let result = turn_with_action(&temp, &service, &config, action);
         assert_eq!(result.is_err(), action == "fail", "{result:?}");
         assert_eq!(fs::read_to_string(repo.join("planner.txt")).unwrap(), "Planner writes in source");
         assert!(!Path::new(&root.worktree).join("planner.txt").exists());
         let runtime = service.runtime.lock().unwrap();
-        assert_eq!(runtime.state.graph, graph);
+        assert_eq!(runtime.state.mode.compile_view().graph, graph);
         assert_eq!(runtime.state.nodes["root"].head, root.after);
     }
 }
@@ -331,7 +331,7 @@ fn fresh_dag_children_see_source_writes_even_after_a_failed_planner_revision() {
         let (temp, repo, service, config) = setup(false);
         let root = {
             let mut runtime = service.runtime.lock().unwrap();
-            let mut graph = runtime.state.graph.clone();
+            let mut graph = runtime.state.mode.compile_view().graph.clone();
             for node in &mut graph.nodes {
                 node.isolated_workspace = Some(true);
             }
@@ -614,11 +614,11 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .into_owned();
     {
         let mut runtime = service.runtime.lock().unwrap();
-        let cfg = runtime.state.config.as_mut().unwrap();
+        let cfg = runtime.state.mode.compile_mut().config.as_mut().unwrap();
         cfg.pi_command = node_bin.clone();
         cfg.pi_args = vec![worker_script.to_string_lossy().into()];
         cfg.isolated_workspaces_enabled = false;
-        runtime.state.isolated_workspaces = Some(false);
+        runtime.state.mode.compile_mut().isolated_workspaces = Some(false);
     }
     config.pi_command = node_bin;
     config.pi_args = vec![planner_script.to_string_lossy().into()];

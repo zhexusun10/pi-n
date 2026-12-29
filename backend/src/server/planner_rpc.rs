@@ -296,17 +296,6 @@ fn execute_edit_graph(
     session: &ActivePlannerRpc,
     patch: compiler::GraphPatch,
 ) -> Result<serde_json::Value, (u16, String)> {
-    if !session.options.isolated_workspaces_enabled
-        && patch.nodes.iter().any(|edit| edit.isolated_workspace.is_some())
-    {
-        return Err((400, "Unexpected node property.".into()));
-    }
-    if patch.nodes.is_empty() && patch.edges.is_empty() {
-        return Err((
-            400,
-            "edit_graph requires at least one node or edge edit.".into(),
-        ));
-    }
     let _guard = session
         .mutation_lock
         .write()
@@ -335,34 +324,24 @@ fn execute_edit_graph(
         (None, Vec::new())
     };
 
-    let mut graph = previous_graph.clone();
-    let applied = match compiler::apply_graph_patch(&mut graph, &patch, session.options.feedback_enabled) {
-        Ok(applied) => applied,
-        Err(diagnostics) => {
-            let existing_node_ids: Vec<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
-            return Ok(serde_json::json!({
-                "ok": false,
-                "diagnostics": diagnostics,
-                "existingNodeIds": existing_node_ids,
-            }));
+    let request = compiler::EditRequest {
+        graph: previous_graph,
+        patch,
+        feedback_enabled: session.options.feedback_enabled,
+        isolated_workspaces_enabled: session.options.isolated_workspaces_enabled,
+        unremovable_nodes,
+        revision_context,
+    };
+    let edit = match request.prepare() {
+        Ok(edit) => edit,
+        Err(rejection) => {
+            if let Some(error) = rejection.parameter_error() {
+                return Err((400, error.into()));
+            }
+            return Ok(serde_json::json!(rejection));
         }
     };
-
-    let compiled = compiler::compile_with_context(
-        &graph,
-        Some(&previous_graph),
-        false,
-        &unremovable_nodes,
-        revision_context.as_ref(),
-    );
-    if !compiled.diagnostics.is_empty() || compiled.plan.is_none() {
-        let existing_node_ids: Vec<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
-        return Ok(serde_json::json!({
-            "ok": false,
-            "diagnostics": compiled.diagnostics,
-            "existingNodeIds": existing_node_ids,
-        }));
-    }
+    let graph = edit.graph;
 
     check_planning_cancelled(&session.owner_run_id).map_err(|error| (409, error))?;
 
@@ -376,30 +355,10 @@ fn execute_edit_graph(
     }
 
     // Complete preview publication before releasing the mutation lock.
-    session.options.preview.publish(&session.service, &session.owner_run_id, Ok(&graph));
+    session.options.preview.publish_prepared(&session.service, &session.owner_run_id, Ok(&graph), Some(edit.plan));
     session.handled_edit.store(true, Ordering::SeqCst);
 
-    let warnings: Vec<String> = compiled
-        .mutation_warnings
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|warning| {
-            warning.code != "W303" && (session.options.feedback_enabled || warning.code != "W302")
-        })
-        .map(|warning| warning.message)
-        .collect();
-    let rerun_risk = compiled.revision_impact.map(|impact| impact.rerun_count);
-
-    let mut response = serde_json::json!({
-        "ok": true,
-        "summary": applied.summary,
-        "warnings": warnings,
-        "notes": applied.notes,
-    });
-    if let Some(count) = rerun_risk {
-        response["rerunRisk"] = serde_json::json!(count);
-    }
-    Ok(response)
+    Ok(serde_json::json!(edit.report))
 }
 
 pub(super) fn handle_planner_rpc_request(
@@ -604,7 +563,7 @@ mod tests {
                 isolated_workspaces_enabled: true,
                 preview: DraftPreview {
                     review: false,
-                    callback: Some(Arc::new(move |graph: &Graph| {
+                    callback: Some(Arc::new(move |graph: &Graph, _, _| {
                         previews_clone.lock().unwrap().push(graph.clone());
                     })),
                 },
@@ -631,17 +590,43 @@ mod tests {
             repository: source.to_string_lossy().into_owned(),
             heads: vec!["head-b".into()],
         }).unwrap();
-        let pinned = execute_edit_graph(&session, compiler::GraphPatch {
+        // Feed the file adapter exactly the protection and revision facts
+        // the RPC will capture. Only the file reply transports a candidate.
+        let edit_both = |patch: compiler::GraphPatch| {
+            let before = read_candidate_graph(&graph_path).unwrap();
+            let request = {
+                let runtime = service.runtime.lock().unwrap();
+                serde_json::json!({
+                    "graph": before, "patch": patch,
+                    "feedbackEnabled": session.options.feedback_enabled,
+                    "isolatedWorkspacesEnabled": session.options.isolated_workspaces_enabled,
+                    "revisionContext": runtime.planner_revision_context(),
+                    "unremovableNodes": runtime.planner_unremovable_nodes(),
+                })
+            };
+            let reply = compiler::edit_graph_json(&request.to_string()).unwrap();
+            let mut file: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            let rpc = execute_edit_graph(&session, patch).unwrap();
+            let saved = read_candidate_graph(&graph_path).unwrap();
+            if rpc["ok"] == true {
+                assert_eq!(file.as_object_mut().unwrap().remove("graph"), Some(serde_json::json!(saved)));
+            } else {
+                assert!(file.get("graph").is_none());
+                assert_eq!(saved, before);
+            }
+            assert_eq!(file, rpc);
+            rpc
+        };
+        let pinned = edit_both(compiler::GraphPatch {
             nodes: vec![compiler::NodeEdit { isolated_workspace: None, id: "b".into(), task: None, delete: true }],
             edges: vec![],
-        }).unwrap();
+        });
         assert_eq!(pinned["diagnostics"][0]["code"], "E210");
         let read_b = || execute_read_graph(&session, ReadGraphRequest { node_id: Some("b".into()) }).unwrap();
         assert_eq!(read_b()["status"], "awaiting_integration");
 
         // 1. Live unremovable constraint rejects deleting published node `a`.
-        let rejected = execute_edit_graph(
-            &session,
+        let rejected = edit_both(
             compiler::GraphPatch {
                 nodes: vec![compiler::NodeEdit {
                     isolated_workspace: None,
@@ -651,16 +636,14 @@ mod tests {
                 }],
                 edges: vec![],
             },
-        )
-        .unwrap();
+        );
         assert_eq!(rejected["ok"], false);
         assert_eq!(rejected["diagnostics"][0]["code"], "E210");
 
         // 2. Inserting `mid` between `a` and `b` + modifying `a` prunes `a -> b`,
         //    emits live W304 rerun risk, writes graph_path, persists
         //    PlannerPreviewProgress.
-        let ok = execute_edit_graph(
-            &session,
+        let ok = edit_both(
             compiler::GraphPatch {
                 nodes: vec![
                     compiler::NodeEdit {
@@ -691,8 +674,7 @@ mod tests {
                     },
                 ],
             },
-        )
-        .unwrap();
+        );
         assert_eq!(ok["ok"], true);
         assert_eq!(ok["rerunRisk"], 2, "both delivered and awaiting-integration nodes would rerun");
         assert!(ok["notes"]
@@ -707,7 +689,7 @@ mod tests {
         assert_eq!(on_disk.nodes.len(), 4);
         {
             let runtime = service.runtime.lock().unwrap();
-            assert_eq!(runtime.state.preview_graph.as_ref(), Some(&on_disk));
+            assert_eq!(runtime.state.mode.compile_view().preview_graph.as_ref(), Some(&on_disk));
         }
         assert_eq!(observed_previews.lock().unwrap().len(), 1);
         assert_eq!(observed_previews.lock().unwrap()[0], on_disk);
@@ -774,7 +756,7 @@ mod tests {
         assert_eq!(execute_edit_graph(&old, patch).unwrap_err().0, 409);
         assert_eq!(execute_read_graph(&old, ReadGraphRequest::default()).unwrap_err().0, 409);
         assert_eq!(read_candidate_graph(&path).unwrap(), graph);
-        assert!(service.runtime.lock().unwrap().state.preview_graph.is_none());
+        assert!(service.runtime.lock().unwrap().state.mode.compile_view().preview_graph.is_none());
         let current = lookup_planner_rpc(next.token()).unwrap();
         assert!(execute_read_graph(&current, ReadGraphRequest::default()).is_ok());
         let hidden_field = serde_json::from_value(serde_json::json!({

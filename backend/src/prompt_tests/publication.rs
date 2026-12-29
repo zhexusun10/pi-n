@@ -89,9 +89,9 @@ fn completed_graph_is_published_by_driver() {
         match service.runtime.try_lock() {
             Ok(runtime) => {
                 let state = &runtime.state;
-                let next_stage = if state.published.head.is_some() {
+                let next_stage = if state.mode.compile_view().published.head.is_some() {
                     2
-                } else if state.nodes.values().all(|node| node.status == "completed") {
+                } else if state.nodes.values().all(|node| node.status == crate::model::NodePhase::Completed) {
                     1
                 } else {
                     0
@@ -105,7 +105,7 @@ fn completed_graph_is_published_by_driver() {
                     state.phase, service.driving.load(Ordering::SeqCst),
                     state.nodes.iter().map(|(name, node)| (name, &node.status)).collect::<Vec<_>>(),
                     state.executions.iter().map(|execution| (&execution.node, &execution.status)).collect::<Vec<_>>(),
-                    state.publication, state.events.last(),
+                    state.mode.compile_view().publication, state.events.last(),
                 );
                 assert!(
                     !state
@@ -147,7 +147,7 @@ fn completed_graph_is_published_by_driver() {
             .any(|event| matches!(event.kind, EventKind::PublicationCompleted { .. })),
         "completed phase requires durable publication evidence"
     );
-    assert_eq!(replayed.config.as_ref().unwrap().repository, source.to_string_lossy());
+    assert_eq!(replayed.mode.compile_view().config.as_ref().unwrap().repository, source.to_string_lossy());
     assert!(source.join("first.md").exists());
     assert!(source.join("middle.md").exists());
     assert!(source.join("last.md").exists());

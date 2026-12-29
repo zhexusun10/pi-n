@@ -1,7 +1,6 @@
 #[cfg(test)]
-use crate::workspace::collect_source_snapshot;
+use crate::{compiler::compile, workspace::collect_source_snapshot};
 use crate::{
-    compiler::{compile, downstream},
     engine,
     model::*,
     runtime_lock::{acquire, RuntimeLock},
@@ -65,8 +64,8 @@ mod feedback_continuation;
 mod workspace_policy;
 
 /// Confirmation is tied to the completed result the user actually reviewed.
-#[derive(Clone, Debug, serde::Deserialize, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManualNodeConfirmation {
     pub id: String,
     pub revision: usize,
@@ -75,7 +74,7 @@ pub struct ManualNodeConfirmation {
 }
 
 #[derive(Clone, Debug, serde::Deserialize, ts_rs::TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ManualNodeRequest {
     #[ts(type = "GraphNode")]
     pub node: Node,
@@ -84,6 +83,17 @@ pub struct ManualNodeRequest {
     pub feedback: bool,
     #[serde(default)]
     pub confirmed_completed: Vec<ManualNodeConfirmation>,
+}
+
+/// Identifies the observation whose affected results the editor is showing.
+#[derive(Debug, serde::Serialize, ts_rs::TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ManualNodePreview {
+    pub run_id: String,
+    #[ts(type = "number")]
+    pub event_cursor: i64,
+    pub invalid_feedback: bool,
+    pub completed: Vec<ManualNodeConfirmation>,
 }
 
 #[derive(Clone)]
@@ -296,9 +306,10 @@ impl Runtime {
 
     #[cfg(feature = "fixture")]
     fn select_fixture_engine(state: &mut Snapshot) {
-        let engine = match state.direct.as_mut() {
-            Some(direct) => Some(&mut direct.config.engine),
-            None => state.config.as_mut().map(|config| &mut config.engine),
+        let engine = match &mut state.mode {
+            RunData::Direct(direct) => Some(&mut direct.config.engine),
+            RunData::Compile(graph) => graph.config.as_mut().map(|config| &mut config.engine),
+            RunData::Empty => None,
         };
         if let Some(engine) = engine.filter(|engine| !known_engine(engine)) {
             *engine = "pi".into();
@@ -475,10 +486,10 @@ impl Runtime {
     pub(crate) fn validate_feedback_revision(&self, graph: &Graph) -> Result<(), String> {
         let enabled = self
             .state
-            .config
+            .mode.compile_view().config
             .as_ref()
             .is_some_and(|config| config.feedback_enabled);
-        Self::validate_feedback_additions(graph, Some(&self.state.graph), enabled)
+        Self::validate_feedback_additions(graph, Some(&self.state.mode.compile_view().graph), enabled)
     }
 
     pub fn emit(&mut self, kind: EventKind) -> Result<(), String> {
@@ -500,7 +511,7 @@ impl Runtime {
             return self.commit_batch(vec![kind], None);
         }
         if let EventKind::Prepared { execution_id, .. } = &kind {
-            if self.state.config.as_ref().is_some_and(|c| c.environment.is_some())
+            if self.state.mode.compile_view().config.as_ref().is_some_and(|c| c.environment.is_some())
                 && self.state.executions.iter().any(|e| {
                     e.id == *execution_id && !self.state.execution_in_source(e)
                 })
@@ -511,7 +522,7 @@ impl Runtime {
                     .load_record_metadata(execution_id, "before")?;
                 if self
                     .state
-                    .environment_baseline
+                    .mode.compile_view().environment_baseline
                     .as_ref()
                     .is_none_or(|baseline| baseline.domain != input.domain)
                 {
@@ -591,7 +602,7 @@ impl Runtime {
                 .state
                 .executions
                 .iter()
-                .chain(&self.state.mergers)
+                .chain(&self.state.mode.compile_view().mergers)
                 .find(|e| e.id == *id)
             {
                 *output_bytes = (*output_bytes)
@@ -891,9 +902,9 @@ impl Runtime {
             })
             .unwrap_or_else(|| {
                 self.state
-                    .published.head
+                    .mode.compile_view().published.head
                     .as_deref()
-                    .unwrap_or(&self.state.base)
+                    .unwrap_or(&self.state.mode.compile_view().base)
             })
     }
 
@@ -903,7 +914,7 @@ impl Runtime {
         };
         let mut paths = self
             .state
-            .config
+            .mode.compile_view().config
             .as_ref()
             .and_then(|c| c.environment.as_ref())
             .map(|e| e.exclusions())
@@ -922,7 +933,7 @@ impl Runtime {
             )
             .chain(
                 self.state
-                    .published.result
+                    .mode.compile_view().published.result
                     .as_ref()
                     .map(|descriptor| &descriptor.result),
             );
@@ -936,7 +947,7 @@ impl Runtime {
 
     fn environments(&self) -> Result<Option<crate::environment::Environments>, String> {
         self.state
-            .config
+            .mode.compile_view().config
             .as_ref()
             .and_then(|c| c.environment.as_ref())
             .map(|config| {

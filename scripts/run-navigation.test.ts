@@ -16,7 +16,8 @@ import { RunNotFoundError } from "../src/services/apiErrors.ts";
 import { runQueries } from "../src/services/backend/runs.ts";
 import { captureDecision, sameVisit } from "../src/lib/runCapabilities.ts";
 import { plannerContinuation } from "../src/services/planningRecovery.ts";
-import { failedReviewSnapshot, wireSnapshot, advanceCursor, wireExecution } from "./fixtures/wire-snapshot.ts";
+import { directSnapshot, failedReviewSnapshot, wireSnapshot, advanceCursor, wireExecution } from "./fixtures/wire-snapshot.ts";
+import { runFixture } from "./fixtures/run-snapshot.ts";
 import { defaultConfig, emptySnapshot, type Snapshot, type WireSnapshot } from "../src/types.ts";
 
 const snapshot = (runId: string, repository = "/here", cursor = 1): WireSnapshot => ({ ...wireSnapshot(runId, cursor), config: { ...defaultConfig, repository } });
@@ -27,8 +28,8 @@ function output(runId: string, outputBytes: number) {
 }
 const project = { id: "other", path: "/other", name: "Other", lastOpened: 0, branch: "", clean: false };
 
-function fixture() {
-  const store = new RunSnapshotStore(snapshot("initial"));
+function fixture(initial = snapshot("initial")) {
+  const store = new RunSnapshotStore(initial);
   const loading: (string | null)[] = [];
   const reads = new Map<string, { signal: AbortSignal; resolve: (s: Snapshot) => void; reject: (e: Error) => void }>();
   // A response may still resolve after an abort (or from a shared transport).
@@ -502,6 +503,36 @@ test("a retired connection cannot navigate, acknowledge a push or publish even a
   assert.ok(fresh.pending);
   store.finishPoll(fresh, { snapshot: snapshot(id, "/here", 2), version: "reused", activity: [] });
   assert.equal(store.getView().eventCursor, 2);
+});
+
+test("a same-cursor Direct host check can revoke an intervention's automatic resume", async () => {
+  const runId = "direct";
+  const { store, navigation } = fixture(directSnapshot(runId));
+  const index = new ConversationIndex(store);
+  index.recordRunToWorkspace = () => {};
+  const foreground = createForeground(navigation.cancel, () => {}, () => {});
+  const owner = { runId, generation: foreground.foregroundGeneration.current };
+  const sent: string[] = [];
+  let actions!: RunReceipts;
+  function Harness() {
+    actions = useRunReceipts({ snapshots: store, index, config: { ...defaultConfig, repository: "/direct" } },
+      { ...foreground, runNavigation: navigation, error: "", setError: message => assert.fail(String(message)) },
+      { control: async action => { sent.push(action); return directSnapshot(runId, 3); } }, () => false);
+    return null;
+  }
+  renderToStaticMarkup(createElement(Harness));
+  const paused = (direct: "resume" | "wait"): WireSnapshot => ({
+    ...directSnapshot(runId, 2), ...runFixture(runId, 2, { direct, canResume: true, allow: ["resume"] }),
+    phase: "paused", paused: true,
+    nodes: { task: { status: "waiting", revision: 1, head: null, instruction: "", error: null, canResume: true } },
+  });
+  const accepted = paused("resume");
+  assert.ok(actions.publishRunReceipt(accepted, owner).published);
+  assert.ok(store.commit(paused("wait"), { view: "background", since: store.capture() }));
+  assert.equal(store.getView().workbench?.directRecovery?.action, "resume");
+  assert.equal(store.latest(runId)?.workbench?.directRecovery?.action, "wait");
+  await actions.resumeAcceptedConversation(accepted, owner.generation, { runId, recoverySequence: 1 }, true);
+  assert.deepEqual(sent, []);
 });
 
 test("only an applied intervention in the same visit may resume once, never a stale or missing receipt", async () => {

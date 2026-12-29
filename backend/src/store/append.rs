@@ -39,6 +39,9 @@ impl std::fmt::Display for CommitError {
 /// same logical commit. A fork, by contrast, leaves the selection unchanged.
 #[derive(Default)]
 pub(crate) struct CommitOptions<'a> {
+    /// Optional derived artifact for this exact graph change. Replay has no
+    /// prepared result. A rejected commit never replaces the previous plan.
+    pub(crate) compiled: Option<std::sync::Arc<crate::compiler::CompiledGraph>>,
     pub(crate) receipt: Option<&'a CommandReceipt>,
     pub(crate) settings: Option<SettingsUpdate<'a>>,
     pub(crate) select_run: bool,
@@ -134,6 +137,15 @@ impl Store {
             }
             return self.append_logs(state, kinds, observe).map_err(CommitError::from);
         }
+        let compiled_at = options.compiled.as_ref().map(|compiled| {
+            kinds.iter().position(|event| match event {
+                EventKind::Created { graph, .. }
+                | EventKind::GraphRevised { graph: Some(graph), .. }
+                | EventKind::ManualGraphRevised { graph, .. }
+                | EventKind::DraftEdited { graph, .. } => compiled.graph() == graph,
+                _ => false,
+            }).ok_or("Compiled topology does not match the committed graph")
+        }).transpose()?;
         let mut entry = EntryCheck::from_state(state);
         for kind in &kinds {
             kind.validate_current_format()?;
@@ -292,15 +304,18 @@ impl Store {
             .connection
             .path()
             .and_then(|path| Path::new(path).parent());
-        for PendingChange {
+        for (index, PendingChange {
             event,
             output_bytes,
-        } in changes
+        }) in changes.into_iter().enumerate()
         {
             if let EventKind::Output { execution_id, text } = &event.kind {
                 metrics_changed |=
                     logs::apply_output(self, state, execution_id, text, output_bytes, &mut observe);
                 continue;
+            }
+            if let Some(compiled) = options.compiled.as_ref().filter(|_| compiled_at == Some(index)) {
+                state.stage_compiled(compiled.clone());
             }
             crate::model::apply_without_metrics(state, &event);
             observe(CommittedEvent::Projected {

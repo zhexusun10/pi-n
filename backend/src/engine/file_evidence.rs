@@ -92,6 +92,7 @@ pub(super) fn handle_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Actor;
     use crate::file_changes::{
         file_diff::{compute_transcript_file_diff, DiffLineKind},
         parse_jsonl_file_changes,
@@ -140,7 +141,7 @@ mod tests {
                 log.push_str(&format!("{echo}\n"));
             }
             fs::write(dir.path().join("late.txt"), "unrelated later edit\n").unwrap();
-            let summary = parse_jsonl_file_changes(&log, "task", "exec", root, root, false);
+            let summary = parse_jsonl_file_changes(&log, Some(&Actor::Task("task".into())), "exec", root, root, false);
             assert_eq!((summary.total_files, summary.total_additions), (1, 1), "{log}");
             let diff = compute_transcript_file_diff(&log, "late.txt", root, root, false, 100).unwrap();
             assert!(diff.lines.iter().any(|line| line.kind == DiffLineKind::Added && line.text == "OK"));
@@ -193,7 +194,7 @@ mod tests {
         assert_eq!(end[FIELD].get("shared.txt"), Some(&Value::Null));
         let log = format!("{}\n{}", json!({"type":"tool_execution_start","toolCallId":"job",
             "toolName":"bash","args":args}), end);
-        let rows = parse_jsonl_file_changes(&log, "task", "exec", root.to_str().unwrap(), root.to_str().unwrap(), false);
+        let rows = parse_jsonl_file_changes(&log, Some(&Actor::Task("task".into())), "exec", root.to_str().unwrap(), root.to_str().unwrap(), false);
         assert!(rows.files.iter().all(|item| item.path != "shared.txt"));
         assert_eq!(end[INCOMPLETE], true);
     }
@@ -206,7 +207,7 @@ mod tests {
             r#"{"type":"tool_execution_end","toolName":"write","toolCallId":"script/1","parentToolCallId":"script","args":{"path":"notes","content":"ok"}}"#, "\n",
             r#"{"type":"tool_execution_end","toolName":"codemode","toolCallId":"script","isError":true,"piNFileCoverageIncomplete":true}"#,
         );
-        let summary = parse_jsonl_file_changes(log, "task", "exec", "/repo", "/repo", false);
+        let summary = parse_jsonl_file_changes(log, Some(&Actor::Task("task".into())), "exec", "/repo", "/repo", false);
         assert_eq!(summary.total_files, 1);
         assert!(summary.incomplete);
     }
@@ -348,7 +349,7 @@ mod tests {
         }
         fs::write(&file, "later user edit\n").unwrap();
         let root = root_path.to_str().unwrap();
-        let summary = parse_jsonl_file_changes(&transcript, "task", "exec", root, root, false);
+        let summary = parse_jsonl_file_changes(&transcript, Some(&Actor::Task("task".into())), "exec", root, root, false);
         assert_eq!(
             (
                 summary.total_files,
@@ -394,7 +395,7 @@ mod tests {
             let mut end = json!({"type":"tool_execution_end","toolName":"write","toolCallId":id});
             bridge.insert_result(&mut end);
             writeln!(log, "{end}").unwrap();
-            let rows = parse_jsonl_file_changes(&log, "node", "exec", root, root, false);
+            let rows = parse_jsonl_file_changes(&log, Some(&Actor::Task("node".into())), "exec", root, root, false);
             assert!(!rows.incomplete);
             assert_eq!(
                 (rows.total_files, rows.total_additions),
@@ -434,7 +435,7 @@ mod tests {
             let mut end = json!({"type":"tool_execution_end","toolName":tool,"toolCallId":id});
             bridge.insert_result(&mut end);
             writeln!(log, "{end}").unwrap();
-            let rows = parse_jsonl_file_changes(&log, "node", "exec", root, root, false);
+            let rows = parse_jsonl_file_changes(&log, Some(&Actor::Task("node".into())), "exec", root, root, false);
             assert_eq!(rows.incomplete, id == "script");
             assert_eq!(rows.total_files, usize::from(id == "create"));
         }
@@ -460,7 +461,7 @@ mod tests {
             bridge.evidence.finish(dir.path(), "call");
             let mut end = json!({"type":"tool_execution_end", "toolName":"bash", "toolCallId":"call"});
             bridge.insert_result(&mut end);
-            let rows = parse_jsonl_file_changes(&end.to_string(), "node", "exec", root, root, false);
+            let rows = parse_jsonl_file_changes(&end.to_string(), Some(&Actor::Task("node".into())), "exec", root, root, false);
             assert_eq!(rows.incomplete, partial, "{command}");
             if command.starts_with("rm") {
                 assert_eq!(rows.files.len(), 1);
@@ -491,7 +492,7 @@ mod tests {
         let mut end = json!({"type":"tool_execution_end", "toolName":"bash", "toolCallId":"call"});
         bridge.insert_result(&mut end);
         let log = format!("{start}\n{end}\n");
-        let rows = parse_jsonl_file_changes(&log, "node", "exec", root_text, root_text, false);
+        let rows = parse_jsonl_file_changes(&log, Some(&Actor::Task("node".into())), "exec", root_text, root_text, false);
         let files: Vec<_> = rows.files.iter().map(|item| (item.path.as_str(), item.status.as_str())).collect();
         assert_eq!(files, [("generated/old.txt", "deleted"), ("old.log", "deleted")]);
         assert!(rows.incomplete);
@@ -520,7 +521,7 @@ mod tests {
             evidence.finish(&root, "rm");
             let mut end = json!({"type":"tool_execution_end", "toolName":"bash", "toolCallId":"rm"});
             end[FIELD] = evidence.take("rm").unwrap_or_default();
-            let summary = parse_jsonl_file_changes(&end.to_string(), "node", "exec", work, work, false);
+            let summary = parse_jsonl_file_changes(&end.to_string(), Some(&Actor::Task("node".into())), "exec", work, work, false);
             let files: Vec<_> = summary.files.iter().map(|item| (item.path.as_str(), item.status.as_str())).collect();
             assert_eq!(files, [("old.log", "deleted")], "{scope}");
         }
@@ -563,7 +564,7 @@ mod tests {
             let mut end = json!({"type":"tool_execution_end", "toolName":"bash", "toolCallId":"call"});
             bridge.insert_result(&mut end);
             let root = dir.path().to_str().unwrap();
-            let rows = parse_jsonl_file_changes(&end.to_string(), "node", "exec", root, root, false);
+            let rows = parse_jsonl_file_changes(&end.to_string(), Some(&Actor::Task("node".into())), "exec", root, root, false);
             let paths: Vec<_> = rows.files.iter().map(|item| item.path.as_str()).collect();
             assert_eq!(paths, [expected], "{command}");
             assert!(rows.incomplete);
@@ -598,7 +599,7 @@ mod tests {
             let mut end = json!({"type":"tool_execution_end", "toolName":"bash", "toolCallId":"call"});
             bridge.insert_result(&mut end);
             let root = dir.path().to_str().unwrap();
-            let summary = parse_jsonl_file_changes(&end.to_string(), "node", "exec", root, root, false);
+            let summary = parse_jsonl_file_changes(&end.to_string(), Some(&Actor::Task("node".into())), "exec", root, root, false);
             let paths: Vec<_> = summary.files.iter().map(|file| file.path.as_str()).collect();
             assert_eq!(paths, expected, "{command}");
             if !command.contains(';') {
@@ -665,7 +666,7 @@ mod tests {
                 bridge.insert_result(&mut end);
                 writeln!(log, "{end}").unwrap();
             }
-            let summary = parse_jsonl_file_changes(&log, "node", "exec", root, root, false);
+            let summary = parse_jsonl_file_changes(&log, Some(&Actor::Task("node".into())), "exec", root, root, false);
             let expected: &[&str] = if middle_failed {
                 &["first", "last"]
             } else {
@@ -704,7 +705,7 @@ mod tests {
         }
         fs::write(root.join("notes.txt"), "later edit\n").unwrap();
         let root = root.to_str().unwrap();
-        let summary = parse_jsonl_file_changes(&log, "task", "exec", root, root, false);
+        let summary = parse_jsonl_file_changes(&log, Some(&Actor::Task("task".into())), "exec", root, root, false);
         assert_eq!((summary.total_files, summary.total_additions), (1, 2));
         let diff = compute_transcript_file_diff(&log, "notes.txt", root, root, false, 100).unwrap();
         let added: Vec<_> = diff.lines.iter().filter(|line| line.kind == DiffLineKind::Added)
@@ -737,7 +738,7 @@ mod tests {
         let transcript = format!("{start}\n{end}\n");
         let root = root.path().to_str().unwrap();
         assert!(
-            parse_jsonl_file_changes(&transcript, "task", "exec", root, root, false).is_empty()
+            parse_jsonl_file_changes(&transcript, Some(&Actor::Task("task".into())), "exec", root, root, false).is_empty()
         );
         assert!(
             compute_transcript_file_diff(&transcript, "notes.txt", root, root, false, 100)

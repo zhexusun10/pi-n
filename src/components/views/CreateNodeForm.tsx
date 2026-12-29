@@ -1,52 +1,21 @@
-import React, { useId, useMemo, useState } from "react";
+import React, { useId, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, ArrowLeft, Check } from "lucide-react";
-import { t } from "../../i18n";
-import type { ManualNodeConfirmation, ManualNodeRequest, Snapshot } from "../../types";
+import { localizeError, t } from "../../i18n";
+import type { ManualNodePreview } from "../../services/apiContract.generated";
+import type { ManualNodeRequest, Snapshot } from "../../types";
 import type { ConfirmModalState } from "../modals/ConfirmModal";
 import { edgeScrollbarProps } from "../ui/edgeScrollbar";
 
 type Field = "id" | "task" | "from" | "to";
 
-function dependencyDescendants(edges: Snapshot["graph"]["edges"], target: string): Set<string> {
-  const names = new Set([target]);
-  const queue = [target];
-  for (let i = 0; i < queue.length; i++) {
-    for (const edge of edges) {
-      if (!edge.feedback && edge.from === queue[i] && !names.has(edge.to)) {
-        names.add(edge.to);
-        queue.push(edge.to);
-      }
-    }
-  }
-  return names;
-}
-
-/** Completed results a new outgoing edge can invalidate now or via feedback. */
-export function completedDownstream(state: Snapshot, target: string): ManualNodeConfirmation[] {
-  if (!target) return [];
-  const affected = dependencyDescendants(state.graph.edges, target);
-  const retired = new Set(state.supersededExecutionIds);
-  const latest = new Map<string, string>();
-  for (const attempt of state.executions) {
-    if (attempt.status === "completed" && affected.has(attempt.node) && !retired.has(attempt.id)) {
-      latest.set(attempt.node, attempt.id);
-    }
-  }
-  return [...affected].flatMap(name => {
-    const node = state.nodes[name];
-    if (node?.status !== "completed") return [];
-    const executionId = latest.get(name);
-    return executionId ? [{ id: name, revision: node.revision, head: node.head, executionId }] : [];
-  });
-}
-
-export function CreateNodeForm({ state, feedbackEnabled = !!state.config && "feedbackEnabled" in state.config && !!state.config.feedbackEnabled, busy, manual, saving = false, onCancel, onSave, onRequestConfirmation }: {
+export function CreateNodeForm({ state, feedbackEnabled = !!state.config && "feedbackEnabled" in state.config && !!state.config.feedbackEnabled, busy, manual, saving = false, onCancel, onPreview, onSave, onRequestConfirmation }: {
   state: Snapshot;
   feedbackEnabled?: boolean;
   busy: boolean;
   manual: { allowed: boolean; reason?: string };
   saving?: boolean;
   onCancel: () => void;
+  onPreview: (request: ManualNodeRequest, signal: AbortSignal) => Promise<ManualNodePreview | undefined>;
   onSave: (request: ManualNodeRequest) => Promise<boolean>;
   onRequestConfirmation: (config: ConfirmModalState) => void;
 }) {
@@ -56,8 +25,18 @@ export function CreateNodeForm({ state, feedbackEnabled = !!state.config && "fee
   const [to, setTo] = useState("");
   const [feedbackSelected, setFeedback] = useState(false);
   const feedback = feedbackEnabled && feedbackSelected;
-  const feedbackDescendants = useMemo(() => feedback && to ? dependencyDescendants(state.graph.edges, to) : null,
-    [state.graph.edges, feedback, to]);
+  const preview = useRef<AbortController | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [invalidFeedback, setInvalidFeedback] = useState(false);
+  const [previewError, setPreviewError] = useState("");
+  // A dismissed form, an edit or a newer observation cannot inherit an older
+  // confirmation dialog, even if it belongs to the same Run.
+  useLayoutEffect(() => {
+    setInvalidFeedback(false);
+    setPreviewError("");
+    setChecking(false);
+    return () => { preview.current?.abort(); preview.current = null; };
+  }, [state.runId, state.eventCursor, manual.allowed, id, task, from, to, feedback]);
   const prefix = useId();
   const [touched, setTouched] = useState<Partial<Record<Field, boolean>>>({});
   const cleanId = id.trim();
@@ -71,7 +50,7 @@ export function CreateNodeForm({ state, feedbackEnabled = !!state.config && "fee
   else if (!feedback && from && from === to) errors.to = feedbackEnabled
     ? t("前驱和目标不能是同一个节点；如需让新节点反馈给该节点，请将 feedback 设为 true。")
     : t("前驱和目标不能是同一个节点。");
-  else if (feedbackDescendants && !feedbackDescendants.has(from)) {
+  else if (invalidFeedback) {
     errors[from ? 'to' : 'from'] = t("反馈目标必须是前驱节点或其依赖祖先。");
   }
   const invalid = (field: Field) => Boolean(touched[field] && errors[field] && !saving);
@@ -83,21 +62,47 @@ export function CreateNodeForm({ state, feedbackEnabled = !!state.config && "fee
   const hint = (field: Field) => invalid(field) &&
     <p id={`${prefix}-${field}`} className="create-node-error" role="alert">{errors[field]}</p>;
 
-  const submit = (event: React.FormEvent<HTMLFormElement>) => {
+  const submit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (busy || saving || !manual.allowed) return;
+    if (busy || saving || checking || !manual.allowed) return;
     const first = Object.keys(errors)[0];
     if (first) {
       setTouched({ id: true, task: true, from: true, to: true });
       (event.currentTarget.elements.namedItem(first) as HTMLElement | null)?.focus();
       return;
     }
-    const completed = completedDownstream(state, to);
     const request: ManualNodeRequest = {
       node: { id: cleanId, task: task.trim() }, from: from || null, to: to || null,
-      feedback, confirmedCompleted: completed,
+      feedback, confirmedCompleted: [],
     };
-    const save = () => { void onSave(request); };
+    preview.current?.abort();
+    preview.current = new AbortController();
+    const { signal } = preview.current;
+    setChecking(true);
+    setPreviewError("");
+    let result: ManualNodePreview | undefined;
+    try {
+      result = await onPreview(request, signal);
+    } catch (error) {
+      if (!signal.aborted) setPreviewError(localizeError(error));
+      return;
+    } finally {
+      if (!signal.aborted) setChecking(false);
+    }
+    if (signal.aborted) return;
+    if (!result) {
+      setPreviewError(t("操作资格已过期，请刷新后重试。"));
+      return;
+    }
+    if (result.invalidFeedback) {
+      setInvalidFeedback(true);
+      setTouched({ from: true, to: true });
+      return;
+    }
+    const completed = result.completed;
+    const save = () => {
+      if (!signal.aborted) void onSave({ ...request, confirmedCompleted: completed });
+    };
     if (completed.length) {
       onRequestConfirmation({
         title: t("确认影响已完成的节点？"),
@@ -156,9 +161,10 @@ export function CreateNodeForm({ state, feedbackEnabled = !!state.config && "fee
       </div>}
       {from && to && !feedback && state.graph.edges.some(edge => !edge.feedback && edge.from === from && edge.to === to) &&
         <p className="create-node-hint">{t("保存后，新节点将插入这两个节点之间，替换原有的直接依赖边。")}</p>}
+      {previewError && <p className="create-node-error" role="alert">{previewError}</p>}
       <div className="create-node-actions">
         <button type="button" className="create-node-cancel-btn" disabled={busy} onClick={onCancel}>{t("取消")}</button>
-        <button type="submit" className="primary save-config-btn" disabled={busy || !manual.allowed} title={manual.reason}><Check size={14} />{t("保存")}</button>
+        <button type="submit" className="primary save-config-btn" disabled={busy || checking || !manual.allowed} title={manual.reason}><Check size={14} />{t("保存")}</button>
       </div>
     </form>
   </div>;

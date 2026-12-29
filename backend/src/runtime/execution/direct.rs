@@ -88,7 +88,7 @@ mod tests {
         assert_eq!(runtime.state.phase, RunPhase::Completed);
         let replay = runtime.store.load(&runtime.state.run_id).unwrap();
         assert_eq!(replay.executions.len(), 1);
-        assert!(replay.graph.nodes.is_empty() && replay.plan.is_none() && replay.config.is_none());
+        assert!(replay.mode.compile_view().graph.nodes.is_empty() && replay.mode.compile_view().plan.is_none() && replay.mode.compile_view().config.is_none());
         assert!(replay.events.iter().all(|e| !e.kind.compile_only()));
     }
 }

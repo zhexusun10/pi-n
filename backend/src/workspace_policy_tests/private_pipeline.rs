@@ -153,7 +153,7 @@ fn adaptive_seven_independent_chains_skip_intermediate_delivery() {
             finish_file(&mut runtime, &parent);
             let mut jobs = runtime.jobs().unwrap();
             assert!(
-                runtime.state.publication.is_none(),
+                runtime.state.mode.compile_view().publication.is_none(),
                 "published after {} with {} children running",
                 parent.execution.node,
                 pending.len()
@@ -186,7 +186,7 @@ fn adaptive_seven_independent_chains_skip_intermediate_delivery() {
         deliver_batch(&mut runtime);
         assert!(runtime.jobs().unwrap().is_empty());
         assert_eq!(runtime.state.phase, "completed");
-        for node in &runtime.state.graph.nodes {
+        for node in &runtime.state.mode.compile_view().graph.nodes {
             assert!(source.join(format!("{}.txt", node.id)).is_file());
         }
     }
@@ -333,7 +333,7 @@ fn ancestor_followup_does_not_publish_stale_grandchild() {
             "a attempt 2"
         );
     }
-    assert!(runtime.state.batch_handoff.is_none());
+    assert!(runtime.state.mode.compile_view().batch_handoff.is_none());
 }
 
 #[test]
@@ -421,7 +421,7 @@ fn obsolete_worker_cannot_restore_a_result_or_send_feedback() {
         assert!(!source.join("a.txt").exists());
         let replay = runtime.store.load(&runtime.state.run_id).unwrap();
         for state in [&runtime.state, &replay] {
-            assert!(state.feedback.pending.is_empty());
+            assert!(state.mode.compile_view().feedback.pending.is_empty());
             assert!(state
                 .superseded_execution_ids
                 .contains(&review.execution.id));
@@ -435,7 +435,7 @@ fn obsolete_worker_cannot_restore_a_result_or_send_feedback() {
         }
         // Once the obsolete worker has drained a real revision can discard
         // the edit anchor too. A duplicate terminal must not restore either.
-        let mut revised = runtime.state.graph.clone();
+        let mut revised = runtime.state.mode.compile_view().graph.clone();
         revised.nodes[1].task = "new review".into();
         runtime.revise_graph(revised, PlanningSummary::default()).unwrap();
         assert!(runtime.state.nodes["review"].head.is_none());
@@ -443,7 +443,7 @@ fn obsolete_worker_cannot_restore_a_result_or_send_feedback() {
         runtime.finish(&review.execution, Ok(("obsolete".into(), "fix it\n<FEEDBACK>".into()))).unwrap();
         assert_eq!(runtime.state.events.len(), count);
         let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-        assert!(replay.feedback.pending.is_empty());
+        assert!(replay.mode.compile_view().feedback.pending.is_empty());
         assert!(replay.nodes["review"].head.is_none());
     }
 }
@@ -475,16 +475,16 @@ fn unrelated_edit_does_not_bypass_feedback_barrier() {
     prepare_private(&mut runtime, review);
     finish_private(&mut runtime, review, "verdict.txt", "fix a\n<FEEDBACK>");
     assert!(runtime.jobs().unwrap().is_empty());
-    let mut edited = runtime.state.graph.clone();
+    let mut edited = runtime.state.mode.compile_view().graph.clone();
     edited.nodes.last_mut().unwrap().task = "unrelated change".into();
     runtime.revise_graph(edited, PlanningSummary::default()).unwrap();
     let checkpoint = crate::snapshot_view::checkpoint_projection(&runtime.state);
     let restored: Snapshot = serde_json::from_value(checkpoint).unwrap();
     runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
     for state in [&restored, &runtime.state] {
-        assert_eq!(state.graph, runtime.state.graph);
-        assert_eq!(state.feedback.pending.len(), 1);
-        assert_eq!(state.feedback.pending[0].execution_id, review.execution.id);
+        assert_eq!(state.mode.compile_view().graph, runtime.state.mode.compile_view().graph);
+        assert_eq!(state.mode.compile_view().feedback.pending.len(), 1);
+        assert_eq!(state.mode.compile_view().feedback.pending[0].execution_id, review.execution.id);
         assert_eq!(state.nodes["child"].status, "running");
         assert_eq!(state.nodes["a"].status, "completed");
     }
@@ -495,7 +495,7 @@ fn unrelated_edit_does_not_bypass_feedback_barrier() {
     let path = Path::new(&repair.execution.worktree);
     assert!(path.join("verdict.txt").is_file() && !path.join("stale-child.txt").exists());
     assert_eq!(runtime.state.nodes["child"].status, "dirty");
-    assert!(!source.join("stale-child.txt").exists() && runtime.state.publication.is_none());
+    assert!(!source.join("stale-child.txt").exists() && runtime.state.mode.compile_view().publication.is_none());
 }
 
 #[test]
@@ -523,7 +523,7 @@ fn reworked_pipeline_join_does_not_leak_into_sibling_branch() {
     let a_head = runtime.state.nodes["a"].head.clone();
     let join = prepare_only(&mut runtime, "join");
     finish_file(&mut runtime, &join);
-    let mut edited = runtime.state.graph.clone();
+    let mut edited = runtime.state.mode.compile_view().graph.clone();
     edited
         .nodes
         .iter_mut()

@@ -98,7 +98,7 @@ fn start_rpc(
             if line.contains("expire") {
                 // The reader must acquire the Run before acknowledging get_commands.
                 let mut runtime = service.runtime.lock().unwrap();
-                let mut planning = runtime.state.planning.clone().unwrap();
+                let mut planning = runtime.state.mode.compile_view().planning.clone().unwrap();
                 planning.status = Some("failed".into());
                 runtime.emit(EventKind::PlanningFailed { planning }).unwrap();
             } else {
@@ -125,7 +125,10 @@ fn rejected(service: &Arc<Service>, body: Value, expected: u16) {
 fn literal_merger_and_merger_commands_have_distinct_live_owners_and_dialogs() {
     let (_temp, service, previous, _) = recovery_fixture("merger", false);
     let node = Execution { id: Uuid::new_v4().to_string(), attempt: previous.attempt + 1, ..previous.clone() };
-    let merger = Execution { id: Uuid::new_v4().to_string(), ..node.clone() };
+    let merger = Execution {
+        id: Uuid::new_v4().to_string(), merger_target: Some(crate::model::MergerTarget::Publication),
+        ..node.clone()
+    };
     let (run, queued) = {
         let mut runtime = service.runtime.lock().unwrap();
         runtime.emit_outputs(vec![

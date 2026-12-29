@@ -83,6 +83,7 @@ fn publication_is_durable_before_completed_and_merger_does_not_mutate_a_node_nam
     let id = runtime.state.run_id.clone();
     assert_eq!(runtime.store.load(&id).unwrap().phase, RunPhase::Publishing);
     let execution = Execution {
+        merger_target: Some(pi_n::model::MergerTarget::Publication),
         id: "merger-execution".into(),
         node: "merger".into(),
         revision: 1,
@@ -112,22 +113,22 @@ fn publication_is_durable_before_completed_and_merger_does_not_mutate_a_node_nam
         })
         .unwrap();
     assert_eq!(runtime.state.phase, RunPhase::Merging);
-    assert_eq!(runtime.state.nodes["merger"].status, "completed");
+    assert_eq!(runtime.state.nodes["merger"].status.as_str(), "completed");
     assert_eq!(runtime.state.executions.len(), 2);
-    assert_eq!(runtime.state.mergers[0].output, "live output");
+    assert_eq!(runtime.state.mode.compile_view().mergers[0].output, "live output");
     drop(runtime);
 
     // Restart never reports success or automatically re-enters the old session.
     let mut runtime = Runtime::open(&root).unwrap();
     assert_eq!(runtime.state.phase, RunPhase::Merging);
-    assert_eq!(runtime.state.mergers[0].status, "running");
+    assert_eq!(runtime.state.mode.compile_view().mergers[0].status, "running");
     runtime.recover_on_startup().unwrap();
     assert_eq!(runtime.state.phase, RunPhase::PublicationFailed);
-    assert_eq!(runtime.state.mergers[0].status, "failed");
+    assert_eq!(runtime.state.mode.compile_view().mergers[0].status, "failed");
     assert!(!runtime.active());
     assert!(runtime
         .state
-        .publication
+        .mode.compile_view().publication
         .as_ref()
         .unwrap()
         .error
@@ -135,10 +136,10 @@ fn publication_is_durable_before_completed_and_merger_does_not_mutate_a_node_nam
         .unwrap()
         .contains("interrupted"));
     assert!(runtime.pause(false).is_err());
-    let original_heads = runtime.state.publication.as_ref().unwrap().heads.clone();
+    let original_heads = runtime.state.mode.compile_view().publication.as_ref().unwrap().heads.clone();
     runtime.retry_publication().unwrap();
     assert_eq!(
-        runtime.state.publication.as_ref().unwrap().heads,
+        runtime.state.mode.compile_view().publication.as_ref().unwrap().heads,
         original_heads
     );
     assert_eq!(runtime.state.phase, RunPhase::Publishing);
@@ -149,7 +150,7 @@ fn publication_is_durable_before_completed_and_merger_does_not_mutate_a_node_nam
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, RunPhase::Completed);
     assert_eq!(
-        runtime.state.publication.as_ref().unwrap().head.as_ref(),
+        runtime.state.mode.compile_view().publication.as_ref().unwrap().head.as_ref(),
         Some(&head)
     );
     assert_eq!(runtime.store.load(&id).unwrap().phase, RunPhase::Completed);
@@ -184,7 +185,7 @@ fn load_run_recovers_publication_and_serial_has_no_publication_step() {
         .unwrap();
     runtime.jobs().unwrap();
     assert_eq!(runtime.state.phase, RunPhase::Completed);
-    assert!(runtime.state.publication.is_none());
+    assert!(runtime.state.mode.compile_view().publication.is_none());
     runtime
         .emit(EventKind::PublicationStarted {
             repository: source.to_string_lossy().into(),
@@ -196,10 +197,10 @@ fn load_run_recovers_publication_and_serial_has_no_publication_step() {
     *runtime.unbound_state_mut().unwrap() = Snapshot::default();
     runtime.load_run(&run).unwrap();
     assert_eq!(runtime.state.phase, RunPhase::PublicationFailed);
-    let error = runtime.state.publication.as_ref().unwrap().error.as_deref().unwrap();
+    let error = runtime.state.mode.compile_view().publication.as_ref().unwrap().error.as_deref().unwrap();
     assert!(error.contains("unknown") && error.contains("verify"), "{error}");
     let stored = runtime.store.load(&run).unwrap();
-    assert!(stored.published.head.is_none());
+    assert!(stored.mode.compile_view().published.head.is_none());
     drop(runtime);
     let mut reopened = Runtime::open(&temp.path().join("runtime")).unwrap();
     assert_eq!(reopened.state.events.len(), stored.events.len());

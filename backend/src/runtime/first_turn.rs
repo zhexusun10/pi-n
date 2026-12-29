@@ -117,7 +117,7 @@ impl Runtime {
         }
         let requirement = self.require_live(node, claim)?;
         if matches!(claim, OpeningClaim::Home(WorkbenchInput::Prepared)) && self.state.nodes.get(node)
-            .is_some_and(|node| !node.pending_messages.is_empty() || node.edit_execution_id.is_some())
+            .is_some_and(|node| !node.pending_messages.is_empty() || node.turn.edit_execution_id().is_some())
         {
             return Err(LaunchDenied::Run("Cannot replace a prepared Pi input with a different message"));
         }

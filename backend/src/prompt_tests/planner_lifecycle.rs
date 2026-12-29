@@ -45,7 +45,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
                     line: &mut |_| {
                         if inject_summary_failure {
                             let runtime = service.runtime.lock().unwrap();
-                            let id = runtime.state.planning_id.as_ref().unwrap();
+                            let id = runtime.state.mode.compile_view().planning_id.as_ref().unwrap();
                             fs::create_dir_all(
                                 runtime
                                     .root
@@ -63,7 +63,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     };
     let draft = plan(config.clone(), None);
     assert_eq!(draft.phase, "awaiting_approval");
-    assert_eq!(draft.graph.nodes[0].isolated_workspace, Some(false));
+    assert_eq!(draft.mode.compile_view().graph.nodes[0].isolated_workspace, Some(false));
     assert!(!draft.approved());
     assert!(!service.driving.load(Ordering::SeqCst));
     let mut enabled = config;
@@ -71,8 +71,8 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     let approved = plan(enabled, Some(draft.run_id.clone()));
     assert!(approved.approved());
     assert_eq!(approved.run_id, draft.run_id);
-    assert!(temp.path().join("runtime/planning").join(approved.planning_id.as_ref().unwrap()).join("summary.pending").is_dir());
-    assert_eq!(approved.planning.as_ref().unwrap().status.as_deref(), Some("success"));
+    assert!(temp.path().join("runtime/planning").join(approved.mode.compile_view().planning_id.as_ref().unwrap()).join("summary.pending").is_dir());
+    assert_eq!(approved.mode.compile_view().planning.as_ref().unwrap().status.as_deref(), Some("success"));
     let replay = service
         .runtime
         .lock()
@@ -169,9 +169,9 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
             e.kind,
             EventKind::Approved { .. } | EventKind::Started { .. }
         )));
-        let planning_id = snapshot.planning_id.clone();
-        let planning = snapshot.planning.clone();
-        let mut edited = snapshot.graph.clone();
+        let planning_id = snapshot.mode.compile_view().planning_id.clone();
+        let planning = snapshot.mode.compile_view().planning.clone();
+        let mut edited = snapshot.mode.compile_view().graph.clone();
         edited.nodes[0].task = "manually edited prompt".into();
         let edited_snapshot = save_graph(
             None,
@@ -182,11 +182,11 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
         )
         .unwrap();
         assert_eq!(edited_snapshot.run_id, run_id);
-        assert_eq!(edited_snapshot.planning_id, planning_id);
-        assert_eq!(edited_snapshot.planning, planning);
+        assert_eq!(edited_snapshot.mode.compile_view().planning_id, planning_id);
+        assert_eq!(edited_snapshot.mode.compile_view().planning, planning);
         let edited_replay = service.runtime.lock().unwrap().store.load(&run_id).unwrap();
-        assert_eq!(edited_replay.graph, edited);
-        assert_eq!(edited_replay.planning_id, planning_id);
+        assert_eq!(edited_replay.mode.compile_view().graph, edited);
+        assert_eq!(edited_replay.mode.compile_view().planning_id, planning_id);
     }
     service.runtime.lock().unwrap().approve().unwrap();
     assert!(service.runtime.lock().unwrap().state.approved());
@@ -230,8 +230,8 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
     };
     let initial = save_graph(Some("Opening".into()), graph.clone(), config.clone(), None, &service).unwrap();
     assert_eq!(initial.plan_type(), Some("graph"));
-    assert_eq!(initial.graph.nodes[0].isolated_workspace, Some(false));
-    let graph = initial.graph.clone();
+    assert_eq!(initial.mode.compile_view().graph.nodes[0].isolated_workspace, Some(false));
+    let graph = initial.mode.compile_view().graph.clone();
     let run_id = initial.run_id.clone();
     let reject = |snapshot: &Snapshot| {
         let seen = snapshot.event_cursor();
@@ -241,7 +241,7 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         drop(runtime);
         // Only an editor opened after the rejection may restore the draft.
         let stale = save_graph(
-            None, snapshot.graph.clone(), config.clone(), Some((run_id.clone(), seen)), &service,
+            None, snapshot.mode.compile_view().graph.clone(), config.clone(), Some((run_id.clone(), seen)), &service,
         ).unwrap_err();
         assert_eq!(stale.code, ErrorCode::Conflict);
         assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), reopened);
@@ -261,7 +261,7 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         )
         .unwrap();
         assert_eq!(snapshot.run_id, run_id);
-        assert_eq!(snapshot.graph, edited);
+        assert_eq!(snapshot.mode.compile_view().graph, edited);
         assert_eq!(snapshot.plan_type(), Some("graph"));
         assert_eq!(snapshot.phase, "awaiting_approval");
         assert!(!snapshot.approved());
@@ -269,7 +269,7 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
         let runtime = service.runtime.lock().unwrap();
         let replay = runtime.store.load(&run_id).unwrap();
         assert_eq!(replay.original_goal, "Opening");
-        assert_eq!(replay.graph, edited);
+        assert_eq!(replay.mode.compile_view().graph, edited);
         assert_eq!(replay.phase, "awaiting_approval");
         assert_eq!(replay.plan_type(), Some("graph"));
         assert_eq!(runtime.store.runs().unwrap().len(), 1);
@@ -293,7 +293,7 @@ fn manual_graph_edits_after_reject_create_approvable_graph_drafts() {
     assert_eq!(restored.run_id, run_id);
     let sequence = restored.event_cursor();
     service.runtime.lock().unwrap().approve().unwrap();
-    assert!(save_graph(None, restored.graph, config, Some((run_id.clone(), sequence)), &service).is_err());
+    assert!(save_graph(None, restored.mode.compile_view().graph.clone(), config, Some((run_id.clone(), sequence)), &service).is_err());
     assert_eq!(
         service.runtime.lock().unwrap().store.runs().unwrap().len(),
         1
@@ -358,7 +358,7 @@ esac
     assert_eq!(PathBuf::from(cwd).canonicalize().unwrap(), canonical);
     let attempt = root
         .join("planning")
-        .join(snapshot.planning_id.as_ref().unwrap());
+        .join(snapshot.mode.compile_view().planning_id.as_ref().unwrap());
     assert!(root
         .join("planner-sessions")
         .join(&snapshot.run_id)
@@ -424,8 +424,8 @@ fn planner_failure_persists_history_without_compiling_or_approving_a_run() {
     assert_ne!(runtime.state.run_id, before);
     assert_eq!(runtime.state.phase, "planning_failed");
     assert!(runtime.store.contains_run(&runtime.state.run_id).unwrap());
-    assert!(runtime.state.plan.is_none());
-    assert!(runtime.state.graph.nodes.is_empty());
+    assert!(runtime.state.mode.compile_view().plan.is_none());
+    assert!(runtime.state.mode.compile_view().graph.nodes.is_empty());
     assert!(runtime.state.executions.is_empty());
     assert!(!runtime.state.approved());
     assert!(!service.planning.load(Ordering::SeqCst));
@@ -489,7 +489,7 @@ fn failed_planner_revision_keeps_graph_and_refreshes_source_for_later_nodes() {
         runtime.approve().unwrap();
         runtime.pause(true).unwrap(); // Keep the driver out of this snapshot assertion.
         let run_id = runtime.state.run_id.clone();
-        let approval = runtime.state.base.clone();
+        let approval = runtime.state.mode.compile_view().base.clone();
         let service = Arc::new(Service {
             runtime: Mutex::new(runtime),
             driving: AtomicBool::new(false),
@@ -502,8 +502,8 @@ fn failed_planner_revision_keeps_graph_and_refreshes_source_for_later_nodes() {
             .run(&service)
             .is_err());
         let mut runtime = service.runtime.lock().unwrap();
-        assert_eq!(runtime.state.graph, graph);
-        assert_eq!(runtime.state.base, approval);
+        assert_eq!(runtime.state.mode.compile_view().graph, graph);
+        assert_eq!(runtime.state.mode.compile_view().base, approval);
         // Before the first private dispatch, approval and Planner failure do
         // not collect either kind of source repository.
         let snapshotted = runtime

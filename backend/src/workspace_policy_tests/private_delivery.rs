@@ -19,7 +19,7 @@ fn planner_keeps_published_parent_visible_after_private_handoff_and_removal() {
     let parent = runtime.state.latest_attempt("a").unwrap();
     let first_head = parent.after.clone().unwrap();
     let slot = parent.worktree.clone();
-    assert!(runtime.state.published.heads.contains(&first_head));
+    assert!(runtime.state.mode.compile_view().published.heads.contains(&first_head));
     let expanded = private_graph(
         &["a", "b", "c", "d", "aa", "bb", "cc", "dd"],
         &[("a", "aa"), ("b", "bb"), ("c", "cc"), ("d", "dd")],
@@ -36,16 +36,16 @@ fn planner_keeps_published_parent_visible_after_private_handoff_and_removal() {
     let child_head = runtime.state.latest_attempt("aa").unwrap().after.clone().unwrap();
     assert_ne!(child_head, first_head);
     assert_eq!(workspace::git(Path::new(&slot), &["rev-parse", "HEAD"]).unwrap(), child_head);
-    assert!(!runtime.state.published.heads.contains(&child_head));
+    assert!(!runtime.state.mode.compile_view().published.heads.contains(&child_head));
     assert_eq!(runtime.state.nodes["a"].head.as_ref(), Some(&first_head));
-    let statuses = runtime.planner_node_statuses(&runtime.state.graph);
+    let statuses = runtime.planner_node_statuses(&runtime.state.mode.compile_view().graph);
     assert_eq!(statuses["a"], "completed");
     assert_eq!(statuses["aa"], "awaiting_integration");
     assert!(source.join("a.txt").is_file());
     assert!(!source.join("aa.txt").exists());
 
     // The unpublished child is removed; its head will never be delivered.
-    let mut revised = runtime.state.graph.clone();
+    let mut revised = runtime.state.mode.compile_view().graph.clone();
     revised.nodes.retain(|node| node.id != "aa");
     revised.edges.retain(|edge| edge.to != "aa");
     runtime.revise_graph(revised, PlanningSummary::default()).unwrap();
@@ -59,9 +59,9 @@ fn planner_keeps_published_parent_visible_after_private_handoff_and_removal() {
     assert!(runtime.jobs().unwrap().is_empty());
     let reopened = runtime.open_run(&runtime.state.run_id).unwrap();
     assert_eq!(reopened.state.phase, "completed");
-    assert_eq!(reopened.planner_node_statuses(&reopened.state.graph)["a"], "completed");
+    assert_eq!(reopened.planner_node_statuses(&reopened.state.mode.compile_view().graph)["a"], "completed");
     assert_eq!(reopened.state.nodes["a"].head, Some(first_head));
-    assert!(!reopened.state.published.heads.contains(&child_head));
+    assert!(!reopened.state.mode.compile_view().published.heads.contains(&child_head));
     assert_eq!(fs::read_to_string(source.join("a.txt")).unwrap(), "a attempt 1");
     assert!(!source.join("aa.txt").exists());
 }
@@ -96,15 +96,15 @@ fn live_planner_refills_only_its_private_batch_and_respects_draft_deletions() {
         planning_id: id.into(), status: Some("running".into()), ..Default::default()
     };
     runtime.emit(EventKind::PlannerWorkspaceSelected { planning: planner("edit") }).unwrap();
-    let mut draft = runtime.state.graph.clone();
+    let mut draft = runtime.state.mode.compile_view().graph.clone();
     draft.nodes.last_mut().unwrap().task = "changed child".into();
     runtime.emit(EventKind::PlannerPreviewProgress { graph: draft.clone() }).unwrap();
     assert_eq!(first[0].execution.node, "a");
     finish_private(&mut runtime, &first[0], "a.txt", "done");
     poll(&mut runtime);
-    assert_eq!(runtime.state.preview_graph.as_ref(), Some(&draft));
+    assert_eq!(runtime.state.mode.compile_view().preview_graph.as_ref(), Some(&draft));
     assert_eq!(runtime.state.nodes["e"].status, "waiting");
-    assert!(runtime.state.publication.is_none());
+    assert!(runtime.state.mode.compile_view().publication.is_none());
 
     // Only normal dispatch may refill the free slot, even for an unchanged peer.
     runtime.emit(EventKind::PlannerTurnAborted {
@@ -130,7 +130,7 @@ fn live_planner_refills_only_its_private_batch_and_respects_draft_deletions() {
     assert!(runtime.validate_published_nodes(&invalid).unwrap_err().contains("published"));
     runtime.emit(EventKind::PlannerPreviewProgress { graph: invalid }).unwrap();
     poll(&mut runtime);
-    assert!(runtime.state.publication.is_none());
+    assert!(runtime.state.mode.compile_view().publication.is_none());
     assert_eq!(runtime.state.phase, "running");
 
     // Only unaffected terminals can publish. Neither e nor the intermediate
@@ -180,7 +180,7 @@ fn live_planner_does_not_settle_a_failed_private_batch() {
     runtime.collect_jobs(DispatchMode::PublicationOnly, &[], &mut ready).unwrap();
     assert!(ready.is_empty());
     assert_eq!(runtime.state.phase, "running");
-    assert!(runtime.state.publication.is_none());
+    assert!(runtime.state.mode.compile_view().publication.is_none());
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "needs_attention");
 }
@@ -233,7 +233,7 @@ fn private_parent_handoff_requires_the_current_physical_owner() {
         assert_eq!(child.inherits_workspace(), !reassigned);
         assert_eq!(child.parent_heads, [runtime.state.nodes["a"].head.clone().unwrap()]);
         assert!(child.require_parent_heads);
-        assert!(runtime.state.publication.is_none());
+        assert!(runtime.state.mode.compile_view().publication.is_none());
         prepare_private(&mut runtime, &mut child);
         assert!(Path::new(&child.execution.worktree).join("a.txt").is_file());
         if reassigned {
@@ -263,7 +263,7 @@ fn private_topology_batch_refills_slots_and_delivers_all_peers_together_across_r
         );
         let mut first = runtime.jobs().unwrap();
         assert_eq!(first.len(), 4);
-        let members = runtime.state.plan.as_ref().unwrap().execution_batches[0].clone();
+        let members = runtime.state.mode.compile_view().plan.as_ref().unwrap().execution_batches[0].clone();
         assert!(crate::snapshot_view::snapshot_metadata(&runtime.state).unwrap().get("privateBatch").is_none());
         for job in &mut first {
             prepare_private(&mut runtime, job);
@@ -284,7 +284,7 @@ fn private_topology_batch_refills_slots_and_delivers_all_peers_together_across_r
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
             runtime.recover_on_startup().unwrap();
-            assert_eq!(runtime.state.plan.as_ref().unwrap().execution_batches[0], members);
+            assert_eq!(runtime.state.mode.compile_view().plan.as_ref().unwrap().execution_batches[0], members);
             runtime.resume_scheduling().unwrap();
         }
         fs::write(
@@ -301,7 +301,7 @@ fn private_topology_batch_refills_slots_and_delivers_all_peers_together_across_r
                 .collect::<Vec<_>>(),
             ["overflow1", "overflow2"]
         );
-        assert!(runtime.state.publication.is_none());
+        assert!(runtime.state.mode.compile_view().publication.is_none());
         assert_eq!(runtime.state.nodes["child"].status, if restart { "running" } else { "waiting" });
         for job in &mut next {
             assert!(!job.in_source());
@@ -324,7 +324,7 @@ fn private_topology_batch_refills_slots_and_delivers_all_peers_together_across_r
             );
         }
         if !restart {
-            assert!(runtime.state.publication.is_none());
+            assert!(runtime.state.mode.compile_view().publication.is_none());
             finish_private(&mut runtime, &first[2], "c.txt", "done");
             finish_private(&mut runtime, &first[3], "d.txt", "done");
         }
@@ -336,12 +336,12 @@ fn private_topology_batch_refills_slots_and_delivers_all_peers_together_across_r
         assert!(!Path::new(&child.execution.worktree).join("external.txt").exists());
         finish_private(&mut runtime, &child, "child.txt", "done");
         assert!(runtime.jobs().unwrap().is_empty());
-        assert_eq!(runtime.state.publication.as_ref().unwrap().heads.len(), 7);
+        assert_eq!(runtime.state.mode.compile_view().publication.as_ref().unwrap().heads.len(), 7);
         for name in &members {
             assert!(!source.join(format!("{name}.txt")).exists());
         }
         deliver_batch(&mut runtime);
-        assert!(runtime.state.batch_handoff.is_none());
+        assert!(runtime.state.mode.compile_view().batch_handoff.is_none());
         for name in &members {
             assert!(source.join(format!("{name}.txt")).is_file());
         }
@@ -390,12 +390,13 @@ fn independent_private_retry_does_not_wait_for_running_siblings() {
             );
         }
         let merger = Execution {
+            merger_target: Some(crate::model::MergerTarget::Node("b".into())),
             id: Uuid::new_v4().to_string(),
             node: "merge:b".into(),
             ..first[1].execution.clone()
         };
         let mut alias = runtime.state.clone();
-        alias.mergers.push(Execution {
+        alias.mode.compile_mut().mergers.push(Execution {
             worktree: original.worktree.clone(),
             ..merger.clone()
         });
@@ -428,7 +429,7 @@ fn independent_private_retry_does_not_wait_for_running_siblings() {
         );
         finish_private(&mut runtime, &retry, "a.txt", "done");
         assert!(runtime.jobs().unwrap().is_empty());
-        assert!(runtime.state.publication.is_none());
+        assert!(runtime.state.mode.compile_view().publication.is_none());
         assert!(!source.join("a.txt").exists() && !source.join("c.txt").exists());
         runtime
             .emit(EventKind::MergerFinished {
@@ -440,7 +441,7 @@ fn independent_private_retry_does_not_wait_for_running_siblings() {
             .unwrap();
         finish_private(&mut runtime, &first[1], "b.txt", "done");
         runtime.jobs().unwrap();
-        assert_eq!(runtime.state.publication.as_ref().unwrap().heads.len(), 4);
+        assert_eq!(runtime.state.mode.compile_view().publication.as_ref().unwrap().heads.len(), 4);
         deliver_batch(&mut runtime);
     }
 }
@@ -487,7 +488,7 @@ fn resolved_private_inputs_wait_for_task_success_before_batch_delivery_across_re
             }
         }
         assert!(runtime.jobs().unwrap().is_empty());
-        assert!(runtime.state.publication.is_none());
+        assert!(runtime.state.mode.compile_view().publication.is_none());
         let root = runtime.root.clone();
         drop(runtime);
         let mut runtime = Runtime::open(&root).unwrap();
@@ -516,7 +517,7 @@ fn resolved_private_inputs_wait_for_task_success_before_batch_delivery_across_re
         runtime.recover_on_startup().unwrap();
         runtime.resume_scheduling().unwrap();
         let mut retry = runtime.jobs().unwrap().remove(0);
-        assert!(runtime.state.publication.is_none() && runtime.state.batch_handoff.is_none());
+        assert!(runtime.state.mode.compile_view().publication.is_none() && runtime.state.mode.compile_view().batch_handoff.is_none());
         assert!(!source.join("resolved-input.txt").exists() && !source.join("b.txt").exists());
         let previous = runtime
             .state
@@ -543,7 +544,7 @@ fn resolved_private_inputs_wait_for_task_success_before_batch_delivery_across_re
         finish_private(&mut runtime, &retry, "a.txt", "done");
         assert!(runtime.jobs().unwrap().is_empty());
         assert_delivery(&runtime, &names, &["reader"]);
-        assert!(!runtime.state.publication.as_ref().unwrap().heads.contains(&resolved_head));
+        assert!(!runtime.state.mode.compile_view().publication.as_ref().unwrap().heads.contains(&resolved_head));
         deliver_batch(&mut runtime);
         finish_reader(&mut runtime);
         assert_eq!(
@@ -695,7 +696,7 @@ fn private_pipeline_defers_invalid_source_until_active_writers_drain() {
     fs::rename(&moved, &source).unwrap();
     assert_eq!(runtime.state.nodes["child"].status, "waiting");
     assert_eq!(runtime.state.phase, "running");
-    assert!(runtime.state.batch_handoff.is_none());
+    assert!(runtime.state.mode.compile_view().batch_handoff.is_none());
 }
 
 #[cfg(feature = "fixture")]
@@ -725,7 +726,7 @@ fn private_pipeline_keeps_unpublished_input_required_on_preparation_retry() {
     assert_ne!(review.execution.worktree, child.execution.worktree);
     prepare_private(&mut runtime, review);
     assert!(Path::new(&review.execution.worktree).join("fast.txt").is_file());
-    assert!(runtime.state.publication.is_none());
+    assert!(runtime.state.mode.compile_view().publication.is_none());
     // Simulate a missing shadow commit without damaging the real parent.
     child.parent_heads[0] = "f".repeat(40);
     let error = perform(
@@ -803,7 +804,7 @@ fn private_pipeline_forks_ready_children_and_joins_before_unrelated_writer_drain
     finish_private(&mut runtime, &join, "join.txt", "done");
     assert_eq!(runtime.state.nodes["fast"].head.as_ref(), Some(&head));
     assert_eq!(runtime.state.phase, "running");
-    assert!(runtime.state.batch_handoff.is_none());
+    assert!(runtime.state.mode.compile_view().batch_handoff.is_none());
     assert!(!source.join("fast.txt").exists() && !source.join("join.txt").exists());
     for job in &first[1..] {
         finish_private(
@@ -863,7 +864,7 @@ fn resumed_batch_retains_source_baseline_and_new_batches_refresh_it() {
     runtime = Runtime::open(&root).unwrap();
     runtime.recover_on_startup().unwrap();
     assert_eq!(runtime.latest_source_head(), head);
-    assert_eq!(runtime.state.isolated_workspaces, Some(true));
+    assert_eq!(runtime.state.mode.compile_view().isolated_workspaces, Some(true));
     assert!(runtime.state.paused, "restart retains the scheduling pause");
     runtime.resume_scheduling().unwrap();
     runtime.emit(current).unwrap();
@@ -902,8 +903,8 @@ fn batch_conflict_blocks_next_batch_until_publication_retry_resolves_it() {
     }
     assert!(runtime.jobs().unwrap().is_empty());
     assert_delivery(&runtime, &["a", "b", "c", "d"], &["join"]);
-    let publication = runtime.state.publication.clone().unwrap();
-    let planner_statuses = |runtime: &Runtime| runtime.planner_node_statuses(&runtime.state.graph);
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
+    let planner_statuses = |runtime: &Runtime| runtime.planner_node_statuses(&runtime.state.mode.compile_view().graph);
     assert_eq!(planner_statuses(&runtime)["a"], "awaiting_integration");
     let error = crate::graph_merge::merge_graph_scoped(&source, &publication.heads, &[], |_| {
         Err("repair required".into())
@@ -987,14 +988,14 @@ fn private_feedback_drains_affected_writers_but_not_unrelated_failed_peers() {
     let mut rest = runtime.jobs().unwrap();
     assert_eq!(rest.len(), 2, "unrelated work must still fill private slots");
     assert_eq!(runtime.state.nodes["affected"].status, "running");
-    assert_eq!(runtime.state.feedback.pending.len(), 1);
+    assert_eq!(runtime.state.mode.compile_view().feedback.pending.len(), 1);
     for (job, id) in rest.iter_mut().zip(["b", "last"]) {
         assert_eq!(job.execution.node, id);
         prepare_private(&mut runtime, job);
         finish_private(&mut runtime, job, &format!("{id}.txt"), "done");
     }
     assert!(runtime.jobs().unwrap().is_empty());
-    assert!(runtime.state.publication.is_none());
+    assert!(runtime.state.mode.compile_view().publication.is_none());
     let affected = batch.iter().find(|job| job.execution.node == "affected").unwrap();
     finish_private(&mut runtime, affected, "obsolete.txt", "late result");
     assert!(runtime.jobs().unwrap().is_empty());
@@ -1016,7 +1017,7 @@ fn private_feedback_drains_affected_writers_but_not_unrelated_failed_peers() {
     assert_eq!(jobs.len(), 2);
     let repair = jobs.remove(jobs.iter().position(|job| job.execution.node == "owner").unwrap());
     assert!(repair.in_source() && repair.task.contains("read review.txt"));
-    assert_eq!(runtime.state.feedback.counts["review->owner"], 1);
+    assert_eq!(runtime.state.mode.compile_view().feedback.counts["review->owner"], 1);
     let retry = &mut jobs[0];
     assert_eq!(retry.execution.node, "peer");
     assert_eq!(retry.execution.worktree, batch[1].execution.worktree);
@@ -1090,7 +1091,7 @@ fn private_feedback_is_delivered_before_the_single_source_repair() {
     for name in ["r2", "r3", "r4"] {
         assert!(!source.join(format!("{name}.txt")).exists(), "stale acceptance {name}");
     }
-    assert_eq!(runtime.state.feedback.counts["r1->owner"], 1);
+    assert_eq!(runtime.state.mode.compile_view().feedback.counts["r1->owner"], 1);
     fs::write(source.join("repair.txt"), "fresh feedback input").unwrap();
     finish_shared(&mut runtime, &repair, "repaired");
     let rechecks = runtime.jobs().unwrap();
@@ -1141,7 +1142,7 @@ fn resolved_private_workspace_respects_managed_environment_exclusions() {
     } else {
         "linux"
     };
-    runtime.state.config.as_mut().unwrap().environment = Some(
+    runtime.state.mode.compile_mut().config.as_mut().unwrap().environment = Some(
         serde_json::from_value(serde_json::json!({
             "mode": "native-workspace",
             "platform": platform,
@@ -1233,7 +1234,7 @@ fn private_batch_delivery_excludes_pre_followup_and_invalidated_non_sender_commi
         finish_private(&mut runtime, &b2, "b.txt", "done");
 
         assert!(runtime.jobs().unwrap().is_empty());
-        let heads = &runtime.state.publication.as_ref().unwrap().heads;
+        let heads = &runtime.state.mode.compile_view().publication.as_ref().unwrap().heads;
         assert!(heads.contains(&new_a_head));
         assert!(
             !heads.contains(&old_a_head),

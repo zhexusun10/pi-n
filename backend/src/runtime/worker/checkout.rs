@@ -313,9 +313,8 @@ fn compose(
             // the browser does not keep showing a routine preparation label.
             crate::activity::set_prepare_phase(&job.run_id, &job.execution.id, "conflict");
             crate::graph_merge::MergerRequest {
-                target: crate::graph_merge::MergerTarget::Node {
-                    id: &job.execution.node, revision: job.execution.revision,
-                },
+                target: crate::model::MergerTarget::Node(job.execution.node.clone()),
+                revision: job.execution.revision,
                 repository: path,
                 query: &job.task,
                 config: &job.config,

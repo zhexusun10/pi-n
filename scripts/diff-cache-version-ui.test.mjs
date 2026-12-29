@@ -84,14 +84,14 @@ async function openFixture(mode, handlers) {
   return { page, context, errors };
 }
 
-test("same-line-count diffs refresh when content, owning nodes, attempts or completion changes", { timeout: 30_000 }, async () => {
+test("same-line-count diffs refresh when content, owning actors, attempts or completion changes", { timeout: 30_000 }, async () => {
   let stage = {
     contentVersion: "git:base..v1",
     isRunning: false,
     line: "first",
   };
   let diffRequests = 0;
-  let owner = "worker";
+  let owner = { kind: "task", value: "worker" };
   let ownerExecution = "attempt-1";
 
   const { page, context, errors } = await openFixture("serial", {
@@ -109,7 +109,7 @@ test("same-line-count diffs refresh when content, owning nodes, attempts or comp
           isRunning: stage.isRunning,
           source: "git",
           ...(stage.contentVersion !== undefined ? { contentVersion: stage.contentVersion } : {}),
-          nodes: [owner],
+          owners: [owner],
           executionIds: [ownerExecution],
         }],
         totalFiles: 1,
@@ -124,6 +124,10 @@ test("same-line-count diffs refresh when content, owning nodes, attempts or comp
     }),
     getFileDiff: (body) => {
       diffRequests += 1;
+      assert.equal("nodes" in body, false);
+      assert.equal(body.owners.length, 1);
+      const [requested] = body.owners;
+      const label = requested.kind === "task" ? requested.value : "Planner";
       return {
         runId: body.runId,
         path: body.path,
@@ -134,7 +138,7 @@ test("same-line-count diffs refresh when content, owning nodes, attempts or comp
         lines: [
           { kind: "hunk", text: "@@ -1,1 +1,1 @@" },
           { kind: "removed", text: "base" },
-          { kind: "added", text: `${body.nodes[0]}: ${stage.line}` },
+          { kind: "added", text: `${label}: ${stage.line}` },
         ],
       };
     },
@@ -153,15 +157,27 @@ test("same-line-count diffs refresh when content, owning nodes, attempts or comp
     await expect(diff).toContainText("worker: second");
     assert.equal(diffRequests, 2);
 
-    owner = "reviewer";
+    owner = { kind: "task", value: "reviewer" };
     await page.evaluate(() => window.changesAudit.update());
     await expect(diff).toContainText("reviewer: second");
     assert.equal(diffRequests, 3);
 
+    // A Planner and a task literally called planner can write the same path.
+    // The owner alone must be sufficient to refresh both the row and the diff.
+    owner = { kind: "task", value: "planner" };
+    await page.evaluate(() => window.changesAudit.update());
+    await expect(diff).toContainText("planner: second");
+    assert.equal(diffRequests, 4);
+    owner = { kind: "planner" };
+    await page.evaluate(() => window.changesAudit.update());
+    await expect(diff).toContainText("Planner: second");
+    assert.equal(diffRequests, 5);
+    owner = { kind: "task", value: "reviewer" };
+
     // Transition into running with same content.
     stage = { contentVersion: "git:base..v2", isRunning: true, line: "second" };
     await page.evaluate(() => window.changesAudit.update());
-    await expect(diff).toContainText("second");
+    await expect(diff).toContainText("reviewer: second");
     const runningRequests = diffRequests;
 
     // Completion with same line counts (+1 -1) and NO contentVersion must still

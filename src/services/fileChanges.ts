@@ -1,4 +1,5 @@
-import type { FileChangeSummary, FileDiffResult } from "../types";
+import type { FileChangeItem, FileChangeSummary, FileDiffResult, OpenWorkspaceFileRequest } from "../types";
+import { sameActor } from "../lib/actor";
 import { BoundedLruCache } from "../lib/BoundedLruCache";
 
 export const FILE_CHANGES_PAGE_SIZE = 60;
@@ -34,6 +35,39 @@ function comparePaths(left: string, right: string) {
 
 export function compareFileChanges(left: string, right: string) {
   return documentPriority(left) - documentPriority(right) || comparePaths(left, right);
+}
+
+// Keep the same scope for a row's diff and its open action. An aggregate
+// row may combine several actors, so preserve the issued list in full.
+export function fileChangeRequest(
+  runId: string, item: FileChangeItem, executionIds?: string[],
+): OpenWorkspaceFileRequest {
+  return {
+    runId, path: item.path,
+    ...(executionIds ? { executionIds } : {}),
+    ...(item.owners?.length ? { owners: item.owners } : {}),
+  };
+}
+
+function sameList<T>(a: T[] | undefined, b: T[] | undefined, equals: (x: T, y: T) => boolean): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (!equals(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+/** Polling and row memoization must invalidate the same changes, even if only
+ * the owner changed between a named task and another actor. */
+export function sameFileChange(left: FileChangeItem, right: FileChangeItem): boolean {
+  return left === right || (
+    left.path === right.path && left.oldPath === right.oldPath && left.status === right.status &&
+    left.additions === right.additions && left.deletions === right.deletions &&
+    Boolean(left.isRunning) === Boolean(right.isRunning) && left.source === right.source &&
+    left.contentVersion === right.contentVersion && sameList(left.owners, right.owners, sameActor) &&
+    sameList(left.executionIds, right.executionIds, Object.is)
+  );
 }
 
 export const emptyFileChangeSummary: FileChangeSummary = {
@@ -116,7 +150,11 @@ export function cacheFileChangeSummary(key: string, runId: string, summary: File
   for (const file of summary.files) {
     bytes += 256 + 2 * (file.path.length + (file.oldPath?.length ?? 0) + file.status.length +
       (file.source?.length ?? 0) + (file.contentVersion?.length ?? 0));
-    for (const id of file.nodes ?? []) bytes += 8 + 2 * id.length;
+    for (const owner of file.owners ?? []) {
+      bytes += 64;
+      if (owner.kind === "task") bytes += 2 * owner.value.length;
+      if (owner.kind === "merger") bytes += 64 + (owner.value.kind === "node" ? 2 * owner.value.value.length : 0);
+    }
     for (const id of file.executionIds ?? []) bytes += 8 + 2 * id.length;
     if (bytes > MAX_CACHED_FILE_CHANGE_SUMMARY_BYTES) break;
   }

@@ -6,7 +6,7 @@ use serde_json::json;
 
 #[derive(Clone, Copy, Serialize)]
 enum Kind {
-    Text, Id, Node, Uuid, WorkbenchId, LeaseIds, NullableText, Bool, Uint, Cursor, Object, Array, Strings,
+    Text, Id, Node, Uuid, WorkbenchId, LeaseIds, NullableText, Bool, Uint, Cursor, Object, Array, Strings, Actors,
     Version, Mode, Compile, Behavior, HistoryView, Projection, ReleaseScope, Settings,
 }
 
@@ -33,14 +33,18 @@ pub(in crate::server) fn workbench_id(id: &str) -> bool {
     id.strip_prefix("home:").is_some_and(canonical_uuid)
 }
 
+// Graph IDs are literal. Only the empty string is not a node name.
+pub(in crate::server) fn node_name(value: &Value) -> Option<&str> {
+    value.as_str().filter(|name| !name.is_empty())
+}
+
 impl Kind {
     fn accepts(self, value: &Value) -> bool {
         use Kind::*;
         match self {
             Text => value.is_string(),
             Id => value.as_str().is_some_and(|s| !s.trim().is_empty()),
-            // Node names are literal, including spaces.
-            Node => value.as_str().is_some_and(|s| !s.is_empty()),
+            Node => node_name(value).is_some(),
             Uuid => value.as_str().is_some_and(canonical_uuid),
             WorkbenchId => value.as_str().is_some_and(workbench_id),
             LeaseIds => value.as_array().is_some_and(|ids| (1..=256).contains(&ids.len())
@@ -52,6 +56,8 @@ impl Kind {
             Object => value.is_object(),
             Settings => SETTINGS_REQUIRED.iter().all(|(field, kind)| kind.accepts(&value[*field])),
             Array => value.is_array(),
+            Actors => value.as_array().is_some_and(|items| items.iter().all(|item|
+                <crate::model::Actor as serde::Deserialize>::deserialize(item).is_ok_and(|actor| actor.valid()))),
             Strings => value.as_array().is_some_and(|items| items.iter().all(Value::is_string)),
             Version => value == 1,
             Compile => value == "graph",
@@ -73,6 +79,7 @@ impl Kind {
             Object => "object",
             Settings => "Config",
             Array => "readonly unknown[]",
+            Actors => "Actor[]",
             Strings | LeaseIds => "string[]",
             Version => "1",
             Compile => "'graph'",
@@ -124,6 +131,7 @@ inputs! {
     CompileGraph { graph: Object; }
     SaveGraph { graph: Object, config: Object; runId: Id, draftSequence: Cursor, originalGoal: Text }
     UpdateTask { runId: Id, node: Node, oldTask: Text, task: Text, branchSequence: Cursor; }
+    PreviewNode { runId: Id, eventCursor: Cursor, request: Object; }
     AddNode { runId: Id, request: Object; }
     SaveConfig { config: Settings; runId: Id, hideCompileMode: Bool }
     ControlRequest { runId: Id, action: Id; node: Node, executionId: Id, planningId: Id,
@@ -205,12 +213,12 @@ inputs! {
     LocalChanges { repository: Text; limit: Uint }
     LocalFile { repository: Text, path: Text, staged: Bool; oldPath: Text }
     FileChanges { runId: Id; executionId: Id, executionIds: Strings, offset: Uint, limit: Uint }
-    FileDiff { runId: Id, path: Text; oldPath: Text, status: Text, executionIds: Strings, nodes: Strings }
+    FileDiff { runId: Id, path: Text; oldPath: Text, status: Text, executionIds: Strings, owners: Actors }
     WorkspaceFile { runId: Id, path: Text; executionId: Id }
-    OpenFile { runId: Id, path: Text; executionIds: Strings, nodes: Strings }
+    OpenFile { runId: Id, path: Text; executionIds: Strings, owners: Actors }
     AttachmentImage { ; runId: Id, readImageId: Id, path: Text }
-    WriteAttachment { filename: Text, content: Text; repository: Text, runId: Id, node: Node, attachmentId: Uuid }
-    DeleteAttachment { filename: Text; repository: Text, runId: Id, node: Node }
+    WriteAttachment { filename: Text, content: Text; repository: Text, runId: Id, node: Node, mergerId: Id, attachmentId: Uuid }
+    DeleteAttachment { filename: Text; repository: Text, runId: Id, node: Node, mergerId: Id }
     LaunchResult { runId: Id, args: Strings; entryId: Id }
     ReleaseResidents { ; runId: Id, scope: ReleaseScope }
     CreateTerminal { workspacePath: Text; cols: Uint, rows: Uint }
@@ -292,8 +300,11 @@ impl Input {
                 return Err("Specify executionId or executionIds, not both".into()),
             AttachmentImage if has("path") == has("readImageId") || has("readImageId") && !has("runId") =>
                 return Err("Missing or ambiguous attachment image owner".into()),
-            WriteAttachment | DeleteAttachment if has("node") && !has("runId") =>
-                return Err("A Run ID is required for node attachments".into()),
+            WriteAttachment | DeleteAttachment if has("node") || has("mergerId") => {
+                if !has("runId") || has("node") && has("mergerId") {
+                    return Err("An attachment target requires a Run and exactly one node or Merger".into());
+                }
+            }
             QueueOwner | QueueAction | SendQueued | ComposerInvocation | ComposerExecute | ComposerAnswer
                 if !matches!((has("node"), has("executionId"), has("planningId")),
                     (true, true, false) | (false, false, true)) =>

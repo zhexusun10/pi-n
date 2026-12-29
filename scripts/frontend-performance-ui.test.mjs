@@ -1,3 +1,4 @@
+import { fixtureGraphView } from "./fixtures/graph-view.ts";
 import { homeFixture, runFixture, settledFixture } from "./fixtures/run-snapshot.ts";
 import { routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
@@ -488,17 +489,18 @@ for (const delayed of [false, true]) test(`the first live graph preview still en
       await page.waitForTimeout(1500);
       await route.continue();
     });
-    await page.evaluate(async () => {
+    const graph = { nodes: [{ id: "early", task: "early" }], edges: [] };
+    await page.evaluate(async ({ graph, graphView }) => {
       const { plannerApi } = await import("/src/services/backend/planner.ts");
       plannerApi.planGoalStream = ({ goal }, emit) => {
         emit({ type: "run_started", runId: "new-graph" });
-        emit({ type: "graph_preview", graph: { nodes: [{ id: "early", task: "early" }], edges: [] } });
+        emit({ type: "graph_preview", eventCursor: 1, graph, graphView });
         return new Promise(() => {});
       };
       new MutationObserver(() => {
         if (document.querySelector('.react-flow__node[data-id="early"].node-entering')) window.sawEntrance = true;
       }).observe(document.body, { childList: true, attributes: true, attributeFilter: ["class"], subtree: true });
-    });
+    }, { graph, graphView: fixtureGraphView(graph, { layers: [["early"]] }) });
     await page.locator(".landing-screen").getByRole("button", { name: "Compile", exact: true }).click();
     const input = page.locator(".landing-screen textarea");
     await input.fill("Early preview");

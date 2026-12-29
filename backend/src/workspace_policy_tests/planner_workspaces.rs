@@ -62,12 +62,12 @@ fn dag_shared_message_ignores_an_unrelated_private_snapshot() {
 fn dag_draft_edit_cannot_silently_reenable_legacy_batch_isolation() {
     let plan = planned(&["a", "b", "c", "d"], &["a"], &[]);
     let (_temp, _source, mut rt) = setup(false, plan);
-    let mut config = rt.state.config.clone().unwrap();
+    let mut config = rt.state.mode.compile_view().config.clone().unwrap();
     config.max_parallel = 4;
     let unannotated = graph(&["a", "b", "c", "d"], &[]);
     rt.edit_draft_graph(unannotated, config).unwrap();
     rt.approve().unwrap();
-    assert!(rt.state.planner_workspaces());
+    assert!(rt.state.is_compile());
     let jobs = rt.jobs().unwrap();
     assert_eq!(jobs.len(), 4);
     assert!(jobs.iter().all(|job| job.in_source()));
@@ -95,7 +95,7 @@ fn dag_disjoint_prepared_retry_is_not_blocked_by_a_pending_publication() {
     finish_private(&mut rt, &a, "a.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
     assert_eq!(rt.state.nodes["slow_shared"].status, "running");
-    assert!(rt.state.publication.is_none());
+    assert!(rt.state.mode.compile_view().publication.is_none());
     rt.resume_node("retry").unwrap();
     let mut next = rt.jobs().unwrap();
     assert_eq!(next.len(), 1);
@@ -134,14 +134,14 @@ fn dag_only_current_feedback_request_can_demand_private_results() {
     }
     finish_private(&mut rt, &reviews[0], "accepted-stale.txt", "<ACCEPT>");
     assert!(rt.jobs().unwrap().is_empty());
-    assert!(rt.state.feedback.pending.is_empty());
+    assert!(rt.state.mode.compile_view().feedback.pending.is_empty());
     finish_private(&mut rt, &reviews[1], "repair.txt", "fix this\n<FEEDBACK>");
     assert!(rt.jobs().unwrap().is_empty());
     assert_eq!(rt.state.nodes["r1"].status, "dirty");
     let pins = &rt.state.nodes["owner"].feedback_inputs;
     assert_eq!(pins.len(), 1);
     assert!(pins.contains_key(&reviews[1].execution.id));
-    assert_eq!(rt.state.publication.as_ref().unwrap().heads.len(), 1);
+    assert_eq!(rt.state.mode.compile_view().publication.as_ref().unwrap().heads.len(), 1);
     deliver_batch(&mut rt);
     assert!(source.join("repair.txt").exists());
     assert!(!source.join("accepted-stale.txt").exists());
@@ -401,7 +401,7 @@ fn dag_interrupted_publication_retries_only_the_original_inputs() {
     }
     finish_private(&mut rt, &jobs[0], "a.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
-    let pinned = rt.state.publication.as_ref().unwrap().heads.clone();
+    let pinned = rt.state.mode.compile_view().publication.as_ref().unwrap().heads.clone();
     finish_private(&mut rt, &jobs[1], "b.txt", "");
     let root = rt.root.clone();
     drop(rt);
@@ -409,8 +409,8 @@ fn dag_interrupted_publication_retries_only_the_original_inputs() {
     rt.recover_on_startup().unwrap();
     assert_eq!(rt.state.phase, "publication_failed");
     rt.retry_publication().unwrap();
-    assert_eq!(rt.state.publication.as_ref().unwrap().heads, pinned);
-    let consumers = &rt.state.batch_handoff.as_ref().unwrap().consumers;
+    assert_eq!(rt.state.mode.compile_view().publication.as_ref().unwrap().heads, pinned);
+    let consumers = &rt.state.mode.compile_view().batch_handoff.as_ref().unwrap().consumers;
     assert_eq!(consumers, &["consumer"]);
     deliver_batch(&mut rt);
     assert!(source.join("a.txt").exists() && !source.join("b.txt").exists());
@@ -438,7 +438,7 @@ fn dag_refills_private_slots_during_publication_without_changing_the_receipt() {
     }
     finish_private(&mut rt, &jobs[0], "a.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
-    let pinned = rt.state.publication.as_ref().unwrap().heads.clone();
+    let pinned = rt.state.mode.compile_view().publication.as_ref().unwrap().heads.clone();
     finish_private(&mut rt, &jobs[1], "b.txt", "");
     let mut child = rt.jobs().unwrap().remove(0);
     assert_eq!(child.execution.node, "child");
@@ -446,7 +446,7 @@ fn dag_refills_private_slots_during_publication_without_changing_the_receipt() {
     assert!(Path::new(&child.execution.worktree).join("b.txt").exists());
     finish_private(&mut rt, &child, "child.txt", "");
     assert_eq!(rt.state.phase, "publishing");
-    assert_eq!(rt.state.publication.as_ref().unwrap().heads, pinned);
+    assert_eq!(rt.state.mode.compile_view().publication.as_ref().unwrap().heads, pinned);
     deliver_batch(&mut rt);
     assert!(source.join("a.txt").exists() && !source.join("b.txt").exists());
     assert!(!source.join("child.txt").exists());
@@ -507,7 +507,7 @@ fn dag_feedback_repair_receives_sender_changes_without_waiting_for_an_independen
     prepare_private(&mut rt, &mut review);
     finish_private(&mut rt, &review, "review.txt", "fix this\n<FEEDBACK>");
     assert!(rt.jobs().unwrap().is_empty());
-    let consumers = &rt.state.batch_handoff.as_ref().unwrap().consumers;
+    let consumers = &rt.state.mode.compile_view().batch_handoff.as_ref().unwrap().consumers;
     assert_eq!(consumers, &["owner"]);
     deliver_batch(&mut rt);
     assert!(source.join("review.txt").exists());
@@ -576,7 +576,7 @@ fn dag_delivers_only_the_requested_private_path_before_unrelated_writers_drain()
     finish_private(&mut rt, &b, "b.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
     assert_eq!(rt.state.phase, "publishing");
-    assert_eq!(rt.state.publication.as_ref().unwrap().heads.len(), 2);
+    assert_eq!(rt.state.mode.compile_view().publication.as_ref().unwrap().heads.len(), 2);
     assert_eq!(rt.state.nodes["slow"].status, "running");
     deliver_batch(&mut rt);
     assert!(source.join("a.txt").exists() && source.join("b.txt").exists());
@@ -690,7 +690,7 @@ fn planner_workspaces_override_width() {
             assert_eq!(job.in_source(), !isolated);
             assert_eq!(Path::new(&job.execution.worktree) == source, !isolated);
         }
-        assert!(rt.state.planner_workspaces());
+        assert!(rt.state.is_compile());
     }
 }
 
@@ -713,7 +713,7 @@ fn planner_workspaces_mixed_snapshot_and_delivery_respect_both_dependency_direct
             .unwrap();
         assert!(!slot.run_pending());
         assert_eq!(jobs.len(), 3);
-        assert!(rt.state.planner_workspaces());
+        assert!(rt.state.is_compile());
         let mut experiment = jobs.remove(jobs.iter().position(|j| !j.in_source()).unwrap());
         assert_eq!(experiment.execution.node, "experiment");
         assert!(!experiment.expected_source_head.is_empty());
@@ -743,7 +743,7 @@ fn planner_workspaces_mixed_snapshot_and_delivery_respect_both_dependency_direct
         );
         finish_shared(&mut rt, &jobs[0], "");
         assert!(rt.jobs().unwrap().is_empty());
-        assert_eq!(rt.state.publication.as_ref().unwrap().heads.len(), 1);
+        assert_eq!(rt.state.mode.compile_view().publication.as_ref().unwrap().heads.len(), 1);
         deliver_batch(&mut rt);
         for file in ["api.txt", "ui.txt", "experiment.txt"] {
             assert!(source.join(file).exists(), "{file}");
@@ -789,7 +789,7 @@ fn planner_workspaces_revision_releases_old_placement_but_not_live_work() {
     finish_private(&mut rt, &first, "discarded.txt", "");
     rt.revise_graph(revised, PlanningSummary::default())
         .unwrap();
-    assert!(rt.state.planner_workspaces());
+    assert!(rt.state.is_compile());
     let edit = rt.jobs().unwrap().remove(0);
     assert!(edit.in_source() && edit.execution.node == "edit");
     finish_shared(&mut rt, &edit, "");
@@ -818,7 +818,7 @@ fn planner_workspaces_recovery_keeps_private_edits_and_detects_source_conflicts(
     fs::write(source.join("tracked.txt"), "shared change").unwrap();
     finish_shared(&mut rt, &jobs[0], "");
     assert!(rt.jobs().unwrap().is_empty());
-    assert!(rt.state.publication.is_none());
+    assert!(rt.state.mode.compile_view().publication.is_none());
     let root = rt.root.clone();
     drop(rt);
     let mut rt = Runtime::open(&root).unwrap();
@@ -834,7 +834,7 @@ fn planner_workspaces_recovery_keeps_private_edits_and_detects_source_conflicts(
     );
     finish_private(&mut rt, &retry, "tracked.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
-    let publication = rt.state.publication.as_ref().unwrap();
+    let publication = rt.state.mode.compile_view().publication.as_ref().unwrap();
     let err = crate::graph_merge::merge_graph_scoped(&source, &publication.heads, &[], |_| {
         Err("conflict requires repair".into())
     })
@@ -861,7 +861,7 @@ fn planner_workspaces_shared_refill_does_not_borrow_a_private_parent() {
     finish_shared(&mut rt, &jobs[0], "");
     let next = rt.jobs().unwrap().remove(0);
     assert!(next.in_source() && next.execution.node == "next");
-    assert!(rt.state.planner_workspaces());
+    assert!(rt.state.is_compile());
     finish_private(&mut rt, &private, "private.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
     finish_shared(&mut rt, &next, "");
@@ -879,7 +879,7 @@ fn planner_workspaces_private_peers_refill_while_shared_writer_runs() {
     let (_temp, source, mut rt) = adaptive(false, plan, true, 2);
     let mut jobs = rt.jobs().unwrap();
     assert_eq!(jobs.len(), 2);
-    assert!(rt.state.planner_workspaces());
+    assert!(rt.state.is_compile());
     let mut a = jobs.pop().unwrap();
     prepare_private(&mut rt, &mut a);
     finish_private(&mut rt, &a, "a.txt", "");

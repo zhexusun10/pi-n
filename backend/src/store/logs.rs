@@ -115,7 +115,7 @@ pub(super) fn apply_output(
     let Some((position, execution)) = state
         .executions
         .iter_mut()
-        .chain(state.mergers.iter_mut())
+        .chain(state.mode.mergers_mut())
         .enumerate()
         .find(|(_, e)| e.id == id)
     else {
@@ -152,7 +152,7 @@ pub(super) fn apply_output(
     // End the mutable borrow before looking up the Run's source. Reuse the
     // exact indexed writer without cloning a path for every output chunk.
     let execution = state.executions.get(position)
-        .unwrap_or_else(|| &state.mergers[position - state.executions.len()]);
+        .unwrap_or_else(|| &state.mode.compile_view().mergers[position - state.executions.len()]);
     observe(CommittedEvent::Output {
         run: &state.run_id,
         execution,
@@ -232,7 +232,7 @@ impl Store {
     // attempt in the replay transaction, without visiting all historical chunks.
     pub(super) fn restore_log_bytes(&self, state: &mut Snapshot) -> Result<(), String> {
         let mut stmt = self.connection.prepare_cached(LOG_TAIL).map_err(|e| e.to_string())?;
-        for execution in state.executions.iter_mut().chain(&mut state.mergers) {
+        for execution in state.executions.iter_mut().chain(state.mode.mergers_mut()) {
             let end = execution_log_end(&mut stmt, &state.run_id, &execution.id)?;
             execution.output_bytes = execution.output_bytes.max(end);
             execution.output = String::new();

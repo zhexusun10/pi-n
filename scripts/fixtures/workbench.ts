@@ -11,5 +11,6 @@ export const workbenchDefaults = {
   plannerStream: initialPlannerStream,
   onSendMessage: noop, onRequestConfirmation: noop, onControl: noop,
   onOpenEditor: noop, onOpenApproval: noop, onOpenFile: noop,
+  onPreviewManualNode: async () => undefined,
   onAddManualNode: async () => false, onUpdateUnstartedNodeTask: async () => false,
 } satisfies Partial<ComponentProps<typeof GraphWorkbench>>;

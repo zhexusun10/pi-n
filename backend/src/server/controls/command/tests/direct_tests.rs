@@ -76,6 +76,49 @@ fn direct_intervention_on_a_waiting_node_is_queued_once_without_starting_a_write
 }
 
 #[test]
+fn direct_stop_projects_the_edited_slot_while_the_old_writer_drains() {
+    let (_root, service, run) = direct();
+    service.driving.store(true, Ordering::SeqCst);
+    let (old, target) = {
+        let mut rt = service.runtime.lock().unwrap();
+        let initial = rt.browser_metadata().unwrap();
+        assert_eq!(initial["workbench"]["directStop"], json!({
+            "directStartIndex": 0, "directStartSequence": rt.state.event_cursor()
+        }));
+        let old = rt.jobs().unwrap().remove(0).execution;
+        let writer = rt.browser_metadata().unwrap();
+        assert_eq!(writer["workbench"]["directStop"], json!({"executionId": old.id}));
+        let start = rt.state.events.iter().find(|e| matches!(e.kind, EventKind::Started { .. })).unwrap().sequence;
+        rt.request_execution_stop(Some("task")).unwrap();
+        assert!(rt.browser_metadata().unwrap()["workbench"].get("directStop").is_none());
+        rt.emit(EventKind::ConversationEdited {
+            nodes: vec!["task".into()], target: "task".into(), instruction: "replacement".into(),
+            old_instruction: "work".into(), first_turn: true, literal_slash: false, images: None,
+            writer_execution_id: None, session_cut: None, from_execution_id: old.id.clone(),
+            from_event_sequence: start, from_output_offset: None, retained_steer_sequences: vec![],
+            selected_version: None, source_direct: false,
+        }).unwrap();
+        assert!(rt.jobs().unwrap().is_empty());
+        let target = rt.browser_metadata().unwrap()["workbench"]["directStop"].clone();
+        assert_eq!(target, json!({"directStartIndex": 1, "directStartSequence": rt.state.event_cursor()}));
+        assert_eq!(rt.browser_wire().unwrap()["workbench"]["directStop"], target);
+        (old, target)
+    };
+    assert_eq!(send(&service, &json!({"runId":run,"action":"stop","executionId":old.id})).unwrap_err().code,
+        ErrorCode::Conflict);
+    let mut request = target;
+    request["action"] = json!("stop");
+    request["runId"] = json!(run);
+    let paused = send(&service, &request).unwrap();
+    assert_eq!(paused["paused"], true);
+    assert!(paused["workbench"].get("directStop").is_none());
+    let mut rt = service.runtime.lock().unwrap();
+    rt.finish(&old, Ok((String::new(), String::new()))).unwrap();
+    assert!(rt.jobs().unwrap().is_empty());
+    assert!(rt.state.paused && rt.state.stop_requested);
+}
+
+#[test]
 fn direct_start_stop_is_bound_to_the_observed_dispatch() {
     let (_root, service, run) = direct();
     service.driving.store(true, Ordering::SeqCst);

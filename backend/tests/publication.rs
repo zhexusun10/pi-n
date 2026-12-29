@@ -365,6 +365,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
         .to_string_lossy()
         .into_owned();
     let previous = Execution {
+        merger_target: Some(pi_n::model::MergerTarget::Publication),
         id: session.clone(),
         node: "merger".into(),
         revision: 1,
@@ -385,6 +386,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","stopReason":
         metrics: None,
     };
     let execution = Execution {
+        merger_target: Some(pi_n::model::MergerTarget::Publication),
         id: uuid::Uuid::new_v4().to_string(),
         node: "merger".into(),
         revision: 1,

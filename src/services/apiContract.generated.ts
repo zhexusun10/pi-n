@@ -20,11 +20,14 @@ export type Config = { repository: string, model: string, thinkingLevel: Thinkin
  */
 isolatedWorkspacesEnabled?: boolean, environment?: Record<string, unknown>, };
 export type DirectConfig = { repository: string, model: string, thinkingLevel: ThinkingLevel, roleModels?: { nodeAgent?: RoleModelConfig, }, };
-export type WorkbenchView = { directRecovery?: { action: "resume" | "wait" | "new" | "reinvoke" | "none", reason: string, executionId?: string, recoverySequence: number, }, graphOverride?: "paused" | "pausing" | "running" | "merging", resumingPausedWork: boolean, hasOtherFailures: boolean, publication?: "publishing" | "merging" | "failed", sourceFollowup: boolean, blocksEdits: boolean, };
+export type MergerTarget = { "kind": "publication" } | { "kind": "node", "value": string };
+export type Actor = { "kind": "planner" } | { "kind": "task", "value": string } | { "kind": "merger", "value": MergerTarget };
+export type GraphView = { layers: Array<Array<string>>, mergerCards: Array<{ id: string, target: MergerTarget, }>, publication?: { producers: Array<string>, consumers: Array<string>, handoff: boolean, }, };
+export type WorkbenchView = { graphView?: GraphView, directRecovery?: { action: "resume" | "wait" | "new" | "reinvoke" | "none", reason: string, executionId?: string, recoverySequence: number, }, directStop?: { executionId: string, } | { directStartIndex: number, directStartSequence: number, }, graphOverride?: "paused" | "pausing" | "running" | "merging", resumingPausedWork: boolean, hasOtherFailures: boolean, publication?: "publishing" | "merging" | "failed", sourceFollowup: boolean, blocksEdits: boolean, };
 export type ComposerMode = "steer" | "continue" | "read_only" | "blocked";
 export type Intervention = "start" | "passive";
 export type PendingWork = "dispatch" | "initial";
-export type Execution = { id: string, node: string, revision: number, attempt: number, sessionId: string, worktree: string, before: string, after: string | null, workspaceLineage: Array<string>, input: unknown, result: unknown, status: string, composer?: ComposerMode, failureKind?: "user_paused" | "user_stopped" | "host_interrupted" | "process_interrupted" | "workspace_disk" | "authentication" | "transport" | "session_start" | "workspace_conflict" | "admission" | "upstream_blocked" | "persistence" | "protocol" | "unknown", startedAt: number, completedAt: number | null, output: string, outputBytes: number, pid: number | null, metrics: ExecutionMetrics | null, fileChanges?: FileChangeSummary, };
+export type Execution = { id: string, node: string, mergerTarget?: MergerTarget, revision: number, attempt: number, sessionId: string, worktree: string, before: string, after: string | null, workspaceLineage: Array<string>, input: unknown, result: unknown, status: string, composer?: ComposerMode, failureKind?: "user_paused" | "user_stopped" | "host_interrupted" | "process_interrupted" | "workspace_disk" | "authentication" | "transport" | "session_start" | "workspace_conflict" | "admission" | "upstream_blocked" | "persistence" | "protocol" | "unknown", startedAt: number, completedAt: number | null, output: string, outputBytes: number, pid: number | null, metrics: ExecutionMetrics | null, fileChanges?: FileChangeSummary, };
 export type RunActivityFacts = { plannerRunning: boolean, executionRunning: boolean, nodeRunning: boolean, mergerRunning: boolean, resultRunning: boolean, publishing: boolean, };
 export type CapabilityReason = "no_run" | "not_draft" | "not_approved" | "planning" | "publishing" | "running" | "paused" | "no_recovery" | "no_publication" | "no_planner" | "wrong_mode" | "pending_edit" | "stopped";
 export type RunAction = { allowed: boolean, reason?: CapabilityReason, };
@@ -92,6 +95,7 @@ export type GitBranchStatus = { branch: string | null, commit: string | null, up
 export type SkillItem = { name: string, description: string, path: string, scope: 'workspace' | 'global' | 'builtin', };
 export type ManualNodeConfirmation = { id: string, revision: number, head: string | null, executionId: string, };
 export type ManualNodeRequest = { node: GraphNode, from: string | null, to: string | null, feedback: boolean, confirmedCompleted: Array<ManualNodeConfirmation>, };
+export type ManualNodePreview = { runId: string, eventCursor: number, invalidFeedback: boolean, completed: Array<ManualNodeConfirmation>, };
 export type ParkedAgentStatus = { runId: string, sessionId: string, repository: string, idleSecs: number, };
 export type BackgroundServiceStatus = { runId: string, count: number, };
 export type ResidentProcessStatus = { resourceGeneration: number,
@@ -110,7 +114,7 @@ idleTtlSecs: number,
 workbenchSessions: number, parkedAgents: Array<ParkedAgentStatus>, backgroundServices: Array<BackgroundServiceStatus>, };
 export type ResidentReleaseScope = "agents" | "services" | "all";
 export type ResidentReleaseResult = { releasedAgents: number, releasedServices: number, status: ResidentProcessStatus, };
-export type FileChangeItem = { path: string, oldPath?: string, status: 'added' | 'modified' | 'deleted' | 'renamed', additions: number, deletions: number, isRunning?: boolean, nodes?: Array<string>, executionIds?: Array<string>, source?: 'git' | 'untracked' | 'write' | 'write-delta' | 'edit' | 'bash' | 'bash-candidate' | 'bash-verified' | 'workspace-snapshot' | 'operation',
+export type FileChangeItem = { path: string, oldPath?: string, status: 'added' | 'modified' | 'deleted' | 'renamed', additions: number, deletions: number, isRunning?: boolean, owners?: Array<Actor>, executionIds?: Array<string>, source?: 'git' | 'untracked' | 'write' | 'write-delta' | 'edit' | 'bash' | 'bash-candidate' | 'bash-verified' | 'workspace-snapshot' | 'operation',
 /**
  * Deterministic revision of the file's changed content (Git OIDs, working
  * tree content fingerprint, or transcript edit hash) so UI diff caches
@@ -138,6 +142,7 @@ export type InputFields = {
   CompileGraph: { graph: object };
   SaveGraph: { graph: object; config: object; runId?: string; draftSequence?: number; originalGoal?: string };
   UpdateTask: { runId: string; node: string; oldTask: string; task: string; branchSequence: number };
+  PreviewNode: { runId: string; eventCursor: number; request: object };
   AddNode: { runId: string; request: object };
   SaveConfig: { config: Config; runId?: string; hideCompileMode?: boolean };
   ControlRequest: { runId: string; action: string; node?: string; executionId?: string; planningId?: string; draftSequence?: number; recoverySequence?: number; branchSequence?: number; directStartIndex?: number; directStartSequence?: number; instruction?: string; images?: readonly unknown[]; literalSlash?: boolean; requestId?: string; streamingBehavior?: StreamingBehavior; commandInstance?: string };
@@ -205,12 +210,12 @@ export type InputFields = {
   LocalChanges: { repository: string; limit?: number };
   LocalFile: { repository: string; path: string; staged: boolean; oldPath?: string };
   FileChanges: { runId: string; executionId?: string; executionIds?: string[]; offset?: number; limit?: number };
-  FileDiff: { runId: string; path: string; oldPath?: string; status?: string; executionIds?: string[]; nodes?: string[] };
+  FileDiff: { runId: string; path: string; oldPath?: string; status?: string; executionIds?: string[]; owners?: Actor[] };
   WorkspaceFile: { runId: string; path: string; executionId?: string };
-  OpenFile: { runId: string; path: string; executionIds?: string[]; nodes?: string[] };
+  OpenFile: { runId: string; path: string; executionIds?: string[]; owners?: Actor[] };
   AttachmentImage: { runId?: string; readImageId?: string; path?: string };
-  WriteAttachment: { filename: string; content: string; repository?: string; runId?: string; node?: string; attachmentId?: string };
-  DeleteAttachment: { filename: string; repository?: string; runId?: string; node?: string };
+  WriteAttachment: { filename: string; content: string; repository?: string; runId?: string; node?: string; mergerId?: string; attachmentId?: string };
+  DeleteAttachment: { filename: string; repository?: string; runId?: string; node?: string; mergerId?: string };
   LaunchResult: { runId: string; args: string[]; entryId?: string };
   ReleaseResidents: { runId?: string; scope?: ResidentReleaseScope };
   CreateTerminal: { workspacePath: string; cols?: number; rows?: number };
@@ -234,8 +239,8 @@ type CheckRunVocabulary = [
 ];
 
 export const API_MAJOR = 1;
-export const API_CONTRACT_ID = "e9d6d677b0306a6daa78c5f041a6d08063cb880ab9347f6377996df9cfb94e78";
-export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v1.e9d6d677b0306a6daa78c5f041a6d08063cb880ab9347f6377996df9cfb94e78+json";
+export const API_CONTRACT_ID = "6404fafdc7f9c717fb7fadb51e788dbd39daa7d452b57bea8d4f05b1be702a51";
+export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v1.6404fafdc7f9c717fb7fadb51e788dbd39daa7d452b57bea8d4f05b1be702a51+json";
 
 export const CONTROL_FORMS = {"approve":[{"optional":[],"required":["draftSequence"]}],"cancel":[{"optional":[],"required":[]}],"continue_merger":[{"optional":["images","literalSlash","streamingBehavior"],"required":["node","executionId","requestId","instruction"]}],"interrupt_steer":[{"optional":["images","literalSlash","streamingBehavior"],"required":["node","executionId","requestId","instruction"]}],"interrupt_steer_planner":[{"optional":["images","literalSlash","streamingBehavior"],"required":["planningId","requestId","instruction"]}],"intervene":[{"optional":["branchSequence","images","literalSlash","streamingBehavior","commandInstance"],"required":["node","requestId","instruction"]},{"optional":["images","literalSlash","streamingBehavior","commandInstance"],"required":["node","requestId","instruction","executionId"]}],"pause":[{"optional":[],"required":[]}],"reject":[{"optional":[],"required":["draftSequence"]}],"resolve":[{"optional":[],"required":["node","recoverySequence"]}],"resume":[{"optional":[],"required":["recoverySequence"]}],"resume_after_intervention":[{"optional":[],"required":["recoverySequence"]}],"resume_node":[{"optional":[],"required":["node","recoverySequence"]}],"retry_publication":[{"optional":[],"required":["recoverySequence"]}],"steer":[{"optional":["images","literalSlash","streamingBehavior"],"required":["node","executionId","requestId","instruction"]}],"steer_planner":[{"optional":["images","literalSlash","streamingBehavior"],"required":["planningId","requestId","instruction"]}],"stop":[{"optional":[],"required":[]},{"optional":["node"],"required":["executionId"]},{"optional":[],"required":["directStartIndex","directStartSequence"]}],"stop_merger":[{"optional":[],"required":["node","executionId"]}],"stop_planner":[{"optional":[],"required":["planningId"]}]} as const;
 export const COMMAND_CONTRACTS = {
@@ -295,6 +300,7 @@ export const COMMAND_CONTRACTS = {
   "pick_repository": {"":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":false},"input":"Empty","result":"PickResult","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"}},
   "plan_goal": {"":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":true},"input":"PlanOpening","result":"Snapshot","handler":"Json","view":"Created","compactProjection":"snapshot","retry":"StatusOnly"}},
   "plan_goal_stream": {"":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":true},"input":"PlannerRequest","result":"PlannerStream","handler":"PlanStream","view":"PlannerStream","compactProjection":"planner","retry":"PlannerStatusOnly"}},
+  "preview_manual_node": {"":{"policy":{"identity":"read","bounded":true,"mutatesSnapshot":false},"input":"PreviewNode","result":"ManualNodePreview","handler":"Json","view":"None","compactProjection":null,"retry":"Read"}},
   "provider_auth": {"a2a_settings":{"policy":{"identity":"read","bounded":true,"mutatesSnapshot":false},"input":"Provider","result":"A2aSettings","handler":"Json","view":"None","compactProjection":null,"retry":"Read"},"acp_settings":{"policy":{"identity":"read","bounded":true,"mutatesSnapshot":false},"input":"Provider","result":"AcpSettings","handler":"Json","view":"None","compactProjection":null,"retry":"Read"},"add_to_t3":{"policy":{"identity":"connectionToken","bounded":true,"mutatesSnapshot":false},"input":"Provider","result":"T3SetupResult","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"},"cancel":{"policy":{"identity":"connectionToken","bounded":true,"mutatesSnapshot":false},"input":"LoginId","result":"LoginState","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"},"catalog":{"policy":{"identity":"read","bounded":true,"mutatesSnapshot":false},"input":"ProviderCatalog","result":"ProviderCatalog","handler":"Json","view":"None","compactProjection":null,"retry":"Read"},"claude_usage":{"policy":{"identity":"read","bounded":true,"mutatesSnapshot":false},"input":"Usage","result":"ProviderUsage","handler":"Json","view":"None","compactProjection":null,"retry":"Read"},"codex_usage":{"policy":{"identity":"read","bounded":true,"mutatesSnapshot":false},"input":"Usage","result":"ProviderUsage","handler":"Json","view":"None","compactProjection":null,"retry":"Read"},"configure_a2a":{"policy":{"identity":"connectionToken","bounded":true,"mutatesSnapshot":false},"input":"A2aConfig","result":"A2aSettings","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"},"configure_acp":{"policy":{"identity":"connectionToken","bounded":true,"mutatesSnapshot":false},"input":"AcpConfig","result":"AcpSettings","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"},"login":{"policy":{"identity":"connectionToken","bounded":true,"mutatesSnapshot":false},"input":"Login","result":"LoginState","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"},"logout":{"policy":{"identity":"connectionToken","bounded":true,"mutatesSnapshot":false},"input":"Logout","result":"LogoutResult","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"},"model_visibility":{"policy":{"identity":"read","bounded":true,"mutatesSnapshot":false},"input":"Provider","result":"ModelVisibility","handler":"Json","view":"None","compactProjection":null,"retry":"Read"},"poll":{"policy":{"identity":"read","bounded":true,"mutatesSnapshot":false},"input":"LoginId","result":"LoginState","handler":"Json","view":"None","compactProjection":null,"retry":"Read"},"respond":{"policy":{"identity":"connectionToken","bounded":true,"mutatesSnapshot":false},"input":"LoginAnswer","result":"LoginState","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"},"set_model_visibility":{"policy":{"identity":"connectionToken","bounded":true,"mutatesSnapshot":false},"input":"Visibility","result":"ModelVisibility","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"}},
   "release_resident_processes": {"":{"policy":{"identity":"connectionToken","bounded":true,"mutatesSnapshot":false},"input":"ReleaseResidents","result":"ResidentReleaseResult","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"}},
   "repository_status": {"":{"policy":{"identity":"read","bounded":true,"mutatesSnapshot":false},"input":"RepositoryStatus","result":"RepositoryStatus","handler":"Json","view":"None","compactProjection":null,"retry":"Read"}},

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { BROWSER_API_MEDIA_TYPE } from "../../src/services/apiContract.generated.ts";
 import { fixtureDeliveries } from "./delivery.ts";
+import { fixtureGraphView } from "./graph-view.ts";
 import { executionFixture } from "./execution.ts";
 import { fixtureConfig, fixtureDirectConfig } from "./run-snapshot.ts";
 
@@ -55,6 +56,10 @@ export function fixtureSnapshot(snapshot) {
     base: "", feedbackCounts: {}, plan: null, paused: false, originalGoal: "",
     ...(snapshot.runId && !direct && { planType: "graph", approved: false }),
     ...snapshot, events,
+    ...(snapshot.runId && !direct && snapshot.workbench && { workbench: {
+      ...snapshot.workbench,
+      graphView: snapshot.workbench.graphView ?? fixtureGraphView(graph, { layers: snapshot.plan?.executionBatches }),
+    } }),
     ...(direct && { workbench: {
       directRecovery: { action: "none", reason: "unavailable", recoverySequence: snapshot.eventCursor },
       ...snapshot.workbench,
@@ -95,6 +100,8 @@ function fixtureResult(command, request, result) {
       return { version, scopes: ["fixture"], display: version === previous ? null : result };
     }
   }
+  // A manual preview carries the observed cursor but is never a snapshot.
+  if (command === "preview_manual_node") return result;
   if (command === "get_planning") return summary(result);
   if (command === "list_plannings" && Array.isArray(result)) return result.map(summary);
   if (command === "history") {

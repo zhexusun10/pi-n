@@ -116,13 +116,13 @@ impl PlanningSummary {
 
 impl Snapshot {
     pub(super) fn all_nodes_completed(&self) -> bool {
-        self.nodes.values().all(|node| node.status == "completed")
+        self.nodes.values().all(|node| node.status == crate::model::NodePhase::Completed)
     }
 
     pub(crate) fn result_writer_active(&self) -> bool {
         self.phase == RunPhase::LaunchingResult
             || self
-                .published.execution
+                .mode.compile_view().published.execution
                 .as_ref()
                 .is_some_and(|e| e.status == "running")
     }
@@ -136,7 +136,7 @@ impl Snapshot {
         (owner.trim().is_empty()
             || self.run_id != owner
             || self.plan_type() != Some("graph")
-            || self.config.is_none()
+            || self.mode.compile_view().config.is_none()
             || self.phase.owns_publication())
         .then_some("Graph is no longer available for revision")
     }
@@ -184,7 +184,7 @@ impl Snapshot {
         if positions.turn.late_planner {
             return positions.turn.planner.and_then(|i| self.events[i].planning_summary());
         }
-        self.planning.as_ref()
+        self.mode.compile_view().planning.as_ref()
     }
 
     pub(crate) fn current_planning_id(&self) -> Option<&str> {
@@ -192,7 +192,7 @@ impl Snapshot {
         if self.indexes.review_history.read(&self.events).turn.late_planner {
             return self.current_planning().map(|p| p.planning_id.as_str());
         }
-        self.planning_id.as_deref()
+        self.mode.compile_view().planning_id.as_deref()
     }
 
     pub(crate) fn planner_projection(&self) -> PlannerProjection<'_> {
@@ -200,7 +200,7 @@ impl Snapshot {
         let plan = self.current_planning();
         let mut continuation = plan.filter(|p| p.status.as_deref() == Some("failed"))
             .ok_or(Ineligible).and_then(|failed| self.planner_continuation(failed));
-        let reviewing = self.review_graph.is_some();
+        let reviewing = self.mode.compile_view().review_graph.is_some();
         let delivery = self.review_delivery();
         let active = plan.filter(|p| {
             reviewing && p.status.as_deref() == Some("running")
@@ -232,13 +232,13 @@ impl Snapshot {
     /// A standalone follow-up has no automatic graph review of its own.
     fn review_delivery(&self) -> Option<Delivery<'_>> {
         if self.plan_type() != Some("graph")
-            || !self.config.as_ref().is_some_and(|config| config.post_task_review)
-            || (self.phase != RunPhase::Completed && self.review_graph.is_none())
+            || !self.mode.compile_view().config.as_ref().is_some_and(|config| config.post_task_review)
+            || (self.phase != RunPhase::Completed && self.mode.compile_view().review_graph.is_none())
             || !self.approved()
             || self.paused
             || self.stop_requested
             || self.activity_facts().has_active_executions()
-            || !self.feedback.pending.is_empty()
+            || !self.mode.compile_view().feedback.pending.is_empty()
             || !self.all_nodes_completed()
             || self.pending_planner_edit().is_some()
         {
@@ -305,7 +305,7 @@ impl Snapshot {
             || self
                 .planner_revision_blocker(summary.run_id.as_deref().unwrap_or_default())
                 .is_some()
-            || self.planning_id.as_ref() != Some(&summary.planning_id)
+            || self.mode.compile_view().planning_id.as_ref() != Some(&summary.planning_id)
         {
             return Err(Ineligible);
         }

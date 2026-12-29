@@ -140,7 +140,10 @@ export function usePlannerLifecycle({
         };
         const onEvent = createPlannerEventHandler({
           current, deleted: snapshots.isDeleted,
-          canPreview: () => !liveRevision && !(isContinuing && state.approved && liveWorkRef.current),
+          // A local preview has no capabilities. Recheck the committed
+          // observation as well, even before the next React render.
+          canPreview: () => !liveRevision && !(revisionId && state.approved &&
+            (liveWorkRef.current || snapshots.latest(revisionId)?.capabilities?.active)),
           preview: snapshots.updateView, setRoute: setRouteType, updateStream: setPlannerStream, queueStream: queuePlannerStream,
           confirm(runId, repository) {
             confirmedRun = runId;

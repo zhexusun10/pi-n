@@ -986,7 +986,7 @@ fn search_and_publication_keep_only_retained_execution_steers_after_replay() {
     assert_eq!(data.executions.iter().map(|e| (e.execution_id.as_str(), e.end_offset)).collect::<Vec<_>>(),
         [("fork", None), ("a", Some(prefix.len()))]);
 
-    let graph = state.graph.clone();
+    let graph = state.mode.compile_view().graph.clone();
     store.append(&mut state, EventKind::DraftEdited {
         graph: Graph::default(), config: test_config("/repo"), invalidated: Some(vec![]),
     }).unwrap();

@@ -857,6 +857,11 @@
   margin-top: 6px;
 }
 
+.context-menu-pin-swatch,
+.run-pin-dot {
+  background: currentColor;
+}
+
 .context-menu-pin-swatch {
   display: inline-block;
   width: 8px;
@@ -866,33 +871,28 @@
   flex-shrink: 0;
 }
 
-.context-menu-pin-swatch.is-color-accent,
-.run-pin-dot.is-color-accent {
-  background: var(--blue-accent-color);
+:is(.context-menu-pin-swatch, .run-pin-dot, .run-pin-icon).is-color-accent {
+  color: var(--blue-accent-color);
   --pin-glow: rgb(var(--blue-accent-rgb) / 55%);
 }
 
-.context-menu-pin-swatch.is-color-black,
-.run-pin-dot.is-color-black {
-  background: var(--pin-neutral, #18181B);
+:is(.context-menu-pin-swatch, .run-pin-dot, .run-pin-icon).is-color-black {
+  color: var(--pin-neutral, #18181B);
   --pin-glow: rgb(var(--neutral-ink-rgb) / 35%);
 }
 
-.context-menu-pin-swatch.is-color-coral,
-.run-pin-dot.is-color-coral {
-  background: var(--pi-coral, #F09082);
+:is(.context-menu-pin-swatch, .run-pin-dot, .run-pin-icon).is-color-coral {
+  color: var(--pi-coral, #F09082);
   --pin-glow: rgba(240, 144, 130, 0.55);
 }
 
-.context-menu-pin-swatch.is-color-blue,
-.run-pin-dot.is-color-blue {
-  background: var(--pi-blue, #4D9ABF);
+:is(.context-menu-pin-swatch, .run-pin-dot, .run-pin-icon).is-color-blue {
+  color: var(--pi-blue, #4D9ABF);
   --pin-glow: rgba(77, 154, 191, 0.55);
 }
 
-.context-menu-pin-swatch.is-color-yellow,
-.run-pin-dot.is-color-yellow {
-  background: var(--pi-yellow, #F1BE58);
+:is(.context-menu-pin-swatch, .run-pin-dot, .run-pin-icon).is-color-yellow {
+  color: var(--pi-yellow, #F1BE58);
   --pin-glow: rgba(241, 190, 88, 0.55);
 }
 

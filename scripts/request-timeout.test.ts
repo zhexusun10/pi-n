@@ -119,6 +119,8 @@ test("malformed file-change responses are rejected before they reach component s
     const item = { path: "file.txt", status: "modified", additions: 1, deletions: 0 };
     const malformedFiles = [
       { ...item, nodes: 1 }, { ...item, nodes: [null] },
+      { ...item, owners: 1 }, { ...item, owners: [null] },
+      { ...item, owners: [{ kind: "merger", value: { kind: "node" } }] },
       { ...item, executionIds: "execution" }, { ...item, oldPath: {} },
       { ...item, additions: -1 }, { ...item, deletions: "0" },
     ];

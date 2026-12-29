@@ -257,8 +257,8 @@ export function subscribeDesktopNotificationClicks(
 }
 
 /**
- * Notify when the app is unfocused or the user is reading another conversation.
- * On macOS and Windows, another workspace also qualifies from the landing page.
+ * Notify when the app is unfocused or the completed conversation isn't open,
+ * including while the user is on the landing page.
  *
  * - Tauri desktop: Rust checks native window focus/visibility and posts the
  *   notification (carrying `runId` for click navigation and honoring `sound`).

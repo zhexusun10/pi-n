@@ -466,7 +466,7 @@ impl Snapshot {
         let mut session_context: BTreeMap<String, SessionContext> = BTreeMap::new();
 
         let mut planning_turns: Vec<&PlanningSummary> = self.indexes.planning_turns.values().collect();
-        if let Some(planning) = &self.planning {
+        if let Some(planning) = &self.mode.compile_view().planning {
             let missing_turn = if planning.planning_id.is_empty() {
                 planning_turns.is_empty()
             } else {
@@ -519,7 +519,7 @@ impl Snapshot {
         let mut exec_tool_errors = 0;
         let mut exec_usage = TokenUsage::default();
 
-        for (position, exec) in self.executions.iter().chain(&self.mergers).enumerate() {
+        for (position, exec) in self.executions.iter().chain(&self.mode.compile_view().mergers).enumerate() {
             if let Some(metrics) = &exec.metrics {
                 exec_duration += metrics.duration_seconds;
                 exec_messages += metrics.assistant_messages;

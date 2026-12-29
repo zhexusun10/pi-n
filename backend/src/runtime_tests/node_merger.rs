@@ -92,6 +92,7 @@ fn node_merger_events_do_not_enter_publication_phase() {
     let mut merger = runtime.jobs().unwrap().remove(0).execution;
     merger.id = Uuid::new_v4().to_string();
     merger.node = "merge:task".into();
+    merger.merger_target = Some(crate::model::MergerTarget::Node("task".into()));
     runtime
         .emit(EventKind::MergerStarted {
             execution: merger.clone(),
@@ -101,7 +102,7 @@ fn node_merger_events_do_not_enter_publication_phase() {
     runtime
         .emit(EventKind::MergerFinished {
             execution_id: merger.id,
-            head: runtime.state.base.clone(),
+            head: runtime.state.mode.compile_view().base.clone(),
             output_bytes: 0,
             metrics: None,
         })
@@ -111,13 +112,13 @@ fn node_merger_events_do_not_enter_publication_phase() {
         runtime.state.nodes["task"].status, "running",
         "initial composition must not requeue its active node"
     );
-    assert!(runtime.state.publication.is_none());
+    assert!(runtime.state.mode.compile_view().publication.is_none());
 }
 
 fn running_repair(runtime: &mut Runtime) -> String {
     let id = Uuid::new_v4().to_string();
     let execution = serde_json::from_value(serde_json::json!({
-        "id": id, "node":"merge:task","attempt":1,"revision":runtime.state.nodes["task"].revision,
+        "id": id, "node":"merge:task", "mergerTarget": crate::model::MergerTarget::Node("task".into()),"attempt":1,"revision":runtime.state.nodes["task"].revision,
         "sessionId":id,"worktree":"merging","before":"base","status":"running","startedAt":1
     })).unwrap();
     runtime.emit_outputs(vec![
@@ -180,7 +181,7 @@ fn inline_terminal_rollback_does_not_release_the_parent_to_continue() {
     assert!(error.contains("lost merge terminal"));
     let state = runtime.store.load(&runtime.state.run_id).unwrap();
     assert_eq!(state.nodes["task"].revision, revision);
-    assert_eq!(state.mergers.last().unwrap().status, "failed");
+    assert_eq!(state.mode.compile_view().mergers.last().unwrap().status, "failed");
     assert!(matches!(&state.events.last().unwrap().kind,
         EventKind::MergerFailed { error, .. } if error.kind() == FailureKind::Persistence));
 }
@@ -192,13 +193,14 @@ fn running_merger_reserves_its_workspace() {
     let id = Uuid::new_v4().to_string();
     let path = source.parent().unwrap().join("merge-workspace");
     let merger = Execution {
+        merger_target: Some(crate::model::MergerTarget::Node("task".into())),
         id: id.clone(),
         node: "merge:task".into(),
         revision: 1,
         attempt: 1,
         session_id: id.clone(),
         worktree: path.to_string_lossy().into(),
-        before: runtime.state.base.clone(),
+        before: runtime.state.mode.compile_view().base.clone(),
         workspace_lineage: vec![],
         after: None,
         input: None,
@@ -284,6 +286,7 @@ fn failed_node_merger_marks_posterior_node_blocked_and_descendants_recover_on_no
     // Now start a merger for node "join".
     let merger_id = Uuid::new_v4().to_string();
     let merger = Execution {
+        merger_target: Some(crate::model::MergerTarget::Node("join".into())),
         id: merger_id.clone(),
         node: "merge:join".into(),
         revision: 1,
@@ -371,8 +374,13 @@ fn failed_node_merger_marks_posterior_node_blocked_and_descendants_recover_on_no
         .unwrap();
 
     // Emitting Started for "join" resets its blocked descendants to waiting.
-    let mut join_exec = merger.clone();
-    join_exec.node = "join".into();
+    let join_exec = Execution {
+        id: Uuid::new_v4().to_string(),
+        session_id: Uuid::new_v4().to_string(),
+        merger_target: None,
+        node: "join".into(),
+        ..merger
+    };
     runtime
         .emit(EventKind::Started {
             execution: join_exec,

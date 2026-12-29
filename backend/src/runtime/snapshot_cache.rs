@@ -309,7 +309,7 @@ impl Runtime {
         self.state
             .executions
             .iter()
-            .chain(&self.state.mergers)
+            .chain(&self.state.mode.compile_view().mergers)
             .find(|e| e.id == execution_id)
             .map(|e| e.output.len().max(e.output_bytes))
             .unwrap_or(0)

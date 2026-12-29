@@ -2,8 +2,9 @@
 //! safe for batch delivery after its projection is durable.
 use super::*;
 use std::path::Path;
+use crate::snapshot_view::graph::GraphView;
 
-pub(in crate::server) type GraphPreviewCallback = Arc<dyn Fn(&Graph) + Send + Sync>;
+pub(in crate::server) type GraphPreviewCallback = Arc<dyn Fn(&Graph, &GraphView, i64) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub(in crate::server) struct DraftPreview {
@@ -29,6 +30,13 @@ impl DraftPreview {
         owner: &str,
         candidate: Result<&Graph, &str>,
     ) -> bool {
+        self.publish_prepared(service, owner, candidate, None)
+    }
+
+    pub(in crate::server) fn publish_prepared(
+        &self, service: &Service, owner: &str, candidate: Result<&Graph, &str>,
+        prepared: Option<crate::model::Plan>,
+    ) -> bool {
         let mut runtime = match service.runtime.lock() {
             Ok(runtime) => runtime,
             Err(error) => {
@@ -48,9 +56,9 @@ impl DraftPreview {
             }
         };
         let previous = if self.review {
-            &runtime.state.review_graph
+            &runtime.state.mode.compile_view().review_graph
         } else {
-            &runtime.state.preview_graph
+            &runtime.state.mode.compile_view().preview_graph
         };
         if previous.as_ref() != Some(graph) {
             let graph = graph.clone();
@@ -65,9 +73,17 @@ impl DraftPreview {
                 return false;
             }
         }
-        drop(runtime);
+        let state = &runtime.state;
+        let plan = &state.mode.compile_view().preview_plan;
+        if let Some(plan_data) = prepared {
+            let _ = plan.set(Some(plan_data));
+        }
         if let Some(callback) = &self.callback {
-            callback(graph);
+            let plan = plan.get_or_init(|| crate::compiler::compile(graph, false).ok());
+            let Some(view) = GraphView::capture(state, graph, plan.as_ref()) else { return false };
+            let cursor = state.event_cursor();
+            drop(runtime);
+            callback(graph, &view, cursor);
         }
         true
     }

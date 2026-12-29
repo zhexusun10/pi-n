@@ -114,7 +114,7 @@ impl Snapshot {
         let summary = evidence.and_then(Event::planning_summary);
         let stopped_planner = summary
             .is_some_and(|p| p.stopped_by_user && p.status.as_deref() == Some("failed"));
-        let background = self.phase == P::Planning && self.review_graph.is_some()
+        let background = self.phase == P::Planning && self.mode.compile_view().review_graph.is_some()
             && self.approved() && self.all_nodes_completed();
         let status = if activity.has_active_executions() || activity.publishing
             || (activity.planner_running && !background) || self.phase == P::LaunchingResult
@@ -136,7 +136,7 @@ impl Snapshot {
                 P::NeedsAttention | P::PublicationFailed | P::PlanningFailed | P::Failed => Failed,
                 P::Paused | P::Completed | P::Followup if worker_failure => Failed,
                 P::Followup if self.scheduling_in_progress()
-                    || self.nodes.values().any(|n| matches!(n.status.as_str(), "waiting" | "dirty")) => Pending,
+                    || self.nodes.values().any(|n| n.status.ready()) => Pending,
                 P::Planning if background => Completed,
                 P::AwaitingApproval if self.awaiting_approval() => AwaitingApproval,
                 P::Completed | P::Followup => Completed,
@@ -161,7 +161,7 @@ impl Snapshot {
                     // time. The Run's original approval preference can differ.
                     let manual = match &answer.kind {
                         EventKind::PlannerReviewFinished { approval_required, .. } => *approval_required,
-                        _ => self.config.as_ref().is_some_and(|c| !c.auto_approve),
+                        _ => self.mode.compile_view().config.as_ref().is_some_and(|c| !c.auto_approve),
                     };
                     if answer.sequence != sequence || !manual {
                         return None;
@@ -190,7 +190,7 @@ impl Snapshot {
         }
         let (execution_id, attempts) = match &event.kind {
             EventKind::Finished { execution_id, .. } => (execution_id, &self.executions),
-            EventKind::MergerFinished { execution_id, .. } => (execution_id, &self.mergers),
+            EventKind::MergerFinished { execution_id, .. } => (execution_id, &self.mode.compile_view().mergers),
             _ => return None,
         };
         (status == TurnStatus::Completed && PlanningSummary::valid_id(execution_id)

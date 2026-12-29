@@ -14,7 +14,7 @@ pub(super) struct Admitted {
     pub repository: PathBuf,
     pub source: Arc<Mutex<()>>,
     pub original_goal: String,
-    pub original_graph: Option<Graph>,
+    pub original_graph: Option<Arc<crate::compiler::CompiledGraph>>,
     pub continuation: Option<RetainedDraft>,
     pub started: Instant,
     pub created_at: u64,
@@ -105,7 +105,7 @@ fn bind_replacement(state: &Snapshot, request: &mut TurnRequest) -> ApiResult<Op
     }
 }
 
-fn bind_run(runtime: &Runtime, request: &mut TurnRequest) -> ApiResult<(TurnKind, Option<Graph>)> {
+fn bind_run(runtime: &Runtime, request: &mut TurnRequest) -> ApiResult<(TurnKind, Option<Arc<crate::compiler::CompiledGraph>>)> {
     let Some((run_id, intent)) = request.target.revision() else {
         runtime.apply_graph_settings(&mut request.config)?;
         return Ok((TurnKind::New, None));
@@ -118,7 +118,7 @@ fn bind_run(runtime: &Runtime, request: &mut TurnRequest) -> ApiResult<(TurnKind
     if kind == TurnKind::Review {
         request.target.pin_review(runtime.state.event_cursor());
     }
-    Ok((kind, Some(runtime.state.graph.clone())))
+    Ok((kind, Some(runtime.state.compiled_handle().clone())))
 }
 
 fn target_error(error: PlannerTargetError) -> ApiError {
@@ -175,11 +175,14 @@ fn planner_continuation_detects_graph_changes_from_opening_message_edits() {
         },
     };
     let mut state = Snapshot {
+        mode: crate::model::CompileState {
+            config: Some(request.config.clone()),
+            planning_id: Some(planning.planning_id.clone()),
+            planning: Some(planning.clone()),
+            ..Default::default()
+        }.into(),
         run_id: "run".into(),
         lifecycle: crate::model::RunState::fixture("completed", true),
-        config: Some(request.config.clone()),
-        planning_id: Some(planning.planning_id.clone()),
-        planning: Some(planning.clone()),
         events: vec![Event {
             sequence: 1,
             timestamp: 1,

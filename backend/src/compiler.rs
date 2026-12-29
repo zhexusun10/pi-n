@@ -1,7 +1,12 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+mod compiled;
+pub use compiled::CompiledGraph;
 mod dependencies;
+mod edit;
+pub use edit::edit_graph_json;
+pub(crate) use edit::EditRequest;
 mod ir;
 mod revision;
 mod topology;

@@ -158,7 +158,7 @@ fn check_cleaned_edit(git: bool, cleanup: Cleanup) {
     let edit = edit_and_run(&mut rt, &source, &original);
     assert!(!edit.in_source() && !edit.inherits_workspace() && edit.retained_workspace().is_none());
     assert_eq!(edit.config.environment.is_some(), git);
-    assert_eq!(edit.plan.environment.selected, rt.state.environment_baseline);
+    assert_eq!(edit.plan.environment.selected, rt.state.mode.compile_view().environment_baseline);
     assert!(edit.plan.environment.previous_launch.is_none());
     assert_eq!(edit.execution.before, edit.expected_source_head);
     assert_ne!(edit.execution.worktree, old.worktree);

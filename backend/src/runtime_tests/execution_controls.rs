@@ -253,7 +253,7 @@ fn manual_node_pause_is_replayable_and_does_not_disguise_an_unrelated_failure() 
     runtime
         .finish(
             &continued_left.execution,
-            Ok((runtime.state.base.clone(), "resumed".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "resumed".into())),
         )
         .unwrap();
     runtime.jobs().unwrap();
@@ -322,13 +322,13 @@ fn explicit_pause_wins_a_completion_race_without_publishing_a_result() {
     runtime
         .finish(
             &job.execution,
-            Ok((runtime.state.base.clone(), "racing success".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "racing success".into())),
         )
         .unwrap();
     assert_eq!(runtime.state.phase, "paused");
     assert!(runtime.state.nodes["task"].head.is_none());
     assert!(runtime.state.executions[0].after.is_none());
-    assert!(runtime.state.publication.is_none());
+    assert!(runtime.state.mode.compile_view().publication.is_none());
     assert_eq!(
         crate::snapshot_view::snapshot_metadata(&runtime.state).unwrap()["nodes"]["task"]["status"],
         "paused"

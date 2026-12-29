@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { isMacosPlatform, isWindowsPlatform, isWindowsTauriDesktop } from "../../services/desktopPlatform";
 import { attachmentApi } from "../../services/backend/attachments";
-import { liveQueue, type ConversationCursor } from "../../features/conversation/domain/composerTarget";
+import { attachmentTarget, liveQueue, type ConversationCursor } from "../../features/conversation/domain/composerTarget";
 import { ComposerDrafts } from "../../services/composerDrafts";
 import { useStreamingBehavior } from "../../services/displayPreferences";
 import { useComposerCommands } from "../../hooks/useComposerCommands";
@@ -619,7 +619,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         setIsPreparing(true);
         try {
           const prepared = await prepareSubmission({ attachments: submittedAttachments, restoredImages,
-            repository, runId, node, drafts: submitDrafts, key: submitKey, isCurrent,
+            repository, runId, target: attachmentTarget(destination), drafts: submitDrafts, key: submitKey, isCurrent,
             upload: attachmentApi.writeWorkspaceFile });
           if (!prepared || !isCurrent()) return;
           ({ structuredImages, externalFiles, fileMentions } = prepared);

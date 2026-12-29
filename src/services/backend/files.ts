@@ -1,3 +1,4 @@
+import { isActor } from "../../lib/actor";
 import { t } from "../../i18n";
 import type { FileChangeSummary, FileDiffRequest, LocalFileRequest, OpenWorkspaceFileRequest } from "../../types";
 import { metadata } from "./metadata";
@@ -11,7 +12,8 @@ function invalidSummary(summary: FileChangeSummary) {
       !file || typeof file.path !== "string" || !["added", "modified", "deleted", "renamed"].includes(file.status) ||
       (file.oldPath !== undefined && typeof file.oldPath !== "string") ||
       (file.contentVersion !== undefined && typeof file.contentVersion !== "string") ||
-      !optionalStrings(file.nodes) || !optionalStrings(file.executionIds) ||
+      "nodes" in file || (file.owners !== undefined && (!Array.isArray(file.owners) || !file.owners.every(isActor))) ||
+      !optionalStrings(file.executionIds) ||
       [file.additions, file.deletions].some(value => !Number.isSafeInteger(value) || value < 0)) ||
     [summary.totalFiles, summary.addedCount, summary.modifiedCount,
       summary.deletedCount, summary.renamedCount, summary.totalAdditions,

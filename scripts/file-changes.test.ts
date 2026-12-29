@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   cacheFileChangeSummary,
+  fileChangeRequest,
+  sameFileChange,
   getCachedFileChangeSummary,
   invalidateFileChangeSummaryCache,
 } from "../src/services/fileChanges.ts";
-import { defaultConfig, emptySnapshot } from "../src/types.ts";
+import { defaultConfig, emptySnapshot, type Actor, type FileChangeItem } from "../src/types.ts";
 import { referencedFileChange } from "../src/services/referencedFileChange.ts";
 import { highlightDiffLines } from "../src/lib/diffSyntax.ts";
 import { summarizeActivityGroup } from "../src/services/activitySummary.ts";
@@ -70,6 +72,43 @@ test("an exact Markdown path seeks across sorted pages without scanning every fi
   const file = await referencedFileChange(state, scope, "src/1188.ts", new AbortController().signal);
   assert.equal(file?.path, "src/1188.ts");
   assert.ok(reads.mock.callCount() <= 5);
+});
+
+test("file owners are strict tagged identities at the API, diff, open and memoization boundaries", async t => {
+  const actors: Actor[] = [
+    { kind: "planner" },
+    { kind: "task", value: "planner" },
+    { kind: "task", value: "merger" },
+    { kind: "task", value: "merge:task" },
+    { kind: "merger", value: { kind: "publication" } },
+    { kind: "merger", value: { kind: "node", value: "task" } },
+    { kind: "merger", value: { kind: "node", value: "planner" } },
+  ];
+  const row: FileChangeItem = { path: "same.ts", status: "modified", additions: 1, deletions: 0 };
+  let scope: Record<string, unknown> = { owners: actors };
+  t.mock.method(globalThis, "fetch", async () => Response.json({
+    result: fixtureFileChanges({ runId: "run" }, fixtureFileChangeSummary([{ ...row, ...scope }])),
+  }));
+  const read = () => fileApi.getFileChanges("run");
+  const [item] = (await read()).summary.files;
+  assert.deepEqual(fileChangeRequest("run", item), { runId: "run", path: "same.ts", owners: actors });
+  assert.deepEqual(fileChangeRequest("run", item, ["exec"]), {
+    runId: "run", path: "same.ts", executionIds: ["exec"], owners: actors,
+  });
+  for (const [i, actor] of actors.entries()) {
+    for (const [j, copy] of structuredClone(actors).entries()) {
+      assert.equal(sameFileChange({ ...row, owners: [actor] }, { ...row, owners: [copy] }), i === j);
+    }
+  }
+  for (scope of [
+    { nodes: ["planner"] }, { owners: ["planner"] }, { owners: [{ kind: "planner", value: "planner" }] },
+    { owners: [{ kind: "task", value: "" }] }, { owners: [{ kind: "merger", value: "merge:task" }] },
+    { owners: [{ kind: "merger", value: { kind: "publication", value: "x" } }] },
+    { owners: [{ kind: "merger", value: { kind: "node", value: "x", extra: "y" } }] },
+    { owners: [{ kind: "unknown" }] }, { owners: null },
+  ]) {
+    await assert.rejects(read(), /Invalid file changes/);
+  }
 });
 
 test("file-change reads reject missing totals, ordering and page boundaries", async t => {
@@ -257,7 +296,7 @@ test("file-change summaries bound retained payloads and keep recently read scope
   // Real reviews may contain generated trees with long paths and many owners.
   const huge = fixtureFileChangeSummary(Array.from({ length: 20_000 }, (_, i) => ({
     path: `${"directory/".repeat(50)}${i}.ts`, status: "modified", additions: 1, deletions: 1,
-    nodes: ["worker"], executionIds: ["attempt"],
+    owners: [{ kind: "task", value: "worker" }], executionIds: ["attempt"],
   })));
   try {
     cacheFileChangeSummary("huge", "run", huge);

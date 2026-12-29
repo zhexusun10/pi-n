@@ -36,7 +36,7 @@ fn store(runtime: &Runtime) -> Environments {
         &runtime.state.run_id,
         runtime
             .state
-            .config
+            .mode.compile_view().config
             .as_ref()
             .unwrap()
             .environment

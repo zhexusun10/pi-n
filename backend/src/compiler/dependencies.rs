@@ -1,31 +1,40 @@
-//! Borrow one direction of a graph for the duration of a decision. No cache to
-//! invalidate on draft edits, rollback or checkpoint replay.
+//! Directed dependency adjacency. Each compiled revision owns both indexes.
+//! Standalone graph tools may also construct a single direction on demand.
 use super::{BTreeSet, Graph, HashMap};
 
-pub(crate) struct DependencyIndex<'g> {
-    adjacent: HashMap<&'g str, Vec<&'g str>>,
+#[derive(Debug, Default)]
+pub(crate) struct DependencyIndex {
+    adjacent: HashMap<String, Vec<String>>,
 }
 
-impl<'g> DependencyIndex<'g> {
-    pub fn children(graph: &'g Graph) -> Self {
+impl DependencyIndex {
+    pub fn children(graph: &Graph) -> Self {
         Self::build(graph, |edge| (&edge.from, &edge.to))
     }
 
-    pub fn parents(graph: &'g Graph) -> Self {
+    pub fn parents(graph: &Graph) -> Self {
         Self::build(graph, |edge| (&edge.to, &edge.from))
     }
 
-    fn build(graph: &'g Graph, endpoints: impl Fn(&'g super::Edge) -> (&'g str, &'g str)) -> Self {
-        let mut adjacent: HashMap<_, Vec<_>> = HashMap::new();
+    fn build(graph: &Graph, endpoints: impl Fn(&super::Edge) -> (&str, &str)) -> Self {
+        let mut index = Self::default();
         for edge in graph.edges.iter().filter(|edge| !edge.feedback) {
             let (from, to) = endpoints(edge);
             // Preserve graph order for workspace composition and dispatch.
-            adjacent.entry(from).or_default().push(to);
+            index.connect(from, to);
         }
-        Self { adjacent }
+        index
     }
 
-    pub fn neighbors(&self, id: &str) -> &[&'g str] {
+    pub(super) fn connect(&mut self, from: &str, to: &str) {
+        if let Some(edges) = self.adjacent.get_mut(from) {
+            edges.push(to.to_owned());
+        } else {
+            self.adjacent.insert(from.to_owned(), vec![to.to_owned()]);
+        }
+    }
+
+    pub fn neighbors(&self, id: &str) -> &[String] {
         self.adjacent.get(id).map_or(&[], Vec::as_slice)
     }
 
@@ -36,7 +45,7 @@ impl<'g> DependencyIndex<'g> {
         while let Some(id) = pending.pop() {
             if !seen.contains(id) {
                 seen.insert(id.to_owned());
-                pending.extend_from_slice(self.neighbors(id));
+                pending.extend(self.neighbors(id).iter().map(String::as_str));
             }
         }
         seen

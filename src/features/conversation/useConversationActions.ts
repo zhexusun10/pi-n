@@ -23,6 +23,7 @@ import type { RunForeground } from "../../hooks/useRunForeground";
 import type { RunContext } from "./application/runPublication";
 import type { ConfirmModalState } from "../../components/modals/ConfirmModal";
 import type { RunReceipts } from "./useRunReceipts";
+import { canRestartDirect } from "./domain/nodeRecovery";
 
 interface Options extends Pick<RunContext, "index" | "snapshots"> {
   state: Snapshot;
@@ -138,13 +139,12 @@ export function useConversationActions({
 
   // Only a lost typed Home prompt offers a text copy. Recheck both the
   // originating action and the destination draft, including other windows.
+  const visit = foregroundGeneration.current;
+  const connection = snapshots.connection;
   const restartDirect = (runId: string, copy: boolean) => {
-    const view = snapshots.getView();
-    const hint = view.workbench?.directRecovery;
-    if (runNavigation.pendingId || view.runId !== runId || view.planType !== "serial" ||
-        !hint || hint.recoverySequence !== view.eventCursor ||
-        (hint.action !== "new" && hint.action !== "reinvoke")) return;
-    const text = copy && hint.action === "new" ? stripManagedAttachmentMentions(view.originalGoal) : "";
+    if (connection.aborted || visit !== foregroundGeneration.current || runNavigation.pendingId ||
+        state.runId !== runId || !canRestartDirect(state, snapshots.getView(), snapshots.latest(runId), copy)) return;
+    const text = copy ? stripManagedAttachmentMentions(state.originalGoal) : "";
     handleNewConversation();
     if (!text) return;
     const key = landingDraftKey(config.repository);
@@ -265,6 +265,6 @@ export function useConversationActions({
     setGroupCollapsed: useStableCallback((key: string, collapsed: boolean) => index.setGroupCollapsed(config.repository, key, collapsed)),
     deleteRun: useStableCallback(handleDeleteRunConfirm), deleteRuns: useStableCallback(handleBatchDeleteConfirm),
     newConversation: useStableCallback(handleNewConversation),
-    restartDirect: useStableCallback(restartDirect),
+    restartDirect,
   };
 }

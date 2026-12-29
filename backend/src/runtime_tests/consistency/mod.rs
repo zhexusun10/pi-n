@@ -51,7 +51,7 @@ fn stop(rt: &mut Runtime) {
         .state
         .executions
         .iter()
-        .chain(&rt.state.mergers)
+        .chain(&rt.state.mode.compile_view().mergers)
         .filter(|e| e.status == "running")
         .map(|e| e.id.clone())
         .collect();
@@ -171,7 +171,7 @@ fn run(graph: Graph, trace: &[Op]) -> Snapshot {
                 if held {
                     assert_eq!(rt.state.event_cursor(), cursor);
                 } else {
-                    assert!(rt.state.feedback.pending.is_empty());
+                    assert!(rt.state.mode.compile_view().feedback.pending.is_empty());
                 }
             }
             Pause => {
@@ -192,7 +192,7 @@ fn run(graph: Graph, trace: &[Op]) -> Snapshot {
                 stopped = false;
             }
             Revision => {
-                let mut revised = rt.state.graph.clone();
+                let mut revised = rt.state.mode.compile_view().graph.clone();
                 revised.nodes[0].task = "new generation".into();
                 rt.revise_graph(
                     revised,
@@ -232,6 +232,7 @@ fn run(graph: Graph, trace: &[Op]) -> Snapshot {
                 let id = Uuid::new_v4().to_string();
                 rt.emit(EventKind::MergerStarted {
                     execution: Execution {
+                        merger_target: Some(crate::model::MergerTarget::Node("task".into())),
                         node: "merge:task".into(),
                         session_id: id.clone(),
                         id,
@@ -241,7 +242,7 @@ fn run(graph: Graph, trace: &[Op]) -> Snapshot {
                 .unwrap();
             }
             Repair => {
-                let merger = &rt.state.mergers[0];
+                let merger = &rt.state.mode.compile_view().mergers[0];
                 let active = merger.status == "running";
                 let id = merger.id.clone();
                 let result = rt.finish_merger(&id, Ok("repaired".into()));
@@ -257,8 +258,8 @@ fn run(graph: Graph, trace: &[Op]) -> Snapshot {
                 }
             }
             Resolve => {
-                let blocked = rt.state.nodes["task"].status == "blocked";
-                let active = rt.state.mergers.iter().any(|m| m.status == "running");
+                let blocked = rt.state.nodes["task"].status == crate::model::NodePhase::Blocked;
+                let active = rt.state.mode.compile_view().mergers.iter().any(|m| m.status == "running");
                 if blocked && !active {
                     rt.resolved("task").unwrap();
                     assert_eq!(rt.state.nodes["task"].status, "dirty");

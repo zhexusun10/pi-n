@@ -1,4 +1,4 @@
-use super::{argument, open_file_context, open_file_roots, ApiError, ApiResult, OpenFileContext, Service};
+use super::{argument, open_file_context, open_file_roots, owner_selected, ApiError, ApiResult, OpenFileContext, Service};
 use crate::{
     file_changes::{retained_transcript, Attempt, ChangeHistory, PublishedPath, Writer},
     file_changes::file_diff::{
@@ -7,7 +7,7 @@ use crate::{
         FileDiffResult, ParsedFileDiff, PreviewAccumulator, TranscriptDiffAccumulator,
         MAX_DIFF_LINES_PER_FILE,
     },
-    model::Snapshot,
+    model::{Actor, Snapshot},
 };
 use std::{
     path::{Path, PathBuf},
@@ -21,7 +21,7 @@ const MAX_MEASURED_RECORD_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Clone)]
 struct DiffExecution {
     id: String,
-    node: String,
+    owner: Actor,
     worktree: PathBuf,
     before: String,
     after: Option<String>,
@@ -49,8 +49,11 @@ impl Attempt for DiffExecution {
 }
 
 impl FileDiffContext {
-    fn select(&self, scope: Option<&[String]>) -> Vec<&DiffExecution> {
-        self.history.select(self.executions.iter(), scope)
+    fn select(&self, scope: Option<&[String]>, owners: &[Actor]) -> Vec<&DiffExecution> {
+        self.history.select(
+            self.executions.iter().filter(|exec| owner_selected(owners, &exec.owner)),
+            scope,
+        )
     }
 }
 
@@ -67,17 +70,14 @@ fn scoped_diff_context(state: &Snapshot, store_root: PathBuf, scope: Option<&[St
         run_id: state.run_id.clone(),
         base: state.publication_base().to_string(),
         repository,
-        executions: state
-            .executions
-            .iter()
-            .chain(state.mergers.iter())
+        executions: state.attempts()
             .map(|exec| {
                 let retained_end = history.limit(&exec.id);
                 // Neither an immutable commit nor a saved Direct preview is
                 // evidence for a *prefix* of the original attempt.
                 DiffExecution {
                     id: exec.id.clone(),
-                    node: exec.node.clone(),
+                    owner: exec.actor(),
                     worktree: PathBuf::from(&exec.worktree),
                     before: if retained_end.is_none() { exec.before.clone() } else { String::new() },
                     after: exec.after.clone().filter(|_| retained_end.is_none()),
@@ -230,47 +230,16 @@ fn transcript_reader(context: &FileDiffContext) -> Option<crate::store::Reader> 
 fn resolve_transcript_diff(
     context: &FileDiffContext,
     scope: Option<&[String]>,
-    nodes: &[String],
+    owners: &[Actor],
     path: &str,
     old_path: Option<&str>,
 ) -> Option<ParsedFileDiff> {
     let reader = transcript_reader(context);
 
-    let selected = context.select(scope);
+    let selected = context.select(scope, owners);
     let try_target = |target: &str| -> Option<ParsedFileDiff> {
-        if scope.is_some() {
-            return extract_transcript_diff_for_target(
-                context,
-                reader.as_deref(),
-                &selected,
-                false,
-                target,
-                false,
-            );
-        }
-
-        let active = &selected;
-
-        if !nodes.is_empty() {
-            let include_planner = nodes.iter().any(|node| node == "planner");
-            let owned: Vec<&DiffExecution> = active
-                .iter()
-                .copied()
-                .filter(|exec| nodes.contains(&exec.node))
-                .collect();
-            if let Some(diff) = extract_transcript_diff_for_target(
-                context,
-                reader.as_deref(),
-                &owned,
-                include_planner,
-                target,
-                false,
-            ) {
-                return Some(diff);
-            }
-        }
-
-        extract_transcript_diff_for_target(context, reader.as_deref(), active, true, target, false)
+        let planner = scope.is_none() && owner_selected(owners, &Actor::Planner);
+        extract_transcript_diff_for_target(context, reader.as_deref(), &selected, planner, target, false)
     };
 
     try_target(path).or_else(|| {
@@ -466,7 +435,7 @@ fn recorded_direct_diff(
 fn resolve_file_diff(
     context: &FileDiffContext,
     scope: Option<&[String]>,
-    nodes: &[String],
+    owners: &[Actor],
     path: &str,
     old_path: Option<&str>,
     status: Option<&str>,
@@ -474,7 +443,7 @@ fn resolve_file_diff(
     crate::file_changes::hydrate_run(&context.store_root, &context.run_id)?;
     let unavailable = ParsedFileDiff::unavailable;
     if scope.is_some() {
-        let selected = context.select(scope);
+        let selected = context.select(scope, owners);
         // Prefer live working-tree diff on a running attempt, then the full
         // before..after span across attempts, then individual attempts newest-first.
         if let Some(running) = selected.iter().rev().find(|exec| exec.status == "running") {
@@ -529,8 +498,8 @@ fn resolve_file_diff(
             }
         }
     } else {
-        let active = context.select(None);
-        let include_planner = nodes.is_empty() || nodes.iter().any(|node| node == "planner");
+        let active = context.select(None, owners);
+        let include_planner = owner_selected(owners, &Actor::Planner);
 
         // Compare against the last snapshot that changed this path. A later
         // batch may already include a Planner rewrite in its source base.
@@ -571,14 +540,12 @@ fn resolve_file_diff(
             let direct_owners: Vec<&DiffExecution> = active
                 .iter()
                 .copied()
-                .filter(|exec| {
-                    exec.before.is_empty() && (nodes.is_empty() || nodes.contains(&exec.node))
-                })
+                .filter(|exec| exec.before.is_empty())
                 .collect();
             // Recorded shared-source previews remain usable after reclamation.
             // A private owner, however, may have superseded the transcript.
-            if missing && nodes.iter().any(|node| {
-                node != "planner" && !direct_owners.iter().any(|exec| exec.node == *node)
+            if missing && owners.iter().any(|owner| {
+                owner != &Actor::Planner && !direct_owners.iter().any(|exec| exec.owner == *owner)
             }) {
                 return Ok(unavailable());
             }
@@ -586,7 +553,7 @@ fn resolve_file_diff(
                 // Without explicit owners the shared-source executions may be
                 // unrelated. Do not replay a pre-publication Planner write
                 // merely because some other file has a saved Direct preview.
-                let use_planner = include_planner && (!missing || !nodes.is_empty());
+                let use_planner = include_planner && (!missing || !owners.is_empty());
                 if let Some(diff) = recorded_direct_diff(context, &direct_owners, use_planner, path, old_path) {
                     if has_diff(&diff) {
                         return Ok(diff);
@@ -598,8 +565,8 @@ fn resolve_file_diff(
             }
             // Planner edits can already be in the first source snapshot.
             // They have no publication delta; use recorded evidence, never live files.
-            if nodes.iter().any(|node| node == "planner") {
-                if let Some(diff) = resolve_transcript_diff(context, None, nodes, path, old_path) {
+            if owners.contains(&Actor::Planner) {
+                if let Some(diff) = resolve_transcript_diff(context, None, owners, path, old_path) {
                     return Ok(diff);
                 }
             }
@@ -609,35 +576,20 @@ fn resolve_file_diff(
             return Ok(ParsedFileDiff::default());
         }
 
-        let owners: Vec<_> = active.iter().copied()
-            .filter(|exec| nodes.is_empty() || nodes.contains(&exec.node)).collect();
         // A retained Planner write belongs to the active transcript branch.
         // The checkout can still contain the abandoned suffix or later edits.
-        if owners.is_empty() && include_planner {
+        if active.is_empty() && include_planner {
             if let Some(diff) = extract_transcript_diff_for_target(context, None, &[], true, path, false) {
                 return Ok(diff);
             }
         }
-        if let Some(exec) = owners.last().filter(|exec| !exec.before.is_empty()) {
+        if let Some(exec) = active.last().filter(|exec| !exec.before.is_empty()) {
             if let Some(diff) = planner_rewrite_after(context.history.execution(*exec)) {
                 return Ok(diff);
             }
         }
-        let selected = if owners.is_empty() && !nodes.iter().any(|node| node == "planner") {
-            active.as_slice()
-        } else {
-            owners.as_slice()
-        };
-        if let Some(diff) = recorded_direct_diff(context, selected, include_planner, path, old_path) {
+        if let Some(diff) = recorded_direct_diff(context, &active, include_planner, path, old_path) {
             return Ok(diff);
-        }
-        // Try executions belonging to the file's owning nodes first, then any active execution.
-        if !nodes.is_empty() {
-            for exec in active.iter().rev().filter(|exec| nodes.contains(&exec.node)) {
-                if let Some(diff) = try_execution_diff(exec, &context.repository, path, old_path) {
-                    return Ok(diff);
-                }
-            }
         }
         for exec in active.iter().rev() {
             if let Some(diff) = try_execution_diff(exec, &context.repository, path, old_path) {
@@ -649,11 +601,11 @@ fn resolve_file_diff(
     // A discarded suffix can still be present on disk, even when the cut
     // retained no readable attempts at all.
     if scope.is_none() && context.history.edited() {
-        return Ok(resolve_transcript_diff(context, scope, nodes, path, old_path).unwrap_or_else(unavailable));
+        return Ok(resolve_transcript_diff(context, scope, owners, path, old_path).unwrap_or_else(unavailable));
     }
 
     // Live fallback for source-direct runs and planner writes.
-    let roots = open_file_roots(&context.open_file, scope, nodes).ok();
+    let roots = open_file_roots(&context.open_file, scope, owners).ok();
     if let Some(roots) = &roots {
         for root in roots {
             if !context.base.is_empty() {
@@ -681,7 +633,7 @@ fn resolve_file_diff(
     // Reconstruct edits/writes from the execution/planning JSONL transcripts
     // when Git diff is empty or unavailable (serial/source-direct runs whose
     // changes were committed, plain folders, planner writes, or reclaimed slots).
-    if let Some(diff) = resolve_transcript_diff(context, scope, nodes, path, old_path) {
+    if let Some(diff) = resolve_transcript_diff(context, scope, owners, path, old_path) {
         return Ok(diff);
     }
 
@@ -724,10 +676,10 @@ pub(super) fn get_file_diff(
         return Err("Specify executionId or executionIds, not both".into());
     }
     let scope = execution_ids.or_else(|| execution_id.map(|id| vec![id]));
-    let nodes: Vec<String> = body
-        .get("nodes")
+    let owners: Vec<Actor> = body
+        .get("owners")
         .filter(|value| !value.is_null())
-        .map(|_| argument(body, "nodes"))
+        .map(|_| argument(body, "owners"))
         .transpose()?
         .unwrap_or_default();
 
@@ -760,7 +712,7 @@ pub(super) fn get_file_diff(
     let parsed = resolve_file_diff(
         &context,
         scope.as_deref(),
-        &nodes,
+        &owners,
         &path,
         old_path.as_deref(),
         status.as_deref(),
@@ -795,14 +747,13 @@ mod tests {
         Snapshot {
             run_id: run.to_owned(),
             lifecycle: crate::model::RunState::direct_fixture("running"),
-            direct: Some(crate::model::DirectState {
+            mode: crate::model::RunData::Direct(crate::model::DirectState {
                 config: crate::model::DirectConfig {
                     repository: repo.to_string_lossy().into_owned(),
                     model: "test".into(),
                     ..Default::default()
                 },
             }),
-            isolated_workspaces: Some(false),
             nodes: [("task".into(), Default::default())].into(),
             ..Default::default()
         }
@@ -858,7 +809,7 @@ mod tests {
         let end = serde_json::json!({ "type":"tool_execution_end", "toolCallId":"move", "toolName":"bash", (FIELD):evidence.take("move").unwrap() });
         let log = format!("{start}\n{end}\n");
         let summary =
-            crate::file_changes::parse_jsonl_file_changes(&log, "task", "exec", work, work, false);
+            crate::file_changes::parse_jsonl_file_changes(&log, Some(&Actor::Task("task".into())), "exec", work, work, false);
         let [row] = summary.files.as_slice() else {
             panic!("{:?}", summary.files)
         };
@@ -903,7 +854,7 @@ mod tests {
         fs::write(repo.join("pending.txt"), "pending\n").unwrap();
         let log = concat!(r#"{"type":"tool_execution_start","toolCallId":"b","toolName":"bash","args":{"command":"tee notes.txt pending.txt"}}"#, "\n",
             r#"{"type":"tool_execution_end","toolCallId":"b","toolName":"bash","isError":false}"#, "\n");
-        crate::file_changes::update_from_log_chunk(&run, &exec.id, "task", work, work, log, true);
+        crate::file_changes::update_from_log_chunk(&run, &exec.id, Some(&Actor::Task("task".into())), work, work, log, true);
         exec.status = "completed".into();
         crate::file_changes::settle_execution(&run, &exec, work);
         crate::file_changes::persist_run(temp.path(), &run).unwrap();
@@ -960,7 +911,7 @@ mod tests {
             exec.output = format!("{}\n{}\n", serde_json::json!({
                 "type": "tool_execution_start", "toolCallId": "call", "toolName": tool, "args": args,
             }), serde_json::json!({"type": "tool_execution_end", "toolCallId": "call", "isError": false}));
-            crate::file_changes::update_from_log_chunk(&run, &id, "task", work, work, &exec.output, true);
+            crate::file_changes::update_from_log_chunk(&run, &id, Some(&Actor::Task("task".into())), work, work, &exec.output, true);
             exec.status = "completed".into();
             crate::file_changes::settle_execution(&run, &exec, work);
             // Every turn starts after its predecessor, but the clock goes backwards.
@@ -1007,7 +958,7 @@ mod tests {
         let pending = json!({"type":"tool_execution_start", "toolCallId":"edit",
                              "toolName":"edit", "args":{"path":path}});
         let pending = changes::parse_jsonl_file_changes(
-            &pending.to_string(), "task", &exec.id, work, work, true,
+            &pending.to_string(), Some(&Actor::Task("task".into())), &exec.id, work, work, true,
         );
         let pending = changes::filter_display_ignored(pending, &state);
         assert_eq!(pending.active_file_path.as_deref(), Some(path));
@@ -1029,7 +980,7 @@ mod tests {
             let end = json!({"type":"tool_execution_end","toolCallId":id,"toolName":tool,(FIELD):evidence.take(id).unwrap()});
             exec.output.push_str(&format!("{start}\n{end}\n"));
         }
-        changes::update_from_log_chunk(&run, &exec.id, "task", work, work, &exec.output, true);
+        changes::update_from_log_chunk(&run, &exec.id, Some(&Actor::Task("task".into())), work, work, &exec.output, true);
         let check = |exec: &crate::model::Execution| {
             let state = Snapshot {
                 executions: vec![exec.clone()],
@@ -1132,10 +1083,13 @@ mod tests {
         let run = uuid::Uuid::new_v4().to_string();
         let ids = ["first", "second"];
         let mut state = Snapshot {
+            mode: crate::model::CompileState {
+                isolated_workspaces: Some(false),
+                config: Some(serde_json::from_value(json!({"repository":root, "model":"test"})).unwrap()),
+                ..Default::default()
+            }.into(),
             run_id: run.clone(),
-            isolated_workspaces: Some(false),
             lifecycle: crate::model::RunState::fixture("running", true),
-            config: Some(serde_json::from_value(json!({"repository":root, "model":"test"})).unwrap()),
             nodes: ids.into_iter().map(|id| (id.into(), Default::default())).collect(),
             ..Default::default()
         };
@@ -1312,10 +1266,13 @@ mod tests {
         let run_iso = uuid::Uuid::new_v4().to_string();
         let mut solo = make_serial(&run_solo);
         let mut iso = Snapshot {
+            mode: crate::model::CompileState {
+                isolated_workspaces: Some(true),
+                config: Some(serde_json::from_value(json!({"repository":root, "model":"test"})).unwrap()),
+                ..Default::default()
+            }.into(),
             run_id: run_iso.clone(),
-            isolated_workspaces: Some(true),
             lifecycle: crate::model::RunState::fixture("running", true),
-            config: Some(serde_json::from_value(json!({"repository":root, "model":"test"})).unwrap()),
             nodes: [("worker".into(), Default::default())].into_iter().collect(),
             ..Default::default()
         };
@@ -1467,7 +1424,7 @@ mod tests {
                 output.push_str(concat!(r#"{"type":"tool_execution_start","toolName":"write","toolCallId":"next","args":{"path":"notes.txt","content":"proposed only"}}"#, "\n"));
             }
             let context = build_diff_context(&state, root.into());
-            let diff = resolve_file_diff(&context, None, &["task".into()], "notes.txt", None, Some("added")).unwrap();
+            let diff = resolve_file_diff(&context, None, &[Actor::Task("task".into())], "notes.txt", None, Some("added")).unwrap();
             let added: Vec<_> = diff.lines.iter().filter(|line| line.kind == DiffLineKind::Added)
                 .map(|line| line.text.as_str()).collect();
             if id == "first" {
@@ -1674,6 +1631,62 @@ mod tests {
     }
 
     #[test]
+    fn transcript_selection_does_not_infer_a_writer_from_a_task_name() {
+        use crate::model::{Event, EventKind, MergerTarget, PlanningSummary};
+        use serde_json::json;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let write = |name: &str, text: &str| format!(
+            "{}\n{}\n",
+            json!({"type":"tool_execution_start","toolCallId":name,"toolName":"write",
+                "args":{"path":name,"content":text}}),
+            json!({"type":"tool_execution_end","toolCallId":name,"toolName":"write","isError":false})
+        );
+        let plan = root.join("planning").join("turn");
+        fs::create_dir_all(&plan).unwrap();
+        fs::write(plan.join("planner.jsonl"), format!("{}{}",
+            write("shared.rs", "planned"), write("only.rs", "planner only"))).unwrap();
+        let mut state = Snapshot {
+            lifecycle: crate::model::RunState::fixture("running", true),
+            ..Default::default()
+        };
+        state.events.push(Event {
+            sequence: 1, timestamp: 1,
+            kind: EventKind::PlannerWorkspaceSelected {
+                planning: PlanningSummary { planning_id: "turn".into(), ..Default::default() },
+            },
+        });
+        let mut context = build_diff_context(&state, root.into());
+        let actors = [
+            (Actor::Task("planner".into()), "literal task"),
+            (Actor::Task("merger".into()), "other task"),
+            (Actor::Merger(MergerTarget::Publication), "publication"),
+            (Actor::Task("merge:build".into()), "third task"),
+            (Actor::Merger(MergerTarget::Node("build".into())), "helper"),
+        ];
+        for (i, (owner, text)) in actors.iter().enumerate() {
+            let output = write("shared.rs", text);
+            context.executions.push(DiffExecution {
+                id: i.to_string(), owner: owner.clone(), output_bytes: output.len(), output,
+                worktree: root.into(), before: String::new(), after: None, status: "completed".into(),
+                started_at: 2 + i as u64, retained_end: None,
+            });
+        }
+        for (owner, text) in actors.into_iter().chain([(Actor::Planner, "planned")]) {
+            let diff = resolve_transcript_diff(&context, None, &[owner], "shared.rs", None).unwrap();
+            let lines: Vec<_> = diff.lines.iter().map(|line| line.text.as_str()).collect();
+            assert_eq!(lines, ["@@ -0,0 +1,1 @@", text]);
+            assert_eq!(diff.lines[1].kind, DiffLineKind::Added);
+        }
+        let planner = resolve_transcript_diff(&context, None, &[Actor::Planner], "only.rs", None).unwrap();
+        assert_eq!(planner.lines[1].text, "planner only");
+        let task = [Actor::Task("planner".into())];
+        assert!(resolve_transcript_diff(&context, None, &task, "only.rs", None).is_none());
+        assert!(resolve_transcript_diff(&context, Some(&["2".into()]), &task, "shared.rs", None).is_none());
+    }
+
+    #[test]
     fn resolve_file_diff_sorts_scoped_executions_by_started_at() {
         let dir = TempDir::new().unwrap();
         let repo = dir.path();
@@ -1699,7 +1712,7 @@ mod tests {
             executions: vec![
                 DiffExecution {
                     id: "exec-2".into(),
-                    node: "n1".into(),
+                    owner: Actor::Task("n1".into()),
                     status: "completed".into(),
                     retained_end: None,
                     started_at: 200,
@@ -1711,7 +1724,7 @@ mod tests {
                 },
                 DiffExecution {
                     id: "exec-1".into(),
-                    node: "n1".into(),
+                    owner: Actor::Task("n1".into()),
                     status: "completed".into(),
                     retained_end: None,
                     started_at: 100,

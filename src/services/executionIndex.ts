@@ -1,3 +1,5 @@
+import { sameMergerTarget } from "../lib/actor";
+import { mergerTargetFor } from "../lib/graphNodeIdentity";
 import type { ChatMessage, GraphEvent, Snapshot } from "../types";
 import type { DeliveryDisplay } from "./apiContract.generated";
 import { isExecutionSteer, isSteerReceipt, recordedInputs, requestKey, requireExecutionDelivery, requireQueuedInput } from "../lib/steerRecords";
@@ -220,9 +222,10 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
 export function mergerContinuationReceipt(snapshot: Snapshot, owner: ExecutionQueue, submission: ChatMessage) {
   if (snapshot.runId !== owner.runId || !submission.steerRequestId) return;
   const sent = indexExecutionEvents(snapshot).lookup(submission);
-  if (sent?.type === "merger_continued" && sent.node === owner.node &&
-      sent.previous_execution_id === owner.executionId &&
-      snapshot.mergers?.some(item => item.id === sent.execution_id && item.node === owner.node)) return sent;
+  if (sent?.type !== "merger_continued" || sent.previous_execution_id !== owner.executionId || !sent.execution_id) return;
+  const original = mergerTargetFor(snapshot, owner.executionId);
+  const next = mergerTargetFor(snapshot, sent.execution_id);
+  if (original && next && sameMergerTarget(original, next)) return sent;
 }
 
 /** A replay can carry a newer current attempt. Only the submission's

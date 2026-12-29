@@ -81,11 +81,7 @@ pub(super) fn rename(body: &Value, service: &Arc<Service>) -> ApiResult<Value> {
 
 pub(super) fn rename_command(body: &Value, command: RunCommand<'_>) -> ApiResult<Value> {
     let run: String = argument(body, "runId")?;
-    if body
-        .get("node")
-        .and_then(Value::as_str)
-        .is_some_and(|node| !node.trim().is_empty())
-    {
+    if body.get("node").is_some() {
         return Err("Node agent dialogs cannot rename the conversation".into());
     }
     let title: String = argument(body, "title")?;
@@ -128,7 +124,9 @@ impl<'a> CommandScope<'a> {
         let instance = field("instance")?;
         let execution = field("executionId")?;
         let planning = field("planningId")?;
-        let node = field("node")?;
+        let node = body.get("node")
+            .map(|value| commands::input::node_name(value).ok_or("Invalid node"))
+            .transpose()?;
         let owner = match (node, execution, planning) {
             (Some(node), Some(id), None) => CommandOwner::Execution { node, id },
             (None, None, Some(id)) => CommandOwner::Planner(id),
@@ -1449,7 +1447,10 @@ pub(super) mod tests {
         let (_temp, service, node, mut body) = recovery_fixture("merger", false);
         let mut rt = service.runtime.lock().unwrap();
         let (live, _) = admit(&mut rt, &node, "node", "queued");
-        let merger = Execution { id: Uuid::new_v4().to_string(), ..node.clone() };
+        let merger = Execution {
+            id: Uuid::new_v4().to_string(), merger_target: Some(crate::model::MergerTarget::Publication),
+            ..node.clone()
+        };
         let (owner, reservation) = reserve_merger_continuation(&rt.state.run_id, &merger.id).unwrap();
         rt.emit(EventKind::MergerStarted { execution: merger.clone() }).unwrap();
         let (_, seq) = admit(&mut rt, &merger, "repair", "queued");
@@ -1496,7 +1497,7 @@ pub(super) mod tests {
         missing.events.retain(|event| !matches!(event.kind, EventKind::ExecutionStopRequested { .. }));
         assert!(rejected(&missing));
         let mut stale = rt.state.clone();
-        stale.mergers.push(Execution { id: Uuid::new_v4().to_string(), ..merger.clone() });
+        stale.mode.compile_mut().mergers.push(Execution { id: Uuid::new_v4().to_string(), ..merger.clone() });
         assert!(rejected(&stale));
         let mut spoofed = rt.state.clone();
         let original = serde_json::to_value(&spoofed.events.last().unwrap().kind).unwrap();
@@ -1591,7 +1592,7 @@ pub(super) mod tests {
                 planning: None,
             })
             .unwrap();
-        let mut preview = runtime.state.graph.clone();
+        let mut preview = runtime.state.mode.compile_view().graph.clone();
         preview.nodes.push(Node {
             isolated_workspace: None,
             id: "preview".into(),
@@ -1681,7 +1682,7 @@ pub(super) mod tests {
         for state in [&runtime.state, &runtime.store.load(run).unwrap()] {
             assert_eq!(state.event_cursor(), cursor + 1);
             assert_eq!(state.direct_config().unwrap().model, "test");
-            assert!(state.config.is_none() && state.plan.is_none() && state.graph.nodes.is_empty());
+            assert!(state.mode.compile_view().config.is_none() && state.mode.compile_view().plan.is_none() && state.mode.compile_view().graph.nodes.is_empty());
             let selection = state.effective_execution_config().unwrap();
             assert_eq!(selection.model, "new/model");
             assert_eq!(selection.node_agent_settings().thinking_level.as_deref(), Some("high"));
@@ -1751,7 +1752,7 @@ pub(super) mod tests {
                     Some("minimal")
                 );
                 assert_eq!(
-                    state.config.as_ref().unwrap().model,
+                    state.mode.compile_view().config.as_ref().unwrap().model,
                     "old/model",
                     "creation config stays immutable"
                 );
@@ -1772,6 +1773,18 @@ pub(super) mod tests {
             "node/only"
         );
         assert_eq!(runtime.store.settings_payload().unwrap(), defaults);
+    }
+
+    #[test]
+    fn graph_literal_node_command_scope_preserves_spaces() {
+        let mut body = json!({"runId": "run", "node": " ", "executionId": "worker"});
+        assert!(matches!(CommandScope::parse(&body).unwrap().owner,
+            CommandOwner::Execution { node: " ", id: "worker" }));
+        body["node"] = json!("");
+        assert!(CommandScope::parse(&body).is_err());
+        body["node"] = json!("task");
+        body["executionId"] = json!(" ");
+        assert!(CommandScope::parse(&body).is_err());
     }
 
     #[test]

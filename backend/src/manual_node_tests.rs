@@ -107,7 +107,7 @@ fn unstarted_task_edit_preserves_run_and_replays_without_resetting_work() {
     assert_eq!(
         runtime
             .state
-            .graph
+            .mode.compile_view().graph
             .nodes
             .iter()
             .find(|n| n.id == "child")
@@ -128,7 +128,7 @@ fn unstarted_task_edit_preserves_run_and_replays_without_resetting_work() {
         .update_unstarted_node_task("child", "new child task", "  ")
         .is_err());
     let replay = runtime.store.load(&run_id).unwrap();
-    assert_eq!(replay.graph, runtime.state.graph);
+    assert_eq!(replay.mode.compile_view().graph, runtime.state.mode.compile_view().graph);
     assert_eq!(replay.phase, phase);
     assert_eq!(replay.executions.len(), executions);
 }
@@ -142,8 +142,8 @@ fn unstarted_task_edit_is_used_by_the_first_execution() {
         .unwrap();
     assert_eq!(runtime.state.phase, "awaiting_approval");
     assert_eq!(
-        runtime.store.load(&run_id).unwrap().graph,
-        runtime.state.graph
+        runtime.store.load(&run_id).unwrap().mode.compile_view().graph,
+        runtime.state.mode.compile_view().graph
     );
     runtime.approve().unwrap();
     let jobs = runtime.jobs().unwrap();
@@ -157,14 +157,14 @@ fn unstarted_task_edit_is_used_by_the_first_execution() {
 #[test]
 fn manual_node_draft_validates_atomically_and_replays() {
     let (_temp, _source, mut runtime) = setup(true, chain());
-    let mut config = runtime.state.config.clone().unwrap();
+    let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
     config.feedback_enabled = true;
     runtime.save_default_config(&config).unwrap();
     let run_id = runtime.state.run_id.clone();
     let mut bad = request(None, None, false);
     bad.node.id = "UP".into();
     assert!(runtime.add_manual_node(bad).unwrap_err().contains("E202"));
-    assert_eq!(runtime.state.graph, chain());
+    assert_eq!(runtime.state.mode.compile_view().graph, chain());
     assert!(runtime.add_manual_node(request(None, None, true)).is_err());
     assert!(
         runtime
@@ -172,7 +172,7 @@ fn manual_node_draft_validates_atomically_and_replays() {
             .is_err(),
         "feedback targets must be dependency ancestors"
     );
-    assert_eq!(runtime.state.graph, chain());
+    assert_eq!(runtime.state.mode.compile_view().graph, chain());
     runtime
         .add_manual_node(request(Some("up"), Some("target"), false))
         .unwrap();
@@ -181,13 +181,13 @@ fn manual_node_draft_validates_atomically_and_replays() {
     assert_eq!(runtime.state.nodes["new"].status, "waiting");
     assert!(!runtime
         .state
-        .graph
+        .mode.compile_view().graph
         .edges
         .iter()
         .any(|edge| edge.from == "up" && edge.to == "target"));
     assert_eq!(
-        runtime.store.load(&run_id).unwrap().graph,
-        runtime.state.graph
+        runtime.store.load(&run_id).unwrap().mode.compile_view().graph,
+        runtime.state.mode.compile_view().graph
     );
 }
 
@@ -200,9 +200,9 @@ fn manual_node_feedback_respects_frozen_run_setting_over_global_settings() {
         .unwrap_err()
         .contains("Enable Feedback in Settings"));
     assert_eq!(runtime.state.events.len(), events);
-    assert_eq!(runtime.state.graph, chain());
+    assert_eq!(runtime.state.mode.compile_view().graph, chain());
     // Enabling the global toggle after the Run started does not unlock feedback for it.
-    let mut saved = runtime.state.config.clone().unwrap();
+    let mut saved = runtime.state.mode.compile_view().config.clone().unwrap();
     saved.feedback_enabled = true;
     runtime.save_default_config(&saved).unwrap();
     assert!(runtime
@@ -212,11 +212,11 @@ fn manual_node_feedback_respects_frozen_run_setting_over_global_settings() {
     // Conversely, a Run created with feedback enabled keeps it even after global opt-out.
     saved.feedback_enabled = false;
     runtime.save_default_config(&saved).unwrap();
-    runtime.state.config.as_mut().unwrap().feedback_enabled = true;
+    runtime.state.mode.compile_mut().config.as_mut().unwrap().feedback_enabled = true;
     runtime
         .add_manual_node(request(Some("target"), Some("up"), true))
         .unwrap();
-    assert!(runtime.state.graph.edges.iter().any(|edge| edge.feedback));
+    assert!(runtime.state.mode.compile_view().graph.edges.iter().any(|edge| edge.feedback));
 }
 
 #[test]
@@ -251,15 +251,15 @@ fn manual_node_confirmed_insertion_invalidates_only_dependents_and_replays() {
     assert_eq!(runtime.state.nodes["keep"].head, keep);
     assert_eq!(runtime.state.nodes["up"].head, up);
     assert_eq!(
-        runtime.state.planning_id.as_deref(),
+        runtime.state.mode.compile_view().planning_id.as_deref(),
         Some("existing-planner")
     );
     assert_eq!(runtime.state.phase, "running");
     let replay = runtime.store.load(&run_id).unwrap();
-    assert_eq!(replay.graph, runtime.state.graph);
+    assert_eq!(replay.mode.compile_view().graph, runtime.state.mode.compile_view().graph);
     assert_eq!(replay.nodes["target"].status, "dirty");
     assert_eq!(replay.nodes["keep"].head, keep);
-    assert_eq!(replay.planning_id.as_deref(), Some("existing-planner"));
+    assert_eq!(replay.mode.compile_view().planning_id.as_deref(), Some("existing-planner"));
     assert_eq!(
         runtime
             .jobs()
@@ -269,6 +269,46 @@ fn manual_node_confirmed_insertion_invalidates_only_dependents_and_replays() {
             .collect::<Vec<_>>(),
         vec!["new"]
     );
+}
+
+#[test]
+fn manual_node_preview_matches_commit_for_dependency_and_feedback_without_writing() {
+    let (_temp, _source, mut runtime) = completed_chain();
+    runtime.state.mode.compile_mut().config.as_mut().unwrap().feedback_enabled = true;
+    let cursor = runtime.state.event_cursor();
+    let graph = runtime.state.mode.compile_view().graph.clone();
+    let insertion = request(Some("up"), Some("target"), false);
+    let preview = runtime.preview_manual_node(insertion.clone()).unwrap();
+    assert_eq!(preview.run_id, runtime.state.run_id);
+    assert_eq!(preview.event_cursor, cursor);
+    assert!(!preview.invalid_feedback);
+    assert_eq!(preview.completed, confirmed(&runtime, &["target", "child"]));
+    let review = request(Some("child"), Some("target"), true);
+    let warning = runtime.preview_manual_node(review).unwrap();
+    assert!(!warning.invalid_feedback);
+    assert_eq!(warning.completed, preview.completed);
+    let invalid = request(Some("up"), Some("child"), true);
+    let rejected = runtime.preview_manual_node(invalid.clone()).unwrap();
+    assert!(rejected.invalid_feedback && rejected.completed.is_empty());
+    assert!(runtime.add_manual_node(invalid).unwrap_err().contains("E207"));
+    let mut stale = request(None, None, false);
+    stale.confirmed_completed = preview.completed.clone();
+    assert!(runtime.add_manual_node(stale).unwrap_err().contains("confirmation"));
+    let mut extra = insertion.clone();
+    extra.confirmed_completed = preview.completed.clone();
+    extra.confirmed_completed.push(extra.confirmed_completed[0].clone());
+    assert!(runtime.add_manual_node(extra).unwrap_err().contains("confirmation"));
+    assert_eq!(cursor, runtime.state.event_cursor());
+    assert_eq!(runtime.state.mode.compile_view().graph, graph);
+    let replay = runtime.store.load(&runtime.state.run_id).unwrap();
+    assert_eq!(replay.event_cursor(), cursor);
+    assert_eq!(replay.mode.compile_view().graph, graph);
+    runtime.add_manual_node(ManualNodeRequest {
+        confirmed_completed: preview.completed,
+        ..insertion
+    }).unwrap();
+    assert_eq!(runtime.state.nodes["target"].status, "dirty");
+    assert_eq!(runtime.state.nodes["child"].status, "dirty");
 }
 
 #[test]
@@ -359,7 +399,7 @@ fn manual_node_after_review_awaits_approval_without_resetting_completed_work() {
 #[test]
 fn manual_node_feedback_warns_but_does_not_invalidate_until_verdict_and_keeps_pause() {
     let (_temp, _source, mut runtime) = completed_chain();
-    runtime.state.config.as_mut().unwrap().feedback_enabled = true;
+    runtime.state.mode.compile_mut().config.as_mut().unwrap().feedback_enabled = true;
     runtime.pause(true).unwrap();
     let mut add = request(Some("child"), Some("target"), true);
     assert!(runtime
@@ -374,7 +414,7 @@ fn manual_node_feedback_warns_but_does_not_invalidate_until_verdict_and_keeps_pa
     assert_eq!(runtime.state.nodes["child"].status, "completed");
     assert!(runtime
         .state
-        .graph
+        .mode.compile_view().graph
         .edges
         .iter()
         .any(|edge| edge.from == "new" && edge.to == "target" && edge.feedback));
@@ -398,12 +438,12 @@ fn manual_node_rejects_affected_running_writers_but_allows_unrelated_work() {
     );
     let mut other = request(None, Some("up"), false);
     other.node.id = "other".into();
-    let before = runtime.state.graph.clone();
+    let before = runtime.state.mode.compile_view().graph.clone();
     assert!(runtime
         .add_manual_node(other)
         .unwrap_err()
         .contains("running"));
-    assert_eq!(runtime.state.graph, before);
+    assert_eq!(runtime.state.mode.compile_view().graph, before);
 }
 
 #[test]
@@ -422,7 +462,7 @@ fn manual_node_after_plain_folder_publication_uses_fresh_source_when_shadow_was_
         .finish(&initial.execution, Ok((head, "completed".into())))
         .unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     let head =
         crate::graph_merge::merge_graph(&source, &publication.heads, || Err("conflict".into()))
             .unwrap();
@@ -486,14 +526,14 @@ fn manual_node_never_races_a_running_published_result() {
             args: vec![],
         })
         .unwrap();
-    let graph = runtime.state.graph.clone();
+    let graph = runtime.state.mode.compile_view().graph.clone();
     let events = runtime.state.events.len();
     assert!(runtime
         .add_manual_node(request(None, None, false))
         .unwrap_err()
         .contains("published result"));
     assert_eq!(runtime.state.phase, "launching_result");
-    assert_eq!(runtime.state.graph, graph);
+    assert_eq!(runtime.state.mode.compile_view().graph, graph);
     assert_eq!(runtime.state.events.len(), events);
     assert!(runtime.revise_graph(graph.clone(), PlanningSummary::default()).unwrap_err().contains("published result"));
     // A writer's durable status is authoritative even if another operation
@@ -506,7 +546,7 @@ fn manual_node_never_races_a_running_published_result() {
         .add_manual_node(request(None, None, false))
         .unwrap_err()
         .contains("published result"));
-    assert_eq!(runtime.state.graph, graph);
+    assert_eq!(runtime.state.mode.compile_view().graph, graph);
 }
 
 #[test]
@@ -519,13 +559,13 @@ fn manual_node_never_interrupts_a_paused_source_direct_recovery() {
         .nodes
         .get_mut("up")
         .unwrap()
-        .source_direct_recovery = true;
-    let before = runtime.state.graph.clone();
+        .turn.set_intent(crate::model::TurnIntent::Standalone);
+    let before = runtime.state.mode.compile_view().graph.clone();
     assert!(runtime
         .add_manual_node(request(None, None, false))
         .unwrap_err()
         .contains("follow-up"));
-    assert_eq!(runtime.state.graph, before);
+    assert_eq!(runtime.state.mode.compile_view().graph, before);
     assert!(runtime.state.paused);
 }
 
@@ -556,7 +596,7 @@ fn manual_node_prunes_indirect_redundant_dependencies() {
     assert!(
         !runtime
             .state
-            .graph
+            .mode.compile_view().graph
             .edges
             .iter()
             .any(|edge| !edge.feedback && edge.from == "a" && edge.to == "c"),
@@ -564,13 +604,13 @@ fn manual_node_prunes_indirect_redundant_dependencies() {
     );
     assert!(runtime
         .state
-        .graph
+        .mode.compile_view().graph
         .edges
         .iter()
         .any(|edge| edge.from == "b" && edge.to == "x"));
     assert!(runtime
         .state
-        .graph
+        .mode.compile_view().graph
         .edges
         .iter()
         .any(|edge| edge.from == "x" && edge.to == "c"));

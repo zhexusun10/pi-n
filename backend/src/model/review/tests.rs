@@ -12,14 +12,17 @@ fn execution(id: &str) -> Execution {
 
 fn delivery() -> Snapshot {
     let mut state = Snapshot {
+        mode: crate::model::CompileState {
+            config: Some(
+                serde_json::from_value(
+                    json!({"model":"test", "repository":"project", "postTaskReview":true}),
+                )
+                .unwrap(),
+            ),
+            ..Default::default()
+        }.into(),
         run_id: "run".into(),
         lifecycle: crate::model::RunState::fixture("completed", true),
-        config: Some(
-            serde_json::from_value(
-                json!({"model":"test", "repository":"project", "postTaskReview":true}),
-            )
-            .unwrap(),
-        ),
         original_goal: "Run the check".into(),
         nodes: [(
             "task".into(),
@@ -75,7 +78,7 @@ fn started() -> Snapshot {
 
 fn terminal(scenario: &str) -> Snapshot {
     let mut state = started();
-    let mut planning = state.planning.clone().unwrap();
+    let mut planning = state.mode.compile_view().planning.clone().unwrap();
     planning.status = Some("success".into());
     let approval_required = scenario == "approval";
     match scenario {
@@ -99,7 +102,7 @@ fn terminal(scenario: &str) -> Snapshot {
 #[test]
 fn reworking_the_delivered_node_keeps_the_approval_gate_and_never_reports_a_pass() {
     let mut state = started();
-    let mut planning = state.planning.clone().unwrap();
+    let mut planning = state.mode.compile_view().planning.clone().unwrap();
     planning.status = Some("success".into());
     append(&mut state, EventKind::GraphRevised {
         graph: None,
@@ -141,7 +144,7 @@ fn stale_or_incomplete_drafts_cannot_be_continued() {
             "running" => started(),
             "workspace" => {
                 let mut state = started();
-                let mut planning = state.planning.clone().unwrap();
+                let mut planning = state.mode.compile_view().planning.clone().unwrap();
                 planning.worktree = None;
                 planning.fail("interrupted");
                 append(&mut state, EventKind::PlannerReviewFinished {
@@ -153,7 +156,7 @@ fn stale_or_incomplete_drafts_cannot_be_continued() {
         };
         match case {
             "pause" => append(&mut state, EventKind::Paused { paused: true }),
-            "mismatched failure" => state.planning.as_mut().unwrap().worktree = Some("foreign".into()),
+            "mismatched failure" => state.mode.compile_mut().planning.as_mut().unwrap().worktree = Some("foreign".into()),
             "unversioned" => state.events.last_mut().unwrap().sequence = i64::MAX,
             "stop" => append(&mut state, EventKind::StopRequested),
             "superseded" => state.superseded_execution_ids.push("first".into()),
@@ -173,7 +176,7 @@ fn stale_or_incomplete_drafts_cannot_be_continued() {
 #[test]
 fn a_recovered_or_replaced_attempt_cannot_commit_an_old_review() {
     let active = started();
-    let plan = active.planning.as_ref().unwrap();
+    let plan = active.mode.compile_view().planning.as_ref().unwrap();
     assert!(active.planner_projection().allows_commit(plan));
     for action in ["pause", "replace", "stop"] {
         let mut later = active.clone();
@@ -213,7 +216,7 @@ fn queued_node_input_retires_the_original_review_generation() {
     let mut pending = delivery();
     let target = pending.review_target().unwrap();
     let mut active = started();
-    let attempt = active.planning.clone().unwrap();
+    let attempt = active.mode.compile_view().planning.clone().unwrap();
     assert!(active.planner_projection().allows_commit(&attempt));
     let mut failed = terminal("failed");
     assert!(failed.planner_projection().continuation.is_ok());
@@ -259,7 +262,7 @@ fn review_admission_pins_the_delivery_generation_even_when_the_execution_is_unch
         assert!(newer.may_start_review(&next, Some(&fresh)));
     }
     let mut active = started();
-    let admitted = active.planning.clone().unwrap();
+    let admitted = active.mode.compile_view().planning.clone().unwrap();
     append(&mut active, rename());
     assert!(active.planner_projection().allows_commit(&admitted));
     append(
@@ -287,7 +290,7 @@ fn turn_outcome_matches_review_recovery_and_never_reuses_a_previous_success() {
     let mut pending = delivery();
     append(&mut pending, EventKind::Settled);
     let mut disabled = pending.clone();
-    disabled.config.as_mut().unwrap().post_task_review = false;
+    disabled.mode.compile_mut().config.as_mut().unwrap().post_task_review = false;
     let mut stopped = pending.clone();
     append(&mut stopped, EventKind::StopRequested);
     let mut retry = terminal("failed");
@@ -350,7 +353,7 @@ fn ordinary_failed_planner_continuation_is_independent_of_graph_review() {
             "invalid id" => planning.planning_id = "../other".into(),
             _ => {}
         }
-        state.planning_id = Some(planning.planning_id.clone());
+        state.mode.compile_mut().planning_id = Some(planning.planning_id.clone());
         append(
             &mut state,
             if scenario == "interruption" {
@@ -363,7 +366,7 @@ fn ordinary_failed_planner_continuation_is_independent_of_graph_review() {
             "publishing" | "publication_failed" | "merging" | "launching_result" => {
                 state.phase = scenario.into()
             }
-            "different attempt" => state.planning_id = Some("newer".into()),
+            "different attempt" => state.mode.compile_mut().planning_id = Some("newer".into()),
             _ => {}
         }
         if scenario == "new graph" {
@@ -409,9 +412,9 @@ fn reservations_require_the_same_unclaimed_current_delivery() {
         let mut other = state.clone();
         match scenario {
             "serial" => other.entry = crate::model::RunEntry::Direct { origin: crate::model::DirectOrigin::Standalone },
-            "disabled" => other.config.as_mut().unwrap().post_task_review = false,
+            "disabled" => other.mode.compile_mut().config.as_mut().unwrap().post_task_review = false,
             "standalone" => {
-                other.standalone_execution_ids.insert("first".into());
+                other.mode.compile_mut().standalone_execution_ids.insert("first".into());
             }
             "superseded" => other.superseded_execution_ids.push("first".into()),
             "failed" => other.nodes.get_mut("task").unwrap().status = "failed".into(),
@@ -506,7 +509,7 @@ fn review_index_live_checkpoint_tail_and_full_replay_share_the_same_ownership() 
                     "nodes":[{"id":"task","task":"Run the check"}],"edges":[]
                 }))
                 .unwrap(),
-                config: delivery().config.unwrap(),
+                config: delivery().mode.compile_view().config.clone().unwrap(),
                 planning_id: None,
                 planning: None,
             },

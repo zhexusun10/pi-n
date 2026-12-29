@@ -649,13 +649,18 @@
   transition: background-color 0.18s ease, box-shadow 0.18s ease;
 }
 
-.run-dot.run-pin-dot {
+.run-dot:not(.run-pin-dot) {
+  background: var(--running-pulse-color);
+}
+
+.run-dot.run-pin-dot,
+.run-dot.is-unread {
   width: 7px;
   height: 7px;
 }
 
-.run-dot.run-pin-dot:not(.is-working) {
-  box-shadow: 0 0 5px 1px color-mix(in srgb, var(--pin-glow) 35%, transparent);
+.run-dot.is-unread {
+  box-shadow: 0 0 5px 1px color-mix(in srgb, var(--pin-glow, var(--running-pulse-glow)) 35%, transparent);
 }
 
 .run-dot.run-pin-dot.is-working {
@@ -664,7 +669,6 @@
 }
 
 .run-dot.running-pulse {
-  background: var(--running-pulse-color);
   box-shadow: 0 0 6px var(--running-pulse-glow);
   animation: pulse-glow 2s infinite ease-in-out;
 }

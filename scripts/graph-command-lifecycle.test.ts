@@ -18,6 +18,7 @@ import { RUN_ACTION_KEYS } from "../engine/contracts/run-vocabulary.generated.ts
 import { graphDraft, recoveryTarget } from "../engine/contracts/run-decision.ts";
 import { createRunControl, directStopTarget, openingStop } from "../src/services/runControls.ts";
 import { revokeDecisions } from "../src/lib/runCapabilities.ts";
+import { canRestartDirect } from "../src/features/conversation/domain/nodeRecovery.ts";
 import { executionFixture } from "./fixtures/execution.ts";
 
 const repository = "/repo";
@@ -276,6 +277,46 @@ test("Direct node recovery needs no graph command and rechecks the live grant af
   }
 });
 
+test("Direct restart and text copy require the same current host verdict, even at the same cursor", () => {
+  const lost = (direct: "new" | "reinvoke" | "wait" | "resume", cursor = 7): WireSnapshot => ({
+    ...directSnapshot("R", cursor), ...runFixture("R", cursor, { direct, canResume: true, allow: ["resume"] }),
+    phase: "paused", paused: true,
+    nodes: { task: { status: "waiting", revision: 1, head: null, instruction: "", error: null, canResume: true } },
+  });
+  const prompt = lost("new"), call = lost("reinvoke");
+  assert.ok(canRestartDirect(prompt, prompt, lost("new"), true));
+  assert.ok(canRestartDirect(call, call, call, false));
+  assert.equal(canRestartDirect(call, call, call, true), false);
+  for (const latest of [lost("wait"), lost("resume"), call, lost("new", 8), revokeDecisions(prompt), undefined]) {
+    assert.equal(canRestartDirect(prompt, prompt, latest, true), false);
+    assert.equal(canRestartDirect(prompt, prompt, latest, false), false);
+  }
+  assert.equal(canRestartDirect(prompt, call, call, false), false);
+});
+
+test("Direct Stop addresses the queued edit while its superseded writer drains", () => {
+  const direct = directSnapshot("R", 4);
+  const retired = executionFixture({ status: "running", completedAt: null, composer: "blocked" });
+  const edited: Snapshot = {
+    ...direct, nodes: { task: { ...direct.nodes.task, status: "dirty", revision: 2 } },
+    executions: [retired], supersededExecutionIds: [retired.id],
+    workbench: { ...direct.workbench, directStop: { directStartIndex: 1, directStartSequence: 4 } },
+  };
+  assert.deepEqual(directStopTarget(edited), { directStartIndex: 1, directStartSequence: 4 });
+
+  const task = { ...edited.nodes.task, pendingWork: undefined };
+  const unavailable = { ...direct.workbench, directStop: undefined };
+  // Neither the pending cue nor the running transcript grants a Stop.
+  assert.equal(directStopTarget({ ...edited, workbench: unavailable }), undefined);
+
+  const next = executionFixture({ id: "next", revision: 2, status: "running", completedAt: null });
+  assert.deepEqual(directStopTarget({
+    ...edited, nodes: { task: { ...task, status: "running" } },
+    workbench: { ...direct.workbench, directStop: { executionId: next.id } },
+    executions: [{ ...retired, status: "failed", completedAt: 5 }, next],
+  }), { executionId: next.id });
+});
+
 test("Compile waits for review; Direct start cancellation never borrows the next attempt", () => {
   const graph = draft("R");
   const direct = directSnapshot("R", 2);
@@ -296,7 +337,9 @@ test("Compile waits for review; Direct start cancellation never borrows the next
   const { started } = running("R");
   assert.deepEqual(directStopTarget(direct),
     { directStartIndex: 0, directStartSequence: 2 });
-  assert.deepEqual(directStopTarget({ ...direct, executions: started.executions }), { executionId: started.executions[0].id });
+  const writer = { executionId: started.executions[0].id };
+  assert.deepEqual(directStopTarget({ ...direct, executions: started.executions,
+    workbench: { ...direct.workbench, directStop: writer } }), writer);
 });
 
 for (const pollFirst of [false, true]) {

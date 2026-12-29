@@ -67,11 +67,11 @@ impl Fixture {
         let active = loaded
             .executions
             .iter()
-            .chain(&loaded.mergers)
+            .chain(&loaded.mode.compile_view().mergers)
             .any(|e| e.status == "running")
             || loaded.nodes.values().any(|n| n.status == "running")
             || loaded
-                .published.execution
+                .mode.compile_view().published.execution
                 .as_ref()
                 .is_some_and(|e| e.status == "running");
         assert_eq!(summary.has_active_executions, active);
@@ -158,7 +158,7 @@ fn sidebar_summaries_never_materialize_current_logs() {
 fn sidebar_order_stays_at_creation_order_when_appending_to_older_conversation() {
     let fixture = Fixture::new();
     let mut first = fixture.create("first", "/repo", "First");
-    let config = first.config.clone().unwrap();
+    let config = first.mode.compile_view().config.clone().unwrap();
     let graph: Graph = serde_json::from_value(serde_json::json!({
         "nodes": [{"id":"task", "task":"Work"}], "edges":[]
     }))
@@ -223,7 +223,7 @@ fn sidebar_cache_refreshes_after_commits_from_another_store_and_deletion() {
     fixture.check(&state);
     assert_eq!(fixture.summaries()[0].title, "Old goal");
     let other = Store::open(&fixture.path).unwrap();
-    let mut config = state.config.clone().unwrap();
+    let mut config = state.mode.compile_view().config.clone().unwrap();
     config.repository = "/new".into();
     other
         .append(
@@ -258,7 +258,7 @@ fn sidebar_status_matches_reducer_including_standalone_mergers_and_dirty_nodes()
         "nodes": [{"id":"worker", "task":"Work"}], "edges":[]
     }))
     .unwrap();
-    let config = state.config.clone().unwrap();
+    let config = state.mode.compile_view().config.clone().unwrap();
     for kind in [
         EventKind::DraftEdited { graph, config, invalidated: Some(vec![]) },
         EventKind::Approved {
@@ -282,7 +282,10 @@ fn sidebar_status_matches_reducer_including_standalone_mergers_and_dirty_nodes()
         EventKind::Settled,
         // Completed Run + running standalone Merger must still be watched.
         EventKind::MergerStarted {
-            execution: execution("standalone", "merger"),
+            execution: Execution {
+                    merger_target: Some(crate::model::MergerTarget::Publication),
+                    ..execution("standalone", "merger")
+                },
         },
         EventKind::MergerFinished {
             execution_id: "standalone".into(),
@@ -295,7 +298,10 @@ fn sidebar_status_matches_reducer_including_standalone_mergers_and_dirty_nodes()
             heads: vec!["head".into()],
         },
         EventKind::MergerStarted {
-            execution: execution("publication", "merger"),
+            execution: Execution {
+                    merger_target: Some(crate::model::MergerTarget::Publication),
+                    ..execution("publication", "merger")
+                },
         },
         EventKind::MergerFailed {
             execution_id: "publication".into(),
@@ -337,7 +343,7 @@ fn sidebar_status_matches_reducer_including_standalone_mergers_and_dirty_nodes()
 fn sidebar_image_only_followup_does_not_replace_a_running_turn() {
     let fixture = Fixture::new();
     let mut state = fixture.create("images", "/repo", "Images");
-    let config = state.config.clone().unwrap();
+    let config = state.mode.compile_view().config.clone().unwrap();
     let graph = serde_json::from_value(serde_json::json!({
         "nodes":[{"id":"task", "task":"Work"}], "edges":[]
     })).unwrap();
@@ -423,7 +429,7 @@ fn sidebar_title_edits_use_the_canonical_reducer() {
     assert_eq!(state.direct_node().unwrap().task, "Edited");
     fixture.store.check_replay_cuts(&state, |_, loaded| {
         assert_eq!(loaded.repository(), Some("/repo"));
-        assert!(loaded.graph.nodes.is_empty() && loaded.plan.is_none() && loaded.config.is_none());
+        assert!(loaded.mode.compile_view().graph.nodes.is_empty() && loaded.mode.compile_view().plan.is_none() && loaded.mode.compile_view().config.is_none());
         assert_eq!(loaded.direct_node().unwrap().task, "Edited");
     });
     let mut state = fixture.create("graph", "/repo", "Original");
@@ -523,7 +529,7 @@ fn retired_draft_edits_and_workspace_requests_are_not_replayed() {
 fn original_goal_survives_graph_replay_and_checkpoint_without_reentering_ir() {
     let fixture = Fixture::new();
     let mut state = fixture.create("revised", "/repo", "Opening");
-    let config = state.config.clone().unwrap();
+    let config = state.mode.compile_view().config.clone().unwrap();
     let graph = serde_json::json!({
         "nodes": [{"id": "work", "task": "Revised", "isolatedWorkspace": false}], "edges": [],
     });
@@ -537,7 +543,7 @@ fn original_goal_survives_graph_replay_and_checkpoint_without_reentering_ir() {
     fixture.store.save_checkpoint(&loaded, false);
     let (_, checkpoint) = fixture.store.load_valid_checkpoint("revised").unwrap().unwrap();
     assert_eq!(checkpoint.original_goal, "Opening");
-    assert_eq!(serde_json::json!(checkpoint.graph), graph);
+    assert_eq!(serde_json::json!(checkpoint.mode.compile_view().graph), graph);
     fixture.store.connection.execute(
         "UPDATE events SET payload=json_set(payload, '$.graph.originalGoal', 'Stale draft')
          WHERE run_id='revised' AND kind='created'", [],
@@ -550,7 +556,7 @@ fn sidebar_preview_uses_the_first_prompt_and_latest_event_time() {
     let fixture = Fixture::new();
     let mut state = fixture.create("preview", "/repo", "First prompt");
     let created_at = state.events[0].timestamp;
-    let config = state.config.clone().unwrap();
+    let config = state.mode.compile_view().config.clone().unwrap();
     fixture
         .store
         .append(

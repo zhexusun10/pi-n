@@ -649,7 +649,7 @@ fn independent_role_settings_persist_and_invalid_levels_do_not_replace_saved_con
         )
         .unwrap();
     let replayed = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert_eq!(replayed.config.unwrap().role_models, config.role_models);
+    assert_eq!(replayed.mode.compile_view().config.clone().unwrap().role_models, config.role_models);
 }
 
 #[test]

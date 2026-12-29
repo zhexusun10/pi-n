@@ -83,7 +83,7 @@ fn installed_publication_rollback_blocks_redispatch_until_cold_verification() {
     assert!(matches!(result, PublicationCommit::Pending(error) if error.contains("lost publication acknowledgement")));
     db.execute_batch("DROP TRIGGER refuse_delivery").unwrap();
     let before = runtime.store.load(&run).unwrap();
-    assert!(before.published.result.is_none());
+    assert!(before.mode.compile_view().published.result.is_none());
     assert_eq!(before.event_cursor(), cursor);
     // Replacing the projection with the same outstanding receipt cannot
     // manufacture permission. A delayed error must not replace it either.
@@ -99,11 +99,11 @@ fn installed_publication_rollback_blocks_redispatch_until_cold_verification() {
     recovered.recover_on_startup().unwrap();
     assert_eq!(fs::read_to_string(source.join("task.txt")).unwrap(), "later user edit");
     assert!(recovered.publication_verification().is_none());
-    assert!(recovered.state.published.result.is_none(), "Git alone cannot reconstruct a launch descriptor");
+    assert!(recovered.state.mode.compile_view().published.result.is_none(), "Git alone cannot reconstruct a launch descriptor");
     if managed {
         assert_eq!(recovered.state.phase, crate::model::RunPhase::PublicationFailed);
     } else {
-        assert_eq!(recovered.state.published.head.as_deref(), Some(head.as_str()));
+        assert_eq!(recovered.state.mode.compile_view().published.head.as_deref(), Some(head.as_str()));
     }
     assert_eq!(recovered.state.events.iter().filter(|event|
         matches!(event.kind, EventKind::PublicationStarted { .. })).count(), 1);
@@ -130,7 +130,7 @@ fn stop_during_batch_publication_holds_downstream_until_resume() {
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
     assert!(replay.paused && replay.stop_requested);
     assert_eq!(replay.phase, "paused");
-    assert_eq!(replay.published.heads, vec![head]);
+    assert_eq!(replay.mode.compile_view().published.heads, vec![head]);
     assert_eq!(replay.executions.len(), 1);
     runtime.pause(false).unwrap();
     let next = runtime.jobs().unwrap();
@@ -152,7 +152,7 @@ fn check_stopped_review_after_delivery(git: bool) {
     runtime.cleanup_worktrees().unwrap();
     runtime.reclaim_shadow(&source).unwrap();
     let retained = workspace::shadow_repo_if_exists(&source).unwrap().is_some();
-    assert_eq!(retained, runtime.state.published.result.is_some());
+    assert_eq!(retained, runtime.state.mode.compile_view().published.result.is_some());
     if !git || cfg!(feature = "fixture") {
         assert!(!retained);
     }
@@ -190,7 +190,7 @@ fn check_stopped_review_after_delivery(git: bool) {
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
     assert!(runtime.pending_review().is_none());
-    assert_eq!(runtime.state.published.heads, vec![task_head]);
+    assert_eq!(runtime.state.mode.compile_view().published.heads, vec![task_head]);
     assert_eq!(
         runtime
             .state
@@ -200,7 +200,7 @@ fn check_stopped_review_after_delivery(git: bool) {
             .count(),
         1
     );
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     assert_eq!(publication.status, "completed");
     assert!(publication.completed_at.is_some());
 }
@@ -245,7 +245,7 @@ fn plain_directory_post_review_publication_delivers_only_undelivered_heads() {
     // The new publication must not ask for the already delivered head: its
     // objects were reclaimed and its files are already in the source snapshot.
     assert!(runtime.jobs().unwrap().is_empty());
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     assert_eq!(runtime.state.phase, "publishing");
     assert_eq!(publication.heads, vec![head.clone()]);
 
@@ -261,7 +261,7 @@ fn plain_directory_post_review_publication_delivers_only_undelivered_heads() {
     assert_eq!(fs::read_to_string(source.join("more.txt")).unwrap(), "v2");
     assert_eq!(fs::read_to_string(source.join("task.txt")).unwrap(), "v1");
     // Delivered heads accumulate so a later revision keeps skipping them.
-    assert_eq!(runtime.state.published.heads, vec![delivered, head]);
+    assert_eq!(runtime.state.mode.compile_view().published.heads, vec![delivered, head]);
 }
 
 #[test]
@@ -286,11 +286,11 @@ fn retry_publication_settles_a_redundant_attempt_over_published_heads() {
     assert!(!runtime.state.paused);
     // The redundant attempt resolves at the already-published head, so the
     // publication record no longer advertises a recoverable failure.
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     assert_eq!(publication.status, "completed");
     assert_eq!(
         publication.head.as_deref(),
-        runtime.state.published.head.as_deref()
+        runtime.state.mode.compile_view().published.head.as_deref()
     );
     assert!(publication.error.is_none());
 }
@@ -322,7 +322,7 @@ fn post_publication_revision_rebuilds_from_published_head_and_merges_new_termina
     prepare_edit_job(&mut runtime, &child_job);
     finish_prepared_turn(&mut runtime, &child_job, "child v1");
     assert!(runtime.jobs().unwrap().is_empty());
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     let published =
         crate::graph_merge::merge_graph(&source, &publication.heads, || Err("conflict".into()))
             .unwrap();
@@ -411,7 +411,7 @@ fn post_publication_revision_rebuilds_from_published_head_and_merges_new_termina
     prepare_edit_job(&mut runtime, &child_job);
     let child_head = finish_prepared_turn(&mut runtime, &child_job, "child v2");
     assert!(runtime.jobs().unwrap().is_empty());
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     assert!(publication.heads.contains(&child_head));
     assert!(publication.heads.contains(&extra_head));
     crate::graph_merge::merge_graph(&source, &publication.heads, || Err("conflict".into()))

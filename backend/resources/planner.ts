@@ -46,8 +46,7 @@ type GraphEdit = { nodes?: NodeEdit[]; edges?: EdgeEdit[] };
 type MutationTool = "edit_graph";
 type Diagnostic = { code: string; message: string; dependencyPath?: string[] };
 type FailedNodeCall = { nodeId: string; toolCallId: string };
-// A change either succeeds with a summary or is rejected before compilation.
-type Change = { summary: string; notes?: string[] };
+type EditReport = { ok: true; summary: string; warnings: string[]; notes: string[]; rerunRisk?: number };
 // Structured effects for logs and the UI. The model reads `content`; failure is
 // carried by the result's `isError`, as in Pi's bash tool.
 type GraphToolDetails = {
@@ -64,19 +63,6 @@ function stripDiagnosticCode(message: string): string {
   return message.replace(/^(?:\[?[A-Za-z]{1,5}[-_]?\d+\]?[:\-]?\s*)/, "");
 }
 
-// Disabled tools still validate the complete saved graph. Preserve the error
-// (and its internal code), but do not reintroduce an unavailable protocol in a
-// repair instruction. Existing routes must never be silently dropped to pass.
-function diagnosticText(diagnostic: Diagnostic, feedbackEnabled: boolean): string {
-  if (!feedbackEnabled && diagnostic.code === "E207") {
-    return "This batch removes a dependency path required by a retained graph constraint. Preserve the required path, including any replacement path in the same batch. If the constraint cannot be preserved, ask the user to repair the graph in the Graph IR editor. The graph is unchanged.";
-  }
-  if (!feedbackEnabled && diagnostic.code === "E208") {
-    return "The saved graph contains incompatible retained routes. Ask the user to repair the graph in the Graph IR editor before continuing. The graph is unchanged.";
-  }
-  return stripDiagnosticCode(diagnostic.message);
-}
-
 type JsonRecord = Record<string, unknown>;
 
 function isRecord(value: unknown): value is JsonRecord {
@@ -86,6 +72,26 @@ function isRecord(value: unknown): value is JsonRecord {
 function isDiagnostic(value: unknown): value is Diagnostic {
   return isRecord(value) && typeof value.code === "string" && typeof value.message === "string"
     && (value.dependencyPath === undefined || (Array.isArray(value.dependencyPath) && value.dependencyPath.every(id => typeof id === "string")));
+}
+
+function isGraph(graph: unknown): graph is Graph {
+  // Structural validation only. read_graph must be able to inspect invalid topology.
+  if (!isRecord(graph) || !Object.keys(graph).every(key => key === "nodes" || key === "edges")) return false;
+  return Array.isArray(graph.nodes) && graph.nodes.every(node => isRecord(node)
+      && Object.keys(node).every(key => key === "id" || key === "task" || key === "isolatedWorkspace")
+      && typeof node.id === "string" && typeof node.task === "string"
+      && (node.isolatedWorkspace === undefined || typeof node.isolatedWorkspace === "boolean"))
+    && Array.isArray(graph.edges) && graph.edges.every(edge => isRecord(edge)
+      && Object.keys(edge).every(key => key === "from" || key === "to" || key === "feedback")
+      && typeof edge.from === "string" && typeof edge.to === "string" && typeof edge.feedback === "boolean");
+}
+
+function isEditReport(value: JsonRecord): value is EditReport {
+  const strings = (list: unknown) => Array.isArray(list) && list.every(item => typeof item === "string");
+  return value.ok === true && typeof value.summary === "string" && strings(value.warnings) && strings(value.notes)
+    && (value.rerunRisk === undefined || (typeof value.rerunRisk === "number"
+      && Number.isSafeInteger(value.rerunRisk) && value.rerunRisk > 0))
+    && Object.keys(value).every(key => ["ok", "summary", "warnings", "notes", "rerunRisk"].includes(key));
 }
 
 function parseArguments(raw: unknown): unknown {
@@ -124,164 +130,6 @@ function nodeIntent(value: unknown): NodeEdit | undefined {
   if (flag === true || flag === 1 || flag === "true" || flag === "1") deleting = true;
   else if (flag !== undefined && flag !== null && flag !== false && flag !== 0 && flag !== "false" && flag !== "0") return;
   return String(id) ? { id: String(id), delete: deleting } : undefined;
-}
-
-function duplicateTargets(label: string, targets: string[]): Diagnostic[] {
-  const seen = new Set<string>();
-  const duplicates = new Set<string>();
-  for (const target of targets) {
-    if (seen.has(target)) duplicates.add(target);
-    seen.add(target);
-  }
-  return [...duplicates].map(target => ({ code: "duplicate-target", message: `Duplicate ${label} target ${target}. Include each target only once per batch.` }));
-}
-
-function applyNode(graph: Graph, edit: NodeEdit): Graph["edges"] {
-  if (edit.delete) {
-    graph.nodes = graph.nodes.filter(node => node.id !== edit.id);
-    const removed = graph.edges.filter(edge => edge.from === edit.id || edge.to === edit.id);
-    if (removed.length > 0) {
-      graph.edges = graph.edges.filter(edge => edge.from !== edit.id && edge.to !== edit.id);
-    }
-    return removed;
-  }
-  let node = graph.nodes.find(node => node.id === edit.id);
-  if (!node) {
-    node = { id: edit.id, task: "" };
-    graph.nodes.push(node);
-  }
-  if (edit.task !== undefined) node.task = edit.task;
-  if (edit.isolatedWorkspace !== undefined) node.isolatedWorkspace = edit.isolatedWorkspace;
-  return [];
-}
-
-type EdgeEffect = { kind: "created" | "deleted" | "missing" | "unchanged" } | { kind: "updated"; previousFeedback: boolean };
-
-function applyEdge(graph: Graph, edit: EdgeEdit): EdgeEffect {
-  const existing = graph.edges.find(edge => edge.from === edit.from && edge.to === edit.to);
-  if (edit.delete) {
-    if (!existing) return { kind: "missing" };
-    graph.edges = graph.edges.filter(edge => edge !== existing);
-    return { kind: "deleted" };
-  }
-  const feedback = edit.feedback ?? false;
-  if (existing && existing.feedback === feedback) return { kind: "unchanged" };
-  graph.edges = graph.edges.filter(edge => edge !== existing);
-  graph.edges.push({ from: edit.from, to: edit.to, feedback });
-  return existing ? { kind: "updated", previousFeedback: existing.feedback } : { kind: "created" };
-}
-
-function shortestDependencyPath(outgoing: Map<string, string[]>, from: string, to: string): string[] | undefined {
-  const queue = [from];
-  const previous = new Map<string, string | undefined>([[from, undefined]]);
-  let head = 0;
-  while (head < queue.length) {
-    const id = queue[head++];
-    for (const next of outgoing.get(id) ?? []) {
-      if ((id === from && next === to) || previous.has(next)) continue;
-      previous.set(next, id);
-      if (next === to) {
-        const path = [next];
-        let current: string | undefined = next;
-        while ((current = previous.get(current)) !== undefined) path.push(current);
-        path.reverse();
-        return path;
-      }
-      queue.push(next);
-    }
-  }
-  return undefined;
-}
-
-function dependencyDagOutgoing(graph: Graph): Map<string, string[]> | undefined {
-  const ids = new Set(graph.nodes.map(node => node.id));
-  if (ids.size !== graph.nodes.length) return undefined;
-  const degrees = new Map<string, number>(graph.nodes.map(node => [node.id, 0]));
-  const outgoing = new Map<string, string[]>(graph.nodes.map(node => [node.id, []]));
-  const seenPairs = new Map<string, Set<string>>();
-  for (const edge of graph.edges) {
-    if (!ids.has(edge.from) || !ids.has(edge.to) || edge.from === edge.to) return undefined;
-    let targets = seenPairs.get(edge.from);
-    if (!targets) {
-      targets = new Set();
-      seenPairs.set(edge.from, targets);
-    }
-    if (targets.has(edge.to)) return undefined;
-    targets.add(edge.to);
-    if (edge.feedback) continue;
-    degrees.set(edge.to, (degrees.get(edge.to) ?? 0) + 1);
-    outgoing.get(edge.from)!.push(edge.to);
-  }
-  const ready = Array.from(degrees.entries()).filter(([, degree]) => degree === 0).map(([id]) => id);
-  let head = 0;
-  while (head < ready.length) {
-    const id = ready[head++];
-    for (const next of outgoing.get(id) ?? []) {
-      const remaining = degrees.get(next)! - 1;
-      degrees.set(next, remaining);
-      if (remaining === 0) ready.push(next);
-    }
-  }
-  return head === ids.size ? outgoing : undefined;
-}
-
-function pruneRedundantEdges(graph: Graph): { from: string; to: string; path: string[] }[] {
-  const outgoing = dependencyDagOutgoing(graph);
-  if (!outgoing) return [];
-  // In a finite DAG, direct edge u → v is redundant iff v is reachable in >= 1
-  // step from some direct dependency neighbor of u.
-  const redundantTargets = new Map<string, Set<string>>();
-  for (const [source, neighbors] of outgoing) {
-    if (neighbors.length <= 1) continue;
-    const indirectlyReachable = new Set<string>();
-    const expanded = new Set<string>();
-    const queue = neighbors.slice();
-    let head = 0;
-    while (head < queue.length) {
-      const current = queue[head++];
-      if (expanded.has(current)) continue;
-      expanded.add(current);
-      for (const next of outgoing.get(current) ?? []) {
-        if (!indirectlyReachable.has(next)) {
-          indirectlyReachable.add(next);
-          queue.push(next);
-        }
-      }
-    }
-    if (indirectlyReachable.size > 0) {
-      redundantTargets.set(source, indirectlyReachable);
-    }
-  }
-  if (redundantTargets.size === 0) return [];
-  const removed: { from: string; to: string }[] = [];
-  const kept: Graph["edges"] = [];
-  for (const edge of graph.edges) {
-    if (!edge.feedback && redundantTargets.get(edge.from)?.has(edge.to)) {
-      removed.push({ from: edge.from, to: edge.to });
-    } else {
-      kept.push(edge);
-    }
-  }
-  if (removed.length === 0) return [];
-  graph.edges = kept;
-  // Recompute alternate paths against the final reduced graph in sorted
-  // neighbor order so every edge cited in the explanation exists in the saved
-  // topology and matches the compiler's deterministic shortest path.
-  const keptOutgoing = new Map<string, string[]>();
-  for (const edge of kept) {
-    if (edge.feedback) continue;
-    let list = keptOutgoing.get(edge.from);
-    if (!list) {
-      list = [];
-      keptOutgoing.set(edge.from, list);
-    }
-    list.push(edge.to);
-  }
-  for (const list of keptOutgoing.values()) list.sort();
-  return removed.map(edge => ({
-    ...edge,
-    path: shortestDependencyPath(keptOutgoing, edge.from, edge.to) ?? [edge.from, edge.to],
-  }));
 }
 
 export default function piNPlanner(pi: ExtensionAPI) {
@@ -415,7 +263,7 @@ export default function piNPlanner(pi: ExtensionAPI) {
   // No structuredContent on rejection or lost acknowledgement: Code Mode
   // must throw instead of letting the script continue as if the edit applied.
   const rejection = (tool: MutationTool, diagnostics: Diagnostic[], relatedFailures: FailedNodeCall[] = []) => {
-    const messages = diagnostics.map(diagnostic => diagnosticText(diagnostic, feedbackEnabled));
+    const messages = diagnostics.map(diagnostic => stripDiagnosticCode(diagnostic.message));
     const text = messages.join("\n");
     const related = relatedFailures.map(({ nodeId, toolCallId }) =>
       `Earlier edit_graph call ${JSON.stringify(toolCallId)} failed to create node ${JSON.stringify(nodeId)}; this endpoint is still absent.`);
@@ -536,16 +384,10 @@ export default function piNPlanner(pi: ExtensionAPI) {
         : (error as NodeJS.ErrnoException).code ?? "unreadable file";
       throw new Error(`Cannot read the current planning candidate: ${reason}.`);
     }
-    // Check the stored shape, not topology: even an invalid graph must remain
-    // inspectable. Reading never invokes the compiler or repairs saved data.
-    if (!isRecord(graph) || !Object.keys(graph).every(key => key === "nodes" || key === "edges")
-      || !Array.isArray(graph.nodes) || !graph.nodes.every(node => isRecord(node) && Object.keys(node).every(key => key === "id" || key === "task" || key === "isolatedWorkspace")
-        && typeof node.id === "string" && typeof node.task === "string" && (node.isolatedWorkspace === undefined || typeof node.isolatedWorkspace === "boolean"))
-      || !Array.isArray(graph.edges) || !graph.edges.every(edge => isRecord(edge) && Object.keys(edge).every(key => key === "from" || key === "to" || key === "feedback")
-        && typeof edge.from === "string" && typeof edge.to === "string" && typeof edge.feedback === "boolean")) {
+    if (!isGraph(graph)) {
       throw new Error("Cannot read the current planning candidate: invalid Graph IR structure.");
     }
-    return graph as Graph;
+    return graph;
   }
   // Same-directory replacement publishes a complete candidate to external
   // preview readers too. Never truncate the authoritative file or unlink it
@@ -666,14 +508,29 @@ export default function piNPlanner(pi: ExtensionAPI) {
       });
     },
   }));
+  const rejectedEdit = (body: JsonRecord, edges: EdgeEdit[]) => {
+    const diagnostics = Array.isArray(body.diagnostics) && body.diagnostics.length && body.diagnostics.every(isDiagnostic)
+      ? body.diagnostics
+      : [{ code: "compiler-response", message: typeof body.error === "string" ? body.error : "Invalid edit diagnostics." }];
+    const existing = Array.isArray(body.existingNodeIds) ? new Set(body.existingNodeIds) : undefined;
+    const related = existing && diagnostics.some(diagnostic => diagnostic.code === "E204")
+      ? [...new Set(edges.flatMap(edit => [edit.from, edit.to]))].filter(endpoint => !existing.has(endpoint))
+        .flatMap(endpoint => failedNodes.has(endpoint) ? [failedNodes.get(endpoint)!] : [])
+      : [];
+    return rejection("edit_graph", diagnostics, related);
+  };
+
   // Compilation must yield to Pi's abort/RPC events. Keep the queue until the
   // child closes, including cancellation, timeout, early exit and output overflow.
-  function compileCandidate(input: string, signal?: AbortSignal): Promise<{ status: number | null; stdout: string; stderr: string; error?: Error }> {
+  function requestEdit(input: string, signal?: AbortSignal): Promise<{ status: number | null; stdout: string; stderr: string; error?: Error }> {
     return new Promise(resolve => {
-      const child = spawn(process.env.PI_N_COMPILER_PATH!, ["--compile"], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
+      const child = spawn(process.env.PI_N_COMPILER_PATH!, ["--edit-graph"], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] });
       const stdout: Buffer[] = [];
       const stderr: Buffer[] = [];
       let error: Error | undefined;
+      // The file adapter receives the replacement graph as well as the
+      // bounded report. Allow for the graph and patch already supplied.
+      const limit = Buffer.byteLength(input) + 1024 * 1024;
       let outputBytes = 0;
       let settled = false;
       const finish = (status: number | null) => {
@@ -690,7 +547,7 @@ export default function piNPlanner(pi: ExtensionAPI) {
       const collect = (target: Buffer[], chunk: Buffer) => {
         if (error) return;
         outputBytes += chunk.length;
-        if (outputBytes > 1024 * 1024) stop(new Error("Compiler output exceeded 1 MiB."));
+        if (outputBytes > limit) stop(new Error("Compiler output exceeded its size limit."));
         else target.push(chunk);
       };
       child.stdout.on("data", (chunk: Buffer) => collect(stdout, chunk));
@@ -713,78 +570,44 @@ export default function piNPlanner(pi: ExtensionAPI) {
   // Graph reads and edits share Pi's native file-mutation queue, even for direct
   // SDK callers that bypass agent-loop scheduling. Hold it through revision
   // waits and compilation, including cancellation/failure.
-  function mutate(tool: MutationTool, id: string, signal: AbortSignal | undefined, change: (graph: Graph) => Change | Diagnostic[], endpoints: readonly string[] = []) {
+  function editFile(id: string, nodes: NodeEdit[], edges: EdgeEdit[], signal?: AbortSignal) {
     return withFileMutationQueue(graphPath, async () => {
       const throwIfAborted = () => {
         if (signal?.aborted) throw new Error("Operation aborted");
       };
       throwIfAborted();
       const snapshot = await plannerToolSnapshot(id, "revisionContext", signal);
-      const revision = snapshot?.revisionContext;
-      // A live snapshot supersedes the launch list, even when empty. Never
-      // authorize a revision from stale protection if the handoff is incomplete.
+      // A live snapshot supersedes the launch list, even when empty.
       if (snapshot && !Object.hasOwn(snapshot, "unremovableNodes")) {
-        return rejection(tool, [{ code: "revision-context", message: "Missing node-removal protection in the runtime snapshot. Retry the call." }]);
+        return rejection("edit_graph", [{ code: "revision-context", message: "Missing node-removal protection in the runtime snapshot. Retry the call." }]);
       }
-      const unremovableNodes = snapshot ? snapshot.unremovableNodes : initialUnremovableNodes;
       throwIfAborted();
-      const previousGraph = readCandidate();
-      const graph = structuredClone(previousGraph);
-      const rejected = (diagnostics: Diagnostic[]) => rejection(tool, diagnostics,
-        diagnostics.some(diagnostic => diagnostic.code === "E204")
-          ? [...new Set(endpoints)].filter(endpoint => !graph.nodes.some(node => node.id === endpoint))
-            .flatMap(endpoint => failedNodes.has(endpoint) ? [failedNodes.get(endpoint)!] : [])
-          : []);
-      const changed = change(graph);
-      if (Array.isArray(changed)) return rejected(changed);
-      const checked = await compileCandidate(JSON.stringify({ graph, previousGraph, finalCheck: false, unremovableNodes, ...(revision ? { revisionContext: revision } : {}) }), signal);
+      const checked = await requestEdit(JSON.stringify({
+        graph: readCandidate(), patch: { nodes, edges }, feedbackEnabled, isolatedWorkspacesEnabled,
+        unremovableNodes: snapshot ? snapshot.unremovableNodes : initialUnremovableNodes,
+        revisionContext: snapshot?.revisionContext,
+      }), signal);
       throwIfAborted();
+      const rejected = (diagnostics: Diagnostic[]) => rejection("edit_graph", diagnostics);
       if (checked.error || checked.status !== 0) return rejected([{ code: "compiler-unavailable", message: checked.error?.message || checked.stderr || `Compiler exited with status ${checked.status}` }]);
       let output: unknown;
       try { output = JSON.parse(checked.stdout); }
       catch { return rejected([{ code: "compiler-response", message: "Compiler returned invalid JSON." }]); }
       if (!isRecord(output)) return rejected([{ code: "compiler-response", message: "Compiler returned an invalid response object." }]);
-      const diagnostics = output.diagnostics ?? [];
-      if (!Array.isArray(diagnostics) || !diagnostics.every(isDiagnostic)) {
-        return rejected([{ code: "compiler-response", message: "Compiler returned invalid diagnostics." }]);
+      if (output.ok === false) return rejectedEdit(output, edges);
+      const { graph, ...report } = output;
+      if (!isGraph(graph) || !isEditReport(report)) {
+        return rejected([{ code: "compiler-response", message: "Compiler returned an invalid edit result." }]);
       }
-      if (diagnostics.length) {
-        return rejected(diagnostics);
+      if (Buffer.byteLength(JSON.stringify(report)) > 1024 * 1024) {
+        return rejected([{ code: "compiler-unavailable", message: "Compiler report exceeded 1 MiB." }]);
       }
-      const plan = output.plan;
-      const stringList = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === "string");
-      if (!isRecord(plan) || Object.keys(plan).some(key => !["executionBatches", "rootNodes", "terminals", "warnings"].includes(key))
-        || !Array.isArray(plan.executionBatches) || !plan.executionBatches.every(stringList)
-        || !stringList(plan.rootNodes) || !stringList(plan.terminals)) {
-        return rejected([{ code: "compiler-response", message: "Compiler returned no valid plan." }]);
-      }
-      if (!Array.isArray(output.mutationWarnings) || !output.mutationWarnings.every(isDiagnostic)
-        || !stringList(plan.warnings)) {
-        return rejected([{ code: "compiler-response", message: "Compiler returned invalid warnings." }]);
-      }
-      // Risk counts are structured Runtime evidence, never warning-prose parsing.
-      const hasRerunRisk = output.mutationWarnings.some(warning => warning.code === "W304");
-      let rerunRisk: number | undefined;
-      if (hasRerunRisk || output.revisionImpact !== undefined) {
-        const impact = output.revisionImpact;
-        if (!isRecord(impact) || typeof impact.rerunCount !== "number"
-          || !Number.isSafeInteger(impact.rerunCount) || impact.rerunCount <= 0 || !hasRerunRisk) {
-          return rejected([{ code: "compiler-response", message: "Compiler returned invalid revision impact." }]);
-        }
-        rerunRisk = impact.rerunCount;
-      }
-      // Compare advisory facts with the saved candidate, not a session cache.
-      // W304 remains cumulative against the runtime's committed graph.
-      const warnings = output.mutationWarnings
-        .filter(warning => warning.code !== "W303" && (feedbackEnabled || warning.code !== "W302"))
-        .map(warning => warning.message);
-      const notes = changed.notes ?? [];
       throwIfAborted();
       let response;
       try {
         // Keep cumulative risk and advisory warnings ahead of local-effect
         // note sections without splitting a note header from its edge list.
-        response = editSuccess(changed.summary, warnings, notes, rerunRisk);
+        response = editSuccess(report.summary, report.warnings, report.notes, report.rerunRisk);
       } catch (error) {
         return rejected([{ code: "graph-report", message: `Cannot save the operation report: ${(error as NodeJS.ErrnoException).code ?? "file write failed"}.` }]);
       }
@@ -843,7 +666,6 @@ export default function piNPlanner(pi: ExtensionAPI) {
       if (hasBackendRpc) {
         return withFileMutationQueue(graphPath, async () => {
           if (signal?.aborted) throw new Error("Operation aborted");
-          const endpoints = edges.flatMap(edit => [edit.from, edit.to]);
           const rpc = await callBackendRpc("edit_graph", { nodes, edges }, signal);
           if (signal?.aborted) throw new Error("Operation aborted");
           // A lost/malformed acknowledgement is not a rejected edit. The
@@ -860,24 +682,9 @@ export default function piNPlanner(pi: ExtensionAPI) {
             return unconfirmed(rpc.error || "Backend planner RPC unavailable.");
           }
           const body = rpc.body;
-          if (body.ok === false) {
-            const diagnostics = Array.isArray(body.diagnostics) && body.diagnostics.every(isDiagnostic)
-              ? body.diagnostics
-              : [{ code: "compiler-response", message: typeof body.error === "string" ? body.error : "Backend planner RPC returned invalid diagnostics." }];
-            const existingIds = new Set(Array.isArray(body.existingNodeIds) ? body.existingNodeIds.filter((item): item is string => typeof item === "string") : []);
-            const related = diagnostics.some(diagnostic => diagnostic.code === "E204")
-              ? [...new Set(endpoints)].filter(endpoint => !existingIds.has(endpoint))
-                .flatMap(endpoint => failedNodes.has(endpoint) ? [failedNodes.get(endpoint)!] : [])
-              : [];
-            return rejection("edit_graph", diagnostics, related);
-          }
-          const stringList = (value: unknown): value is string[] => Array.isArray(value) && value.every(item => typeof item === "string");
-          if (body.ok !== true || typeof body.summary !== "string" || !stringList(body.warnings) || !stringList(body.notes)) {
-            return unconfirmed("Backend planner RPC returned an invalid acknowledgement.");
-          }
-          const rerunRisk = typeof body.rerunRisk === "number" && Number.isSafeInteger(body.rerunRisk) && body.rerunRisk > 0
-            ? body.rerunRisk
-            : undefined;
+          if (body.ok === false) return rejectedEdit(body, edges);
+          if (!isEditReport(body)) return unconfirmed("Backend planner RPC returned an invalid acknowledgement.");
+          const { rerunRisk } = body;
           try {
             return editSuccess(body.summary, body.warnings, body.notes, rerunRisk);
           } catch (error) {
@@ -896,75 +703,7 @@ export default function piNPlanner(pi: ExtensionAPI) {
           }
         });
       }
-      return mutate("edit_graph", id, signal, graph => {
-        const duplicates = [
-          ...duplicateTargets("node", nodes.map(edit => JSON.stringify(edit.id))),
-          ...duplicateTargets("edge", edges.map(edit => JSON.stringify([edit.from, edit.to]))),
-        ];
-        if (duplicates.length) return duplicates;
-        const missing: Diagnostic[] = [];
-        for (const edit of nodes) {
-          if (edit.delete && !graph.nodes.some(node => node.id === edit.id)) {
-            missing.push({ code: "not-found", message: `Node ${JSON.stringify(edit.id)} does not exist; nothing to delete.` });
-          }
-        }
-        // Resolve deletion targets against the saved graph, before cascades.
-        // Explicit edge deletion plus deletion of its endpoint is not an error.
-        // When Feedback is disabled, retained feedback edges are hidden from
-        // read_graph and must not be silently deleted or overwritten.
-        for (const edit of edges) {
-          const existing = graph.edges.find(edge => edge.from === edit.from && edge.to === edit.to);
-          if (edit.delete) {
-            if (!existing || (!feedbackEnabled && existing.feedback)) {
-              missing.push({ code: "not-found", message: `Edge ${JSON.stringify(edit.from)} → ${JSON.stringify(edit.to)} does not exist; nothing to delete.` });
-            }
-          } else if (!feedbackEnabled && existing?.feedback) {
-            missing.push({
-              code: "retained-constraint",
-              message: `Edge ${JSON.stringify(edit.from)} → ${JSON.stringify(edit.to)} conflicts with a retained graph constraint and cannot be replaced here. Ask the user to repair the graph in the Graph IR editor. The graph is unchanged.`,
-            });
-          }
-        }
-        if (missing.length) return missing;
-        const summaries: string[] = [];
-        for (const edit of edges.filter(edit => edit.delete)) {
-          applyEdge(graph, edit);
-          summaries.push(`Successfully deleted edge ${JSON.stringify(edit.from)} → ${JSON.stringify(edit.to)}.`);
-        }
-        const removedEdges: Graph["edges"] = [];
-        for (const edit of nodes) {
-          const existed = graph.nodes.some(node => node.id === edit.id);
-          removedEdges.push(...applyNode(graph, edit));
-          summaries.push(`Successfully ${edit.delete ? "deleted" : existed ? "updated" : "created"} node ${JSON.stringify(edit.id)}.`);
-        }
-        for (const edit of edges.filter(edit => !edit.delete)) {
-          const label = `${JSON.stringify(edit.from)} → ${JSON.stringify(edit.to)}`;
-          const effect = applyEdge(graph, edit);
-          if (effect.kind === "unchanged") summaries.push(`Edge ${label} already exists with these settings; no change.`);
-          else if (effect.kind === "updated") summaries.push(`Successfully updated edge ${label}${feedbackEnabled ? ` (feedback: ${effect.previousFeedback} → ${edit.feedback ?? false})` : ""}.`);
-          else summaries.push(`Successfully created edge ${label}${feedbackEnabled && edit.feedback ? " (feedback)" : ""}.`);
-        }
-        const pruned = pruneRedundantEdges(graph);
-        const visibleRemovals = removedEdges.filter(edge => feedbackEnabled || !edge.feedback);
-        const notes: string[] = [
-          ...(visibleRemovals.length
-            ? [`Removed ${visibleRemovals.length} incident ${visibleRemovals.length === 1 ? "edge" : "edges"}:`,
-            ...visibleRemovals.map(edge => `${edge.from} → ${edge.to}${edge.feedback ? " (feedback)" : ""}`)]
-            : []),
-          ...(pruned.length
-            ? [`Auto-removed ${pruned.length} redundant direct ${pruned.length === 1 ? "dependency" : "dependencies"} (already provided by indirect ${pruned.length === 1 ? "path" : "paths"}):`,
-            ...pruned.map(edge => `${edge.from} → ${edge.to} (via ${edge.path.join(" → ")})`)]
-            : []),
-        ];
-        const singlePrunedEdge = nodes.length === 0 && edges.length === 1 && !edges[0].delete && !edges[0].feedback
-          && pruned.some(edge => edge.from === edges[0].from && edge.to === edges[0].to);
-        return {
-          summary: singlePrunedEdge
-            ? `Edit succeeded; redundant direct ${pruned.length === 1 ? "dependency was" : "dependencies were"} automatically removed.`
-            : summaries.length === 1 ? summaries[0] : `Successfully applied ${nodes.length} node edit(s) and ${edges.length} edge edit(s).`,
-          notes,
-        };
-      }, edges.flatMap(edit => [edit.from, edit.to]));
+      return editFile(id, nodes, edges, signal);
     },
   }));
 }

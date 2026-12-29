@@ -268,7 +268,7 @@ fn graph_ids_roundtrip_through_events_and_checkpoints() {
             .unwrap();
         }
         let loaded = store.load(&state.run_id).unwrap();
-        assert_eq!(loaded.graph, graph, "checkpoint={use_checkpoint}");
+        assert_eq!(loaded.mode.compile_view().graph, graph, "checkpoint={use_checkpoint}");
         if use_checkpoint {
             assert_eq!(
                 serde_json::to_value(&loaded.events[2]).unwrap()["graph"]["nodes"][0]
@@ -283,8 +283,8 @@ fn graph_ids_roundtrip_through_events_and_checkpoints() {
             );
         }
         assert_eq!(
-            loaded.plan.unwrap().execution_batches,
-            state.plan.as_ref().unwrap().execution_batches
+            loaded.mode.compile_view().plan.as_ref().unwrap().execution_batches,
+            state.mode.compile_view().plan.as_ref().unwrap().execution_batches
         );
     }
 }

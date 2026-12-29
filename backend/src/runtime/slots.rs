@@ -36,7 +36,7 @@ impl Runtime {
         }
         if self.state.phase != RunPhase::Completed || writer.status != "completed"
             || self.allocation_workspace_reserved(&path, Some(&writer.node))
-            || writer.after.as_ref().is_none_or(|head| head.is_empty() || self.state.published.needs_writeback(head))
+            || writer.after.as_ref().is_none_or(|head| head.is_empty() || self.state.mode.compile_view().published.needs_writeback(head))
         {
             return Err("The private workspace is unavailable for this Pi session".into());
         }
@@ -83,18 +83,18 @@ impl Runtime {
             .state
             .executions
             .iter()
-            .chain(&self.state.mergers)
+            .chain(&self.state.mode.compile_view().mergers)
             .filter_map(|execution| slot_name_under_root(&execution.worktree))
             .chain(
                 self.state
-                    .planning
+                    .mode.compile_view().planning
                     .as_ref()
                     .and_then(|planning| planning.worktree.as_deref())
                     .and_then(&slot_name_under_root),
             )
             .chain(
                 self.state
-                    .published.execution
+                    .mode.compile_view().published.execution
                     .as_ref()
                     .and_then(|execution| execution.input.layout.as_deref())
                     .and_then(&slot_name_under_root),
@@ -161,7 +161,7 @@ impl Runtime {
         if self.path_is_running(path) {
             return true;
         }
-        if self.state.batch_handoff.is_some() && self.state.publication.as_ref().is_some_and(|p| {
+        if self.state.mode.compile_view().batch_handoff.is_some() && self.state.mode.compile_view().publication.as_ref().is_some_and(|p| {
             self.state.executions.iter().any(|e| {
                 e.after.as_ref().is_some_and(|head| p.heads.contains(head))
                     && Self::same_workspace_path(Path::new(&e.worktree), path)
@@ -171,7 +171,7 @@ impl Runtime {
         }
         // Feedback evidence is reserved even without a managed environment.
         // Unrelated jobs must not recycle an input before batch composition.
-        if self.state.feedback.pending.iter().any(|pending| {
+        if self.state.mode.compile_view().feedback.pending.iter().any(|pending| {
             self.state.executions.iter().any(|execution| {
                 execution.id == pending.execution_id
                     && crate::path_identity::same_path(Path::new(&execution.worktree), path)
@@ -188,7 +188,7 @@ impl Runtime {
         }
         if self
             .state
-            .config
+            .mode.compile_view().config
             .as_ref()
             .and_then(|c| c.environment.as_ref())
             .is_none()
@@ -197,20 +197,15 @@ impl Runtime {
         }
         let best_effort = self
             .state
-            .config
+            .mode.compile_view().config
             .as_ref()
             .and_then(|c| c.environment.as_ref())
             .is_some_and(|policy| policy.best_effort);
         if best_effort
-            && self.state.graph.nodes.iter().any(|node| {
+            && self.state.mode.compile_view().graph.nodes.iter().any(|node| {
                 Some(node.id.as_str()) != owner
-                    && self.state.nodes[&node.id].status == "completed"
-                    && !self
-                        .state
-                        .graph
-                        .edges
-                        .iter()
-                        .any(|edge| !edge.feedback && edge.from == node.id)
+                    && self.state.nodes[&node.id].status == crate::model::NodePhase::Completed
+                    && self.state.compiled_graph().children(&node.id).is_empty()
                     && self.state.nodes[&node.id]
                         .result
                         .as_ref()
@@ -231,7 +226,7 @@ impl Runtime {
                     .state
                     .nodes
                     .get(&e.node)
-                    .is_some_and(|n| n.status == "failed")
+                    .is_some_and(|n| n.status == crate::model::NodePhase::Failed)
         })
     }
 
@@ -257,7 +252,7 @@ impl Runtime {
         // not expendable allocator caches. Do not reclaim them opportunistically.
         if self
             .state
-            .config
+            .mode.compile_view().config
             .as_ref()
             .and_then(|c| c.environment.as_ref())
             .is_some()
@@ -284,7 +279,7 @@ impl Runtime {
                 keep.insert(crate::path_identity::path_key(&path));
             }
         }
-        for pending in &self.state.feedback.pending {
+        for pending in &self.state.mode.compile_view().feedback.pending {
             if let Some(execution) = self
                 .state
                 .executions
@@ -313,14 +308,8 @@ impl Runtime {
             .iter()
             .filter(|execution| execution.status == "completed")
         {
-            if self.state.graph.edges.iter().any(|edge| {
-                !edge.feedback
-                    && edge.from == execution.node
-                    && self
-                        .state
-                        .nodes
-                        .get(&edge.to)
-                        .is_some_and(|node| node.status != "completed")
+            if self.state.compiled_graph().children(&execution.node).iter().any(|child| {
+                self.state.nodes.get(child).is_some_and(|node| node.status != crate::model::NodePhase::Completed)
             }) {
                 if let Ok(path) = Path::new(&execution.worktree).canonicalize() {
                     keep.insert(crate::path_identity::path_key(&path));

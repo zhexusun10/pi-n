@@ -103,7 +103,7 @@ fn direct_hook_opening_rolls_back_with_its_cause_and_only_completion_notifies() 
         runtime.open_direct_fixture("work".into(), config, None).unwrap();
     });
     assert_eq!(runtime.store.unsealed(CAUSE).unwrap(), [(run.clone(), runtime.state.event_cursor())]);
-    assert!(runtime.state.config.is_none() && runtime.state.graph.nodes.is_empty());
+    assert!(runtime.state.mode.compile_view().config.is_none() && runtime.state.mode.compile_view().graph.nodes.is_empty());
     assert_eq!(runtime.state.repository(), Some(repo));
     assert!(runtime.store.unsealed(TURN).unwrap().is_empty());
     assert!(pending(&db).is_empty());

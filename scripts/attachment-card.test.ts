@@ -13,13 +13,35 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { EditableUserBubble } from "../src/components/views/ChatBubbles.tsx";
 import { prepareSubmission } from "../src/components/ui/prompt-input/prepareSubmission.ts";
+import { attachmentTarget } from "../src/features/conversation/domain/composerTarget.ts";
+
+test("attachment upload and deletion keep same-named task and Merger destinations distinct", async () => {
+  const target = { runId: "run", node: "merge:worker", executionId: "merger-attempt" };
+  const merger = attachmentTarget({ kind: "steer", role: "merger", target });
+  assert.deepEqual(merger, { mergerId: target.executionId });
+  assert.deepEqual(attachmentTarget({ kind: "continue", target }), merger);
+  assert.deepEqual(attachmentTarget({ kind: "steer", role: "task", target }), { node: target.node });
+  assert.deepEqual(attachmentTarget({ kind: "intervene", target }), { node: target.node });
+  const file = new File(["example"], "note.txt");
+  let receipt: unknown;
+  await prepareSubmission({
+    attachments: [{ attachmentId: "item", file, imagePreview: null }], restoredImages: [],
+    target: merger, repository: "/project", runId: target.runId, key: "draft", isCurrent: () => true,
+    drafts: { updateAttachment: (_key, _id, patch) => { receipt = patch.uploadedContext; } },
+    upload: async (_file, _repo, context) => {
+      assert.deepEqual(context, { runId: target.runId, ...merger, attachmentId: "item" });
+      return { name: file.name, path: "/external/note.txt" };
+    },
+  });
+  assert.deepEqual(receipt, { repository: "/project", runId: target.runId, ...merger });
+});
 
 test("attachment preparation fences late receipts and quotes external mentions", async () => {
   const file = new File(["example"], "a b.txt", { type: "text/plain" });
   const receipts: string[] = [];
   let current = true;
   const options = { attachments: [{ attachmentId: "item", file, imagePreview: null }],
-    repository: "/project", runId: "run", node: "task", key: "draft", restoredImages: [],
+    repository: "/project", runId: "run", target: { node: "task" }, key: "draft", restoredImages: [],
     isCurrent: () => current, drafts: { updateAttachment: (key: string) => { receipts.push(key); } },
     upload: async () => ({ name: file.name, path: "/external/a b.txt" }) };
   const result = await prepareSubmission(options);

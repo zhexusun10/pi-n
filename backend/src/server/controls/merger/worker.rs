@@ -79,7 +79,7 @@ fn finish(service: &Arc<Service>, run: &str, id: &str, result: MergerResult) {
     if runtime.state.run_id != run
         || !runtime
             .state
-            .mergers
+            .mode.compile_view().mergers
             .iter()
             .any(|m| m.id == id && m.status == "running")
     {

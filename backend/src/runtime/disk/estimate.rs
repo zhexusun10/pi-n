@@ -35,8 +35,7 @@ impl Inputs {
             let current = &state.nodes[&node.id];
             // Only rule out reuse for new roots. Continuations and handoffs
             // need the scheduler's physical ownership checks first.
-            can_reuse |= current.continuation
-                || current.human_instruction
+            can_reuse |= !current.turn.fresh_task()
                 || current.feedback_workspace.is_some()
                 || current.head.is_some();
             let heads = nodes.entry(node.id.clone()).or_insert_with(BTreeSet::new);
@@ -48,19 +47,16 @@ impl Inputs {
                 heads.extend(feedback.sources().map(|source| source.head));
             }
         }
-        for edge in state.graph.edges.iter().filter(|edge| !edge.feedback) {
-            if let Some(heads) = nodes.get_mut(&edge.to) {
-                if state.nodes[&edge.to].pending_intent() == TurnIntent::Standalone {
-                    continue;
-                }
-                can_reuse = true;
-                if let Some(head) = &state.nodes[&edge.from].head {
-                    heads.insert(head.clone());
+        for (id, heads) in &mut nodes {
+            if state.nodes[id].pending_intent() != TurnIntent::Standalone {
+                for parent in state.compiled_graph().parents(id) {
+                    can_reuse = true;
+                    if let Some(head) = &state.nodes[parent].head {
+                        heads.insert(head.clone());
+                    }
                 }
             }
-        }
-        for heads in nodes.values_mut() {
-            heads.retain(|head| state.published.needs_writeback(head));
+            heads.retain(|head| state.mode.compile_view().published.needs_writeback(head));
         }
         let alternatives = alternatives
             .iter()

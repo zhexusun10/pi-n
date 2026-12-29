@@ -96,14 +96,14 @@ impl Runtime {
                     return None;
                 }
                 if let Some((prior, names)) = &started {
-                    if matches!(node.status.as_str(), "waiting" | "blocked" | "dirty")
+                    if node.status.pending()
                         && !names.contains(name.as_str())
                         && node.model_config.as_ref().unwrap_or(prior) != selection
                     {
                         return Some(name.clone());
                     }
                 }
-                let failed = node.status == "failed"
+                let failed = node.status == crate::model::NodePhase::Failed
                     && self
                         .state
                         .executions
@@ -114,7 +114,7 @@ impl Runtime {
                                 && !self.state.superseded_execution_ids.contains(&execution.id)
                         })
                         .is_some_and(|execution| execution.status == "failed");
-                let blocked = node.status == "blocked" && preparation_failures
+                let blocked = node.status == crate::model::NodePhase::Blocked && preparation_failures
                     .get_or_init(|| self.state.own_blocked_failures())
                     .contains(name.as_str());
                 ((failed || blocked)

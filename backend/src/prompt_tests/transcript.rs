@@ -13,6 +13,7 @@ fn buffered_output_flushes_before_finish_and_replays() {
     });
     let id = Uuid::new_v4().to_string();
     let execution = Execution {
+        merger_target: None,
         id: id.clone(),
         node: "task".into(),
         revision: 1,
@@ -145,6 +146,7 @@ fn metadata_and_output_pages_preserve_unicode_without_copying_logs_into_polls() 
         "规划输出".repeat(100_000)
     );
     let execution = Execution {
+        merger_target: None,
         id: "large".into(),
         node: "worker".into(),
         revision: 1,

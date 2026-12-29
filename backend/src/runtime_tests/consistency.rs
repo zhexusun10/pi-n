@@ -52,7 +52,7 @@ fn callback_cannot_replace_the_committed_review_text() {
         .is_err());
     assert!(rt.apply_feedback("review", "<ACCEPT>").is_err());
     assert_eq!(rt.state.event_cursor(), cursor);
-    assert!(rt.state.feedback.counts.is_empty());
+    assert!(rt.state.mode.compile_view().feedback.counts.is_empty());
     let root = rt.root.clone();
     let run = rt.state.run_id.clone();
     drop(rt);
@@ -63,8 +63,8 @@ fn callback_cannot_replace_the_committed_review_text() {
     assert_eq!(rt.state.nodes["owner"].instruction, "Feedback:\n已检查 🚀");
     rt.apply_feedback("review", original).unwrap();
     rt.store.check_replay_cuts(&rt.state, |cut, replay| {
-        assert_eq!(replay.feedback.counts["review->owner"], 1, "cut {cut}");
-        assert!(replay.feedback.pending.is_empty());
+        assert_eq!(replay.mode.compile_view().feedback.counts["review->owner"], 1, "cut {cut}");
+        assert!(replay.mode.compile_view().feedback.pending.is_empty());
         assert_eq!(replay.nodes["owner"].instruction, "Feedback:\n已检查 🚀");
         assert!(replay.nodes["owner"]
             .feedback_inputs
@@ -88,12 +88,12 @@ fn a_late_feedback_callback_cannot_lift_run_stop_or_spend_the_budget() {
     for state in [&rt.state, &rt.store.load(&run).unwrap()] {
         assert!(state.paused && state.stop_requested);
         assert_eq!(state.event_cursor(), cursor);
-        assert_eq!(state.feedback.pending.len(), 1);
-        assert!(state.feedback.counts.is_empty());
+        assert_eq!(state.mode.compile_view().feedback.pending.len(), 1);
+        assert!(state.mode.compile_view().feedback.counts.is_empty());
     }
     rt.pause(false).unwrap();
     rt.drain_feedback().unwrap();
-    assert_eq!(rt.state.feedback.counts["review->owner"], 1);
+    assert_eq!(rt.state.mode.compile_view().feedback.counts["review->owner"], 1);
 }
 
 #[test]
@@ -134,9 +134,9 @@ fn same_head_does_not_transfer_a_previous_reviewers_verdict() {
         .unwrap();
     rt.replace_state(rt.store.load(&rt.state.run_id).unwrap())
         .unwrap();
-    assert_eq!(rt.state.feedback.pending.len(), 2);
+    assert_eq!(rt.state.mode.compile_view().feedback.pending.len(), 2);
     rt.drain_feedback().unwrap();
-    assert!(rt.state.feedback.counts.is_empty());
+    assert!(rt.state.mode.compile_view().feedback.counts.is_empty());
     assert_eq!(rt.state.nodes["owner"].status, "completed");
     let resolutions: Vec<_> = rt
         .state
@@ -167,13 +167,13 @@ fn completion_cannot_override_the_admitted_reviewer_revision() {
     rt.finish(&returned, Ok((String::new(), "fix\n<FEEDBACK>".into())))
         .unwrap();
     assert_eq!(rt.state.nodes["review"].status, "completed");
-    assert_eq!(rt.state.feedback.pending.len(), 1);
+    assert_eq!(rt.state.mode.compile_view().feedback.pending.len(), 1);
     assert_eq!(
-        rt.state.feedback.pending[0].execution_id,
+        rt.state.mode.compile_view().feedback.pending[0].execution_id,
         review.execution.id
     );
     rt.drain_feedback().unwrap();
-    assert_eq!(rt.state.feedback.counts["review->owner"], 1);
+    assert_eq!(rt.state.mode.compile_view().feedback.counts["review->owner"], 1);
 }
 
 #[cfg(not(feature = "fixture"))]
@@ -249,7 +249,7 @@ fn rolled_back_merger_failure_does_not_append_phantom_diagnostics() {
     let id = Uuid::new_v4().to_string();
     rt.emit(EventKind::MergerStarted {
         execution: serde_json::from_value(serde_json::json!({
-            "id": id, "node":"merge:task", "revision":1, "attempt":1, "sessionId":id,
+            "id": id, "node":"merge:task", "mergerTarget": crate::model::MergerTarget::Node("task".into()), "revision":1, "attempt":1, "sessionId":id,
             "worktree":"work", "before":"base", "status":"running", "startedAt":1
         }))
         .unwrap(),
@@ -276,14 +276,14 @@ fn rolled_back_merger_failure_does_not_append_phantom_diagnostics() {
             .content,
         output
     );
-    assert_eq!(rt.state.mergers[0].output_bytes, output.len());
+    assert_eq!(rt.state.mode.compile_view().mergers[0].output_bytes, output.len());
     db.execute_batch("DROP TRIGGER reject_merger").unwrap();
     rt.finish_merger(&id, Err("failed".into())).unwrap();
     let log = rt.store.execution_log_page(&run, &id, 0, 4096).unwrap();
     assert_eq!(log.content, format!("{output}\nMerger failed: failed\n"));
     rt.store.check_replay_cuts(&rt.state, |cut, state| {
-        assert_eq!(state.mergers[0].status, "failed", "cut {cut}");
-        assert_eq!(state.mergers[0].output_bytes, log.total_bytes);
-        assert_eq!(state.mergers[0].metrics, rt.state.mergers[0].metrics);
+        assert_eq!(state.mode.compile_view().mergers[0].status, "failed", "cut {cut}");
+        assert_eq!(state.mode.compile_view().mergers[0].output_bytes, log.total_bytes);
+        assert_eq!(state.mode.compile_view().mergers[0].metrics, rt.state.mode.compile_view().mergers[0].metrics);
     });
 }

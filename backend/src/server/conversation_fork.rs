@@ -182,6 +182,7 @@ fn import_admitted(
         // Planner attempt. The user's next message starts the first turn.
         if let Some(session_id) = direct_session {
             let execution = Execution {
+                merger_target: None,
                 id: id.clone(),
                 node: "task".into(),
                 session_id,

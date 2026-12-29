@@ -161,9 +161,9 @@ fn assert_delivery(runtime: &Runtime, producers: &[&str], consumers: &[&str]) {
     let expected: BTreeSet<_> = producers.iter()
         .map(|id| runtime.state.latest_attempt(id).unwrap().after.clone().unwrap())
         .collect();
-    let publication = runtime.state.publication.as_ref().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.as_ref().unwrap();
     assert_eq!(publication.heads, expected.into_iter().collect::<Vec<_>>());
-    assert_eq!(runtime.state.batch_handoff.as_ref().unwrap().consumers, consumers);
+    assert_eq!(runtime.state.mode.compile_view().batch_handoff.as_ref().unwrap().consumers, consumers);
 }
 
 /// Exercise the same recoverable publication boundary as the server, without
@@ -173,12 +173,12 @@ pub(super) fn deliver_batch(runtime: &mut Runtime) {
     assert_eq!(runtime.state.phase, "publishing");
     assert!(runtime
         .state
-        .batch_handoff
+        .mode.compile_view().batch_handoff
         .as_ref()
         .unwrap()
         .recovery_execution_ids
         .is_empty());
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     let head = crate::graph_merge::merge_graph_scoped(
         Path::new(&publication.repository),
         &publication.heads,

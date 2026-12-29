@@ -70,7 +70,7 @@ fn editing_an_earlier_serial_turn_branches_pi_and_supersedes_later_executions() 
     runtime
         .finish(
             &first.execution,
-            Ok((runtime.state.base.clone(), "first".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "first".into())),
         )
         .unwrap();
     runtime.intervene("task", "second").unwrap();
@@ -78,7 +78,7 @@ fn editing_an_earlier_serial_turn_branches_pi_and_supersedes_later_executions() 
     runtime
         .finish(
             &second.execution,
-            Ok((runtime.state.base.clone(), "second".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "second".into())),
         )
         .unwrap();
     runtime.intervene("task", "third").unwrap();
@@ -86,7 +86,7 @@ fn editing_an_earlier_serial_turn_branches_pi_and_supersedes_later_executions() 
     runtime
         .finish(
             &third.execution,
-            Ok((runtime.state.base.clone(), "third".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "third".into())),
         )
         .unwrap();
     let session_dir = runtime.root.join("sessions").join(&first.execution.id);
@@ -123,7 +123,7 @@ fn editing_an_earlier_serial_turn_branches_pi_and_supersedes_later_executions() 
     let replayed = runtime.store.load(&runtime.state.run_id).unwrap();
     assert_eq!(replayed.superseded_execution_ids.len(), 2);
     assert_eq!(
-        replayed.nodes["task"].edit_execution_id.as_deref(),
+        replayed.nodes["task"].turn.edit_execution_id(),
         Some(second.execution.id.as_str())
     );
     let marker: serde_json::Value =
@@ -1051,7 +1051,7 @@ fn editing_a_running_node_stops_its_execution_and_branches_from_the_start() {
     runtime
         .finish(
             &first.execution,
-            Ok((runtime.state.base.clone(), "first".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "first".into())),
         )
         .unwrap();
     runtime.intervene("task", "second").unwrap();
@@ -1184,7 +1184,7 @@ fn editing_serial_initial_turn_updates_goal_without_replacing_the_run() {
     runtime
         .finish(
             &first.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
         )
         .unwrap();
     let session_dir = runtime.root.join("sessions").join(&first.execution.id);
@@ -1271,7 +1271,7 @@ fn editing_graph_node_uses_earlier_checkpoint_and_propagates_change() {
     unchanged(&mut runtime, &later, "later");
     // The follow-up returned the same result, so the descendant stays valid.
     assert_eq!(runtime.state.nodes["child"].status, "completed");
-    let placement = runtime.state.graph.nodes[0].isolated_workspace;
+    let placement = runtime.state.mode.compile_view().graph.nodes[0].isolated_workspace;
     runtime
         .edit_node_message(
             "parent",
@@ -1281,12 +1281,12 @@ fn editing_graph_node_uses_earlier_checkpoint_and_propagates_change() {
             None,
         )
         .unwrap();
-    assert_eq!(runtime.state.graph.nodes[0].isolated_workspace, placement);
+    assert_eq!(runtime.state.mode.compile_view().graph.nodes[0].isolated_workspace, placement);
     assert_eq!(
-        runtime.store.load(&runtime.state.run_id).unwrap().graph.nodes[0].isolated_workspace,
+        runtime.store.load(&runtime.state.run_id).unwrap().mode.compile_view().graph.nodes[0].isolated_workspace,
         placement
     );
-    assert_eq!(runtime.state.graph.nodes[0].task, "edited parent");
+    assert_eq!(runtime.state.mode.compile_view().graph.nodes[0].task, "edited parent");
     assert_eq!(
         runtime.state.nodes["parent"].head.as_deref(),
         Some(first.execution.before.as_str())
@@ -1307,7 +1307,7 @@ fn editing_graph_node_uses_earlier_checkpoint_and_propagates_change() {
         .contains(&later.execution.id));
     let new_job = runtime.jobs().unwrap().remove(0);
     assert!(
-        runtime.state.publication.is_none(),
+        runtime.state.mode.compile_view().publication.is_none(),
         "history edits must not publish an unedited subset first"
     );
     assert_ne!(

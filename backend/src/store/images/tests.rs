@@ -108,7 +108,7 @@ fn events_and_checkpoints_share_bytes_without_changing_replay_or_image_metadata(
         assert_eq!(replay.nodes["task"].instruction_images, live.nodes["task"].instruction_images);
         assert_eq!(replay.turn_input("attempt").unwrap().turn_id, live.turn_input("attempt").unwrap().turn_id);
         assert!(replay.opening_claim("task").is_some());
-        assert!(replay.planning.is_none() && replay.planning_id.is_none());
+        assert!(replay.mode.compile_view().planning.is_none() && replay.mode.compile_view().planning_id.is_none());
     });
     assert_eq!(count(&store), 1);
     // The inline limit applies to an image, not to the combined Run metadata.

@@ -248,7 +248,6 @@ export default function App() {
     <RuntimeController
       snapshots={snapshots}
       index={index}
-      repository={config.repository}
       enabled={isBootstrapReady}
       viewedRunId={state.runId}
       viewedPhase={state.phase}
@@ -523,6 +522,7 @@ export default function App() {
                     onRequestConfirmation={setConfirmModal}
                     onControl={control}
                     onUpdateUnstartedNodeTask={graph.updateUnstartedNodeTask}
+                    onPreviewManualNode={graph.previewManualNode}
                     onAddManualNode={graph.addManualNode}
                     onOpenEditor={openEditor}
                     onOpenApproval={openApproval}

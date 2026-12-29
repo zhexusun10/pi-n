@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { fileChangeRequest } from "../../../services/fileChanges";
 import { findChangedPath, type FileChangeSelection } from "../../../services/referencedFileChange";
 import { useWorkspaceChanges } from "../../../hooks/useWorkspaceChanges";
 import type { Execution, FileChangeItem, OpenWorkspaceFileRequest, Snapshot } from "../../../types";
@@ -43,8 +44,7 @@ export function useFileReviewPane({ state, node, attempts, working, showing, ope
   }, [checkOffPage, runId, scopedExecutionIds, selection, orderVersion, summary]);
   const verified = checked?.selection === selection && checked?.orderVersion === orderVersion ? checked?.item : undefined;
   const offPageItem = checkOffPage ? verified : selection?.item;
-  const onOpenFile = useCallback((item: FileChangeItem) => openFile({ runId, path: item.path,
-    ...(scopedExecutionIds ? { executionIds: scopedExecutionIds } : {}), ...(item.nodes?.length ? { nodes: item.nodes } : {}),
-  }), [runId, scopedExecutionIds, openFile]);
+  const onOpenFile = useCallback((item: FileChangeItem) =>
+    openFile(fileChangeRequest(runId, item, scopedExecutionIds)), [runId, scopedExecutionIds, openFile]);
   return { ...changes, reveal: selection, offPageItem, id: useId(), runId, viewScopeKey: node ? `${runId}:${node}` : runId, scopedExecutionIds, onOpenFile, onLoadMore: loadMore };
 }

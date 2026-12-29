@@ -4,6 +4,7 @@ use tempfile::TempDir;
 
 fn execution(id: &str, node: &str) -> Execution {
     Execution {
+        merger_target: None,
         id: id.into(),
         node: node.into(),
         revision: 1,
@@ -70,7 +71,10 @@ fn compact_checkpoints_preserve_business_history_without_materializing_streams()
         .unwrap();
     runtime
         .emit(EventKind::MergerStarted {
-            execution: execution("merge", "merge:task"),
+            execution: Execution {
+                merger_target: Some(MergerTarget::Node("task".into())),
+                ..execution("merge", "merge:task")
+            },
         })
         .unwrap();
     let db = Connection::open(&path).unwrap();
@@ -94,9 +98,15 @@ fn compact_checkpoints_preserve_business_history_without_materializing_streams()
         assert_eq!(projection["events"], serde_json::json!([]));
         assert_eq!(projection["executions"][0]["output"], "");
         assert_eq!(projection["mergers"][0]["output"], "");
+        assert_eq!(projection["mergers"][0]["mergerTarget"], serde_json::json!({
+            "kind": "node", "value": "task"
+        }));
+        assert!(projection["executions"][0].get("mergerTarget").is_none());
         assert_eq!(projection["modelConfig"]["model"], "conversation/model");
         let loaded = runtime.store.load("run").unwrap();
         assert_eq!(loaded.events.len(), 4);
+        assert_eq!(loaded.executions[0].actor(), Actor::Task("task".into()));
+        assert_eq!(loaded.mode.compile_view().mergers[0].actor(), Actor::Merger(MergerTarget::Node("task".into())));
         assert!(loaded.executions[0].output.is_empty());
         assert_eq!(
             snapshot_metadata(&loaded).unwrap(),
@@ -163,6 +173,42 @@ fn compact_checkpoints_preserve_business_history_without_materializing_streams()
             .unwrap(),
         0
     );
+}
+
+#[test]
+fn merger_identity_is_required_even_when_its_label_looks_like_a_valid_target() {
+    use pi_n::store::Store;
+    let mut store = Store::open(std::path::Path::new(":memory:")).unwrap();
+    let mut state = Snapshot { run_id: "actors".into(), ..Default::default() };
+    let graph = Graph {
+        nodes: ["merger", "merge:join", "join"].into_iter().map(|id| Node {
+            id: id.into(), task: "work".into(), isolated_workspace: None,
+        }).collect(),
+        ..Default::default()
+    };
+    store.append_batch(&mut state, vec![
+        EventKind::Created {
+            graph, goal: "work".into(), config: Config::default(), planning_id: None, planning: None,
+        },
+        EventKind::Approved { base: String::new() },
+        EventKind::Started {
+            execution: execution("literal", "merger"), message_sequences: None, fresh_restart: false,
+        },
+    ]).unwrap();
+    for label in ["merger", "merge:join"] {
+        let invalid = EventKind::MergerStarted { execution: execution("wrong", label) };
+        assert!(store.append(&mut state, invalid).unwrap_err().contains("actor"));
+    }
+    let repair = Execution {
+        merger_target: Some(MergerTarget::Node("join".into())),
+        ..execution("repair", "merger")
+    };
+    store.append(&mut state, EventKind::MergerStarted { execution: repair }).unwrap();
+    let replay = store.load("actors").unwrap();
+    assert_eq!(replay.events.len(), 4);
+    assert_eq!(replay.executions[0].actor(), Actor::Task("merger".into()));
+    assert_eq!(replay.mode.compile_view().mergers[0].actor(), Actor::Merger(MergerTarget::Node("join".into())));
+    assert_eq!(replay.mode.compile_view().mergers[0].node, replay.executions[0].node);
 }
 
 #[test]
@@ -251,7 +297,7 @@ fn assert_current_delivered_heads_replayed() {
     db.execute("DELETE FROM checkpoints", []).unwrap();
     drop(db);
     let replayed = pi_n::runtime::Runtime::open(temp.path()).unwrap();
-    assert_eq!(replayed.state.published.heads, vec![delivered]);
+    assert_eq!(replayed.state.mode.compile_view().published.heads, vec![delivered]);
     let connection = Connection::open(temp.path().join("events.sqlite")).unwrap();
     let reopened_events: Vec<(i64, String)> = connection
         .prepare("SELECT sequence,payload FROM events ORDER BY sequence")

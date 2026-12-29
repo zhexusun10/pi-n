@@ -268,7 +268,7 @@ impl BatchPreflight {
     }
 
     pub(super) fn confirm_baseline(&mut self, state: &Snapshot) {
-        if let (Some(pending), Some(baseline)) = (&self.provisional.0, &state.environment_baseline) {
+        if let (Some(pending), Some(baseline)) = (&self.provisional.0, &state.mode.compile_view().environment_baseline) {
             if pending.id == baseline.environment_ref {
                 self.provisional.0 = None;
             }
@@ -311,7 +311,7 @@ impl BatchPreflight {
             request.run == state.run_id
                 && request.epoch == epoch
                 && request.mode == mode
-                && request.planning_id == state.planning_id
+                && request.planning_id == state.mode.compile_view().planning_id
                 && request.sequence == generation
         };
         let completed = match &self.stage {
@@ -433,11 +433,11 @@ impl Runtime {
         dag: &dag::Batch,
         slot: &mut BatchPreflight,
     ) -> Result<Availability, String> {
-        let config = self.state.config.as_ref().ok_or("Missing config")?;
+        let config = self.state.mode.compile_view().config.as_ref().ok_or("Missing config")?;
         let automatic = config.environment.is_none()
-            && self.state.environment_policy.is_some()
+            && self.state.mode.compile_view().environment_policy.is_some()
             && new_batch;
-        let has_baseline = self.state.environment_baseline.is_some();
+        let has_baseline = self.state.mode.compile_view().environment_baseline.is_some();
         let head = if new_batch {
             ""
         } else {
@@ -453,7 +453,7 @@ impl Runtime {
             root: self.root.clone(),
             run: self.state.run_id.clone(),
             epoch: self.epoch,
-            planning_id: self.state.planning_id.clone(),
+            planning_id: self.state.mode.compile_view().planning_id.clone(),
             sequence: preflight_generation(&self.state),
             repository: repository.to_owned(),
             directory_id: crate::workspace_metadata::file_identity(repository, &metadata)?.0,

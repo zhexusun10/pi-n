@@ -65,7 +65,7 @@ impl<'a> Checkout<'a> {
         // the source. Never canonicalize away a link in a managed slot or
         // let a private repair use this exception, even with a missing HEAD.
         let source_followup = direct
-            && continuation.is_some_and(|(execution, _)| execution.node == "merger")
+            && continuation.is_some_and(|(execution, _)| execution.is_publication_merger())
             && !workspace::private_slot_layout(path);
         if path != source && !source_followup {
             workspace::check_private_slot(path)?;
@@ -204,7 +204,7 @@ mod tests {
         let alias = temp.path().join("source-link");
         crate::path_safety::directory_link(&source, &alias);
         let mut execution: Execution = serde_json::from_value(serde_json::json!({
-            "id":"followup", "node":"merger", "attempt":2, "revision":1,
+            "id":"followup", "node":"merger", "mergerTarget": crate::model::MergerTarget::Publication, "attempt":2, "revision":1,
             "sessionId":"session", "worktree":alias, "before":"", "status":"running", "startedAt":1
         })).unwrap();
         let checkout = Checkout::continuation(&execution, &source, None, &[]).unwrap();
@@ -213,9 +213,14 @@ mod tests {
         assert_eq!(checkout.head().unwrap(), "");
         drop(checkout);
 
+        // The label is untrusted. Only the recorded target can authorize the source.
         execution.node = "merge:join".into();
+        assert!(Checkout::continuation(&execution, &source, None, &[]).is_ok());
+        execution.merger_target = Some(crate::model::MergerTarget::Node("join".into()));
         assert!(Checkout::continuation(&execution, &source, None, &[]).is_err());
         execution.node = "merger".into();
+        assert!(Checkout::continuation(&execution, &source, None, &[]).is_err());
+        execution.merger_target = Some(crate::model::MergerTarget::Publication);
         let other = temp.path().join("unrelated");
         fs::create_dir(&other).unwrap();
         let foreign = temp.path().join("other-link");

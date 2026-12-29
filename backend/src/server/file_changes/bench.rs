@@ -67,7 +67,7 @@ fn fixture(file_count: usize) -> (tempfile::TempDir, Arc<Service>, Scope) {
     }
     let mut runtime = Runtime::open(env.path()).unwrap();
     runtime.state.run_id = uuid::Uuid::new_v4().to_string();
-    runtime.state.config = Some(
+    runtime.state.mode.compile_mut().config = Some(
         serde_json::from_value(serde_json::json!({
             "repository": repo, "model": "fixture",
         }))

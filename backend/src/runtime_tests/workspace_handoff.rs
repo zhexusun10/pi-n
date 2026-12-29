@@ -29,7 +29,7 @@ echo "$name" > "$name.txt"
 if printf '%s' "$task" | grep -q 'add a final adjustment'; then echo 'shared final tree' > from-a-followup.txt; fi
 printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Completed"}]}}'
 "#).unwrap();
-    let config = runtime.state.config.as_mut().unwrap();
+    let config = runtime.state.mode.compile_mut().config.as_mut().unwrap();
     config.engine = "pi".into();
     config.pi_command = "/bin/sh".into();
     config.pi_args = vec![script.to_string_lossy().into()];
@@ -623,7 +623,7 @@ fn feedback_delivers_review_bytes_to_source_and_resumes_only_owner_history() {
             .as_ref(),
         Some(&review_head)
     );
-    assert!(runtime.state.feedback.pending.is_empty());
+    assert!(runtime.state.mode.compile_view().feedback.pending.is_empty());
 }
 
 #[test]
@@ -649,7 +649,7 @@ fn completed_shadow_graph_intervention_accepts_source_changes() {
     };
     let (_temp, source, mut runtime) = setup(false, graph);
     runtime.approve().unwrap();
-    let base = runtime.state.base.clone();
+    let base = runtime.state.mode.compile_view().base.clone();
     for name in ["parent", "child"] {
         let job = runtime.jobs().unwrap().remove(0);
         assert_eq!(job.execution.node, name);
@@ -657,7 +657,7 @@ fn completed_shadow_graph_intervention_accepts_source_changes() {
         finish_prepared_turn(&mut runtime, &job, name);
     }
     runtime.jobs().unwrap();
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     let published = crate::graph_merge::merge_graph(&source, &publication.heads, || {
         Err("merge conflict".into())
     })
@@ -675,7 +675,7 @@ fn completed_shadow_graph_intervention_accepts_source_changes() {
     // The follow-up only recomputes downstream once its result changes.
     assert_eq!(runtime.state.nodes["child"].status, "completed");
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert_eq!(replay.published.head.as_deref(), Some(published.as_str()));
+    assert_eq!(replay.mode.compile_view().published.head.as_deref(), Some(published.as_str()));
     fs::remove_dir_all(workspace::shadow_repo_dir(&source).unwrap()).unwrap();
 }
 

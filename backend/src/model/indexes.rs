@@ -41,6 +41,6 @@ impl JournalIndexes {
 
 impl Snapshot {
     pub(crate) fn rebuild_planning_turns(&mut self) {
-        self.indexes.rebuild_planner(&self.events, self.planning.as_ref());
+        self.indexes.rebuild_planner(&self.events, self.mode.compile_view().planning.as_ref());
     }
 }

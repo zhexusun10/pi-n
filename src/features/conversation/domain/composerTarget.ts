@@ -1,6 +1,7 @@
 import type { Execution, Snapshot } from "../../../types";
-import type { ExecutionQueue, PlannerQueue, QueueOwner } from "../../../services/composerDrafts";
+import type { AttachmentTarget, ExecutionQueue, PlannerQueue, QueueOwner } from "../../../services/composerDrafts";
 import { captureDecision } from "../../../lib/runCapabilities";
+import { canResumeAfterIntervention } from "./nodeRecovery";
 
 /** The viewed conversation decides the action, not the state at dispatch.
  * A continuation names a failed attempt but does not own its live queue. */
@@ -11,6 +12,19 @@ export type ComposerDestination =
   | { kind: "intervene"; target: { runId: string; node: string; branchSequence?: number }; previousId?: string }
   | { kind: "steer"; target: ExecutionQueue; role: "task" | "merger" }
   | { kind: "continue"; target: ExecutionQueue };
+
+export function mergerExecutionId(destination?: ComposerDestination | null) {
+  if (destination?.kind === "continue" || (destination?.kind === "steer" && destination.role === "merger")) {
+    return destination.target.executionId;
+  }
+}
+
+export function attachmentTarget(destination?: ComposerDestination | null): AttachmentTarget {
+  const mergerId = mergerExecutionId(destination);
+  if (mergerId !== undefined) return { mergerId };
+  if (destination?.kind === "intervene" || destination?.kind === "steer") return { node: destination.target.node };
+  return {};
+}
 
 /** null blocks an unresolved live target; undefined means idle or new. */
 export function liveQueue(destination?: ComposerDestination | null): QueueOwner | null | undefined {
@@ -31,7 +45,8 @@ export function executionDestination(state: Snapshot, role: "task" | "merger",
   // Direct can be promoted before its task exists. Keep its Run-scoped
   // startup rejection distinct from a new conversation or a revision.
   if (!node && role === "task") return { kind: "starting", target: { runId } };
-  if (!node || !runId || runId.startsWith("pending-") || (attempt && attempt.node !== node)) return null;
+  if (!node || !runId || runId.startsWith("pending-") || (attempt && attempt.node !== node) ||
+      (role === "merger") !== !!attempt?.mergerTarget) return null;
   // Execution routes and passive node input are separate. A draining writer
   // must not silently turn into a new intervention.
   if (role === "task" && !attempt?.composer && Object.hasOwn(state.nodes, node) && state.nodes[node].intervention) {
@@ -53,7 +68,6 @@ export function executionDestination(state: Snapshot, role: "task" | "merger",
 export function conversationCursor(state: Snapshot, destination: ComposerDestination | null, generation = 0) {
   const source = captureDecision(state, generation);
   return { runId: state.runId, generation, destination, source, recoverySequence: source?.version,
-    resume: !!source && state.paused && state.capabilities?.resume.allowed === true &&
-      (state.planType !== "serial" || state.workbench?.directRecovery?.action === "resume") };
+    resume: canResumeAfterIntervention(state) };
 }
 export type ConversationCursor = ReturnType<typeof conversationCursor>;

@@ -1,3 +1,4 @@
+import { fixtureGraphView } from "./fixtures/graph-view.ts";
 import { directConfig } from "../src/services/configFields.ts";
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -303,7 +304,9 @@ test('v1 wire checks visible approval, terminal and reply evidence on the same R
   assert.throws(() => validateSnapshot({ ...base, planning: { planningId: 'turn', runId: 'other' } }));
   assert.throws(() => validateSnapshot({ ...base, planningId: 'A', planning: { planningId: 'B' } }));
   validateSnapshot({ ...base, turnOutcome: { ...base.turnOutcome, notification: { sequence: 9 } } });
-  validateSnapshot({ ...base, executions: [], mergers: base.executions, events: [
+  validateSnapshot({ ...base, executions: [],
+    workbench: { ...base.workbench, graphView: fixtureGraphView(base.graph) },
+    mergers: base.executions.map(row => ({ ...row, mergerTarget: { kind: 'publication' } })), events: [
     { ...base.events[0], type: 'merger_finished' }, base.events[1]] });
   const planning = { runId: base.runId, planningId: 'plan', status: 'success', roles: {}, totalPlanningDuration: 0, modelDuration: 0 };
   const draft = { ...wireSnapshot(base.runId, 12), planning, approvalSequence: 4, phase: 'awaiting_approval',
@@ -408,8 +411,31 @@ test('v1 wire invalid drafts do not become new graphs or even start a handshake'
     { runId: 'pending-local', draftSequence: 1 },
     { runId: 'run', draftSequence: 1.5 }, { runId: 'run', draftSequence: Number.MAX_SAFE_INTEGER + 1 }]) {
     await assert.rejects(graphApi.saveGraph(emptySnapshot.graph, defaultConfig, draft), /Invalid graph draft/);
+    await assert.rejects(graphApi.previewManualNode(draft.runId, draft.draftSequence, {
+      node: { id: 'new', task: 'add' }, from: null, to: null, feedback: false, confirmedCompleted: [],
+    }), /Invalid manual node target/);
   }
   assert.equal(fetch.mock.callCount(), 0);
+});
+
+test('manual insertion preview cannot confirm a different Run, cursor or invalid result', async t => {
+  await identifyBackend();
+  const request = { node: { id: 'new', task: 'do it' }, from: null, to: 'target', feedback: false, confirmedCompleted: [] };
+  const item = { id: 'target', revision: 2, head: '', executionId: 'result' };
+  const valid = { runId: 'graph', eventCursor: 7, invalidFeedback: false, completed: [item] };
+  let result: unknown = valid;
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    assert.ok(url.endsWith('/preview_manual_node'));
+    assert.equal(new Headers(init.headers).has('X-Pi-N-Operation'), false);
+    return response(result);
+  });
+  const preview = () => graphApi.previewManualNode('graph', 7, request);
+  assert.deepEqual(await preview(), valid);
+  for (const invalid of [{ runId: 'other' }, { eventCursor: 8 }, { invalidFeedback: true },
+    { completed: [item, item] }, { completed: [{ ...item, executionId: '' }] }, { completed: null }]) {
+    result = { ...valid, ...invalid };
+    await assert.rejects(preview(), /Invalid manual node preview/);
+  }
 });
 
 test('v1 wire rejects invalid branch targets before probing or issuing a write', async t => {
@@ -645,11 +671,33 @@ test('snapshot deltas validate authoritative history before publishing it', () =
   assert.throws(() => validateSnapshot({ ...base, plannerHistory: null }));
 });
 
+test('snapshot identity validation rejects ill-typed merger rows and ambiguous cards', () => {
+  const base = wireSnapshot('typed');
+  const graph = { nodes: [{ id: 'merger', task: 'work' }], edges: [] };
+  const graphView = fixtureGraphView(graph);
+  const workbench = { ...base.workbench, graphView };
+  const execution = { ...wireExecution('one', 'merger'), mergerTarget: { kind: 'publication' } };
+  const valid = { ...base, workbench, graph, mergers: [execution] };
+  validateSnapshot(valid);
+  assert.throws(() => validateSnapshot({ ...valid, executions: valid.mergers }), /execution row/);
+  assert.throws(() => validateSnapshot({ ...valid, mergers: [wireExecution('one', 'merger')] }), /execution row/);
+  for (const target of [{ kind: 'task' }, { kind: 'publication', value: 'merger' }, { kind: 'node' }]) {
+    assert.throws(() => validateSnapshot({ ...valid, mergers: [{ ...execution, mergerTarget: target }] }), /execution row/);
+  }
+  for (const id of ['merger', graphView.mergerCards[1].id]) {
+    const [first, second] = graphView.mergerCards;
+    assert.throws(() => validateSnapshot({ ...valid, workbench: { ...workbench, graphView: {
+      ...graphView, mergerCards: [{ ...first, id }, second],
+    } } }), /Merger card/);
+  }
+});
+
 test('snapshot deltas patch only matching live execution and merger rows', () => {
   const row = { ...wireExecution('live'), status: 'running', completedAt: null };
   const base = validateSnapshot({ ...wireSnapshot('sparse'),
     activityFacts: { ...wireSnapshot('sparse').activityFacts, executionRunning: true, mergerRunning: true },
-    executions: [{ ...row, id: 'done', status: 'completed' }, row], mergers: [{ ...row, id: 'merge' }] });
+    workbench: { ...wireSnapshot('sparse').workbench, graphView: fixtureGraphView(emptySnapshot.graph) },
+    executions: [{ ...row, id: 'done', status: 'completed' }, row], mergers: [{ ...row, id: 'merge', mergerTarget: { kind: 'publication' } }] });
   const update = { merger: false, index: 1, id: 'live', outputBytes: 5, pid: 123 };
   const patch: SnapshotDelta = { baseVersion: 'a', version: 'b', set: {}, removed: [], events: [], afterSequence: 0,
     executionUpdates: [update, { ...update, merger: true, id: 'merge', index: 0, outputBytes: 8 }] };
@@ -938,6 +986,8 @@ test('only structured errors can select an API error code', () => {
 test('read policy distinguishes stateful commands and provider/extension operations', () => {
   assert.equal(isReadRequest('snapshot'), true);
   assert.equal(isReadRequest('conversation_revisions'), true);
+  assert.equal(isReadRequest('preview_manual_node'), true);
+  assert.equal(isReadRequest('add_manual_node'), false);
   assert.equal(isReadRequest('ambient_hook_runs'), true);
   assert.equal(isReadRequest('ambient_hook_artifacts'), true);
   assert.equal(isReadRequest('ambient_hook_draft'), false);
@@ -967,7 +1017,7 @@ test('browser v1 identifies each generated command and operation without treatin
     }
   }
   // All inherited variants are callable; operation-only commands have no unnamed entry.
-  assert.deepEqual(counts, { read: 57, connectionToken: 60, businessRequestId: 3 });
+  assert.deepEqual(counts, { read: 58, connectionToken: 60, businessRequestId: 3 });
   for (const operation of ['open', 'prepare', 'select', 'release', 'abandon'] as const) {
     assert.equal(requestPolicy('workbench_session', { operation }).identity, 'connectionToken');
     assert.equal(COMMAND_CONTRACTS.workbench_session[operation].retry, 'StatusOnly');
@@ -1476,6 +1526,40 @@ test('Graph dispatch preserves the clicked cursor and only publishes matching wr
   assert.equal(await fx.executor.execute({ owner: fx.decisions.owner, action: 'create_graph',
     send: async () => wireSnapshot('new') }), 'accepted');
   assert.equal(fx.events.at(-1), 'apply:new:1');
+});
+
+test('Direct Stop accepts only the projected command fields and the observed dispatch cursor', () => {
+  const view = directSnapshot('owner', 7);
+  const graph = wireSnapshot('owner', 7);
+  for (const directStop of [
+    null, {}, { executionId: ' ' }, { executionId: 'writer', runId: 'other' },
+    { executionId: 'absent' }, { directStartIndex: 1, directStartSequence: 7 },
+    { executionId: 'writer', directStartIndex: 0, directStartSequence: 7 },
+    { directStartIndex: -1, directStartSequence: 7 }, { directStartIndex: 0 },
+    { directStartIndex: 0, directStartSequence: 6 }, { directStartIndex: 0, directStartSequence: 0 },
+  ]) {
+    assert.throws(() => validateSnapshot({ ...view, workbench: { ...view.workbench, directStop } }), /Direct Stop/);
+  }
+  assert.throws(() => validateSnapshot({ ...graph, workbench: { ...graph.workbench,
+    directStop: { executionId: 'writer' } } }), /Direct Stop/);
+  const writer = { ...wireExecution('current', 'task'), status: 'running', completedAt: null };
+  const live = {
+    ...view, executions: [wireExecution('prior', 'task'), writer],
+    nodes: { task: { ...view.nodes.task, status: 'running', pendingWork: undefined } },
+    activityFacts: { ...view.activityFacts, nodeRunning: true, executionRunning: true },
+    workbench: { ...view.workbench, directStop: { executionId: writer.id } },
+  };
+  assert.deepEqual(directStopTarget(validateSnapshot(live)), { executionId: writer.id });
+  assert.throws(() => validateSnapshot({ ...live, workbench: { ...view.workbench,
+    directStop: { executionId: 'prior' } } }), /Direct Stop/);
+  const unavailable = validateSnapshot({ ...view, workbench: { ...view.workbench, directStop: undefined } });
+  assert.equal(directStopTarget(unavailable), undefined);
+  // A host liveness check can change recovery, but cannot create a Stop
+  // target at the same journal cursor.
+  assert.throws(() => applySnapshotDelta(unavailable, 'a', 'b', {
+    baseVersion: 'a', version: 'b', set: { workbench: view.workbench },
+    removed: [], afterSequence: 1, events: [],
+  }), /Inconsistent snapshot at same cursor/);
 });
 
 test('Direct opening, retry and replacement snapshots never grant approval via a delta', () => {

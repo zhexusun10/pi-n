@@ -14,12 +14,8 @@ enum DagPass {
 }
 
 impl Runtime {
-    pub(in crate::runtime) fn dependency_ancestors_in(graph: &Graph, node: &str) -> BTreeSet<String> {
-        crate::compiler::DependencyIndex::parents(graph).reachable([node])
-    }
-
     pub(super) fn dag_feedback_edge(&self, node: &str) -> Option<&Edge> {
-        self.state.graph.edges.iter().find(|edge| edge.feedback && edge.from == node)
+        self.state.compiled_graph().feedback_edge(node)
     }
 
     fn scheduling_decision(
@@ -31,7 +27,7 @@ impl Runtime {
             &self.state,
             pending_sources,
             self.state
-                .config
+                .mode.compile_view().config
                 .as_ref()
                 .ok_or("Missing config")?
                 .max_parallel,
@@ -59,7 +55,7 @@ impl Runtime {
 
     fn preview_affected(&self, mode: DispatchMode) -> BTreeSet<String> {
         self.state
-            .preview_graph
+            .mode.compile_view().preview_graph
             .as_ref()
             .filter(|_| mode == DispatchMode::PublicationOnly)
             .map(|draft| self.revision_affected(draft))
@@ -76,7 +72,7 @@ impl Runtime {
         mode: DispatchMode,
     ) -> Result<bool, String> {
         if mode == DispatchMode::PublicationOnly
-            && self.state.preview_graph.as_ref().is_some_and(|draft| {
+            && self.state.mode.compile_view().preview_graph.as_ref().is_some_and(|draft| {
                 let affected = self.revision_affected(draft);
                 self.removes_delivery_inputs(draft, heads)
                     || self.state.executions.iter().any(|e| {
@@ -221,7 +217,7 @@ impl Runtime {
         }
         let repository = match resolve_repository(
             &self.root,
-            self.state.config.as_ref().ok_or("Missing config")?,
+            self.state.mode.compile_view().config.as_ref().ok_or("Missing config")?,
         ) {
             Err(_) if self.active() => return Ok(DagPass::Wait),
             value => value?,
@@ -332,7 +328,7 @@ impl Runtime {
             resolved_repository: repository,
             placement: Placement::Dag {
                 private: batch.private,
-                isolated_workspaces_enabled: self.state.config.as_ref().ok_or("Missing graph config")?
+                isolated_workspaces_enabled: self.state.mode.compile_view().config.as_ref().ok_or("Missing graph config")?
                     .isolated_workspaces_enabled,
             },
             budget,
@@ -368,6 +364,6 @@ fn single_source_task_keeps_compile_approval_and_isolation_policy() {
         assert_eq!(job.isolated_workspaces_enabled, Some(enabled));
         assert_eq!(job.config.node_agent_settings().model, "test/node");
         assert!(!job.config.role_models.contains_key("planner"));
-        assert!(runtime.state.approved() && runtime.state.plan.is_some());
+        assert!(runtime.state.approved() && runtime.state.mode.compile_view().plan.is_some());
     }
 }

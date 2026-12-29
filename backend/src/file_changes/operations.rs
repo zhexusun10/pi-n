@@ -5,6 +5,7 @@ use super::{
     operation_snapshot_item, FileChangeItem, OperationFileSnapshot, MAX_OPERATION_SNAPSHOT_BYTES,
     MAX_OPERATION_SNAPSHOT_FILE_BYTES, MAX_OPERATION_SNAPSHOT_PATHS,
 };
+use crate::model::Actor;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -286,7 +287,7 @@ impl ToolEvidence {
             if alone && simple_shell_program(command) == Some("rm") {
                 removal_command = Some(command);
             }
-            let scan = super::parse_bash_command_changes(command, &worktree, &worktree, "", "");
+            let scan = super::parse_bash_command_changes(command, &worktree, &worktree, None, "");
             let incomplete = !covers_shell_writes(command, &scan);
             if !incomplete && scan.items.is_empty() && !command.contains(['<', '>']) {
                 self.complete.insert(id.to_owned());
@@ -294,7 +295,7 @@ impl ToolEvidence {
             }
             (scan.items, incomplete)
         } else {
-            let items = build_tool_change_items(tool, args, &Default::default(), &worktree, &worktree, "", "");
+            let items = build_tool_change_items(tool, args, &Default::default(), &worktree, &worktree, None, "");
             let incomplete = items.is_empty();
             (items, incomplete)
         };
@@ -500,7 +501,7 @@ impl ToolEvidence {
         for (path, old) in before.removals {
             match crate::path_safety::real_child_path(root, &root.join(&path), true) {
                 Ok(None) => {
-                    let item = super::path_change_item(path.clone(), None, "deleted", "", "");
+                    let item = super::path_change_item(path.clone(), None, "deleted", None, "");
                     result.insert(path, Some((item, old, missing_file())));
                 }
                 Ok(Some(_)) => {}
@@ -689,13 +690,10 @@ pub(super) fn read_path(event: &Value, path: &str) -> Option<Option<Change>> {
 
 pub(super) fn attach_owners(
     mut row: FileChangeItem,
-    node: &str,
+    owner: Option<&Actor>,
     execution_id: &str,
 ) -> FileChangeItem {
-    row.nodes = (!node.is_empty())
-        .then(|| node.to_owned())
-        .into_iter()
-        .collect();
+    row.owners = owner.cloned().into_iter().collect();
     row.execution_ids = (!execution_id.is_empty())
         .then(|| execution_id.to_owned())
         .into_iter()

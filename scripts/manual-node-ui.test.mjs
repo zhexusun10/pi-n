@@ -211,7 +211,8 @@ test("graph background menu creates nodes with explicit completed-result confirm
       before: "", after: "", startedAt: 10 - index, completedAt: 11 - index, output: "" })),
     supersededExecutionIds: ["retired"] };
   const repositoryInfo = { path: repository, name: "Project", branch: "main", head: "", clean: true };
-  const requests = [];
+  const requests = [], previews = [];
+  const previewGate = Promise.withResolvers(), previewStarted = Promise.withResolvers();
   const taskEdits = [];
   const createGate = Promise.withResolvers(), editGate = Promise.withResolvers();
   const errors = [];
@@ -255,6 +256,24 @@ test("graph background menu creates nodes with explicit completed-result confirm
           snapshot = { ...snapshot, ...editingGraph(snapshot.eventCursor + 1), graph: { ...snapshot.graph, nodes: snapshot.graph.nodes.map(node =>
             node.id === body.node ? { ...node, task: body.task } : node) } };
           result = snapshot;
+          break;
+        }
+        case "preview_manual_node": {
+          previews.push(body);
+          assert.equal(body.runId, snapshot.runId);
+          assert.equal(body.eventCursor, snapshot.eventCursor);
+          assert.deepEqual(body.request.confirmedCompleted, []);
+          const { node, to, feedback } = body.request;
+          if (node.id === "retired-form") {
+            previewStarted.resolve();
+            await previewGate.promise;
+          }
+          const invalidFeedback = feedback && to === "child";
+          const completed = !to || invalidFeedback ? [] : to === "up"
+            ? [{ id: "up", revision: 1, head: "head", executionId: "up-result" }]
+            : [{ id: "target", revision: 1, head: "", executionId: "repair" },
+               { id: "child", revision: 1, head: "head", executionId: "child-result" }];
+          result = { runId: body.runId, eventCursor: body.eventCursor, invalidFeedback, completed };
           break;
         }
         case "add_manual_node": {
@@ -307,6 +326,16 @@ test("graph background menu creates nodes with explicit completed-result confirm
       elements.map(element => getComputedStyle(element).backgroundColor)), Array(5).fill("rgb(255, 255, 255)"),
     "node inputs and selects use a white background");
     const idField = form.getByLabel("Identifier (id)");
+    // Returning a preview to a dismissed form must never create a node or
+    // open a dialog on the next visit to the same Run.
+    await idField.fill("retired-form");
+    await form.getByLabel("Task (task)").fill("Discard this preview");
+    await form.getByRole("button", { name: "Save" }).click();
+    await previewStarted.promise;
+    await form.getByRole("button", { name: "Cancel" }).click();
+    await openMenu();
+    await page.getByRole("menuitem", { name: "New node" }).click();
+    previewGate.resolve();
     await idField.fill("TARGET");
     await idField.press("Tab");
     assert.equal(await idField.getAttribute("aria-invalid"), "true");
@@ -365,6 +394,9 @@ test("graph background menu creates nodes with explicit completed-result confirm
     await dialog.getByRole("button", { name: "Confirm and save" }).click();
     await page.locator('.react-flow__node[data-id="review"]').waitFor();
     assert.equal(requests[2].request.feedback, true);
+    assert.deepEqual(requests[2].request.confirmedCompleted,
+      [{ id: "up", revision: 1, head: "head", executionId: "up-result" }],
+      "the editor forwards only the backend's reviewed identities");
 
     await openMenu();
     await page.getByRole("menuitem", { name: "New node" }).click();
@@ -375,6 +407,8 @@ test("graph background menu creates nodes with explicit completed-result confirm
     assert.equal(await dialog.count(), 0, "an independent node does not require confirmation");
     assert.equal(requests[3].request.to, null);
     assert.deepEqual(requests[3].request.confirmedCompleted, []);
+    assert.deepEqual(previews.map(p => p.request.node.id),
+      ["retired-form", "inserted", "inserted", "inserted", "review", "review", "independent"]);
 
     await page.getByRole("heading", { name: "independent" }).waitFor();
     const submittedCursor = snapshot.eventCursor;

@@ -46,12 +46,16 @@ try {
       warnings: ["W303: If <FEEDBACK> is sent from qa_review to frontend, these nodes will rerun: frontend, qa_review."],
     },
   };
+  const { fixtureGraphView } = await vite.ssrLoadModule("/scripts/fixtures/graph-view.ts");
+  const { homeFixture } = await vite.ssrLoadModule("/scripts/fixtures/run-snapshot.ts");
+  const joinGraph = { nodes: [{ id: "join", task: "Join results" }], edges: [] };
   const mergerState = {
     ...state,
     approved: true, phase: "needs_attention",
-    originalGoal: "merge", graph: { nodes: [{ id: "join", task: "Join results" }], edges: [] },
+    originalGoal: "merge", graph: joinGraph,
+    workbench: { ...homeFixture().workbench, graphView: fixtureGraphView(joinGraph) },
     nodes: { join: { status: "blocked", revision: 1, head: null, instruction: "", error: "conflict" } },
-    mergers: [{ id: "merger-1", node: "merge:join", revision: 1, attempt: 1, sessionId: "merger-1",
+    mergers: [{ id: "merger-1", node: "merge:join", mergerTarget: { kind: "node", value: "join" }, revision: 1, attempt: 1, sessionId: "merger-1",
       worktree: "/worktrees/join", before: "base", after: null, status: "completed", composer: "read_only", output: "", startedAt: 1, completedAt: 2 }],
   };
   const failedMergerState = {
@@ -61,7 +65,10 @@ try {
   const publicationMergerState = {
     ...mergerState,
     plan: { executionBatches: [["join"]], terminals: ["join"], warnings: [] },
-    mergers: [{ ...mergerState.mergers[0], id: "publish-merger", node: "merger", status: "completed" }],
+    workbench: { ...homeFixture().workbench, graphView: fixtureGraphView(joinGraph, {
+      publication: { producers: ["join"], consumers: [], handoff: false },
+    }) },
+    mergers: [{ ...mergerState.mergers[0], id: "publish-merger", node: "merger", mergerTarget: { kind: "publication" }, status: "completed" }],
   };
   const runningMergerState = {
     ...mergerState,

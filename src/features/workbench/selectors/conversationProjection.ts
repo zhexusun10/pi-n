@@ -1,4 +1,5 @@
-import type { ChatMessage, GraphNode, Snapshot } from "../../../types";
+import { sameMergerTarget } from "../../../lib/actor";
+import type { ChatMessage, GraphNode, MergerTarget, Snapshot } from "../../../types";
 import {
   activeLocalNodeMessages, buildConversationTurns, claimRecordedTurns, indexConversationBranch, type ConversationBranch,
   openingVersions, versionIndexForEdit, versionsForEdit, type ConversationExecution, type ConversationTurnShape,
@@ -12,13 +13,20 @@ export interface ProjectionInput {
 }
 
 export type SerialTurn = ConversationTurnShape & { userMessage: ChatMessage };
-type Kind = "node" | "merger" | "serial";
+type Kind = "node" | "serial" | MergerTarget;
+
+function ownsMerger(branch: ConversationBranch, executionId: string, target: MergerTarget) {
+  const writer = branch.mergers.get(executionId);
+  return !!writer?.mergerTarget && !branch.order.has(executionId) && sameMergerTarget(writer.mergerTarget, target);
+}
 
 function recordedTurns({ state, index }: ProjectionInput, branch: ConversationBranch, node: string, kind: Kind, locals: ChatMessage[]) {
   const serial = kind === "serial";
-  const merger = kind === "merger";
-  const events = (index.byNode.get(node) ?? []).filter(event =>
-    branch.input(event, serial, node) === (merger ? "merger" : "node"));
+  const merger = typeof kind !== "string";
+  const events = merger
+    ? index.visibleEvents.filter(event => !!event.execution_id && ownsMerger(branch, event.execution_id, kind) &&
+      branch.input(event, false) === "merger")
+    : (index.byNode.get(node) ?? []).filter(event => branch.input(event, serial, node) === "node");
   // Claim from a private copy so this selector never consumes the caller's rows.
   const remaining = locals.slice();
   const matched = claimRecordedTurns(remaining, events, event => index.executionId(state.nodes, event), index);
@@ -52,22 +60,23 @@ function recordedTurns({ state, index }: ProjectionInput, branch: ConversationBr
 /** A transcript edit can come from a cold row without a conversationKind.
  * A known execution owns that row, even when a task is named "merger". */
 function localUsers({ state, effectiveMessages }: ProjectionInput, branch: ConversationBranch, node: string | undefined, kind: Kind) {
-  const merger = kind === "merger";
+  const merger = typeof kind !== "string";
   return effectiveMessages.filter(message => {
     if (message.role !== "user" || message.plannerSteerId || message.plannerSource ||
         (message.runId && message.runId !== state.runId)) return false;
-    if (kind !== "serial" && (message.node !== node || message.runId !== state.runId)) return false;
-    if (node && message.node && message.node !== node) return false;
+    if (kind !== "serial" && message.runId !== state.runId) return false;
+    if (!merger && (kind === "node" || (node && message.node)) && message.node !== node) return false;
     // A continuation starts without an execution ID. Once its receipt
     // arrives it belongs to that writer, not to a later same-named conflict.
-    const executionId = message.executionId ?? (merger ? branch.index.lookup(message)?.execution_id : undefined);
-    if (executionId) {
-      const owner = branch.mergers.get(executionId);
-      const task = branch.order.get(executionId);
-      if (merger) return !!owner && !task && owner.node === node && message.conversationKind !== "task";
-      if (owner || (task && node && task.node !== node)) return false;
+    if (merger) {
+      const writer = message.executionId ?? branch.index.lookup(message)?.execution_id ?? message.mergerPredecessorId;
+      return !!writer && message.conversationKind !== "task" && ownsMerger(branch, writer, kind);
     }
-    return (message.conversationKind === "merger") === merger;
+    if (message.executionId) {
+      const task = branch.order.get(message.executionId);
+      if (branch.mergers.has(message.executionId) || (task && node && task.node !== node)) return false;
+    }
+    return message.conversationKind !== "merger";
   });
 }
 
@@ -75,9 +84,9 @@ export function canEditFollowUp(message: ChatMessage) {
   return message.delivery !== "node_messaged" && (!!message.executionId || message.pendingSequence !== undefined);
 }
 
-export function projectNodeMessages(input: ProjectionInput, node: string, merger: boolean,
+export function projectNodeMessages(input: ProjectionInput, node: string, merger: MergerTarget | false,
   branch = indexConversationBranch(input.state, input.index)) {
-  const kind = merger ? "merger" : "node";
+  const kind = merger || "node";
   const local = localUsers(input, branch, node, kind);
   const { recorded, remaining } = recordedTurns(input, branch, node, kind,
     merger ? local : activeLocalNodeMessages(local, input.state, node, false, branch));

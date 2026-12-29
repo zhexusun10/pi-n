@@ -80,8 +80,8 @@ fn assert_source_only(runtime: &Runtime, source: &Path, git: &Option<GitState>) 
     );
     assert!(!workspace::shadow_repo_dir(source).unwrap().exists());
     assert!(!runtime.run_workspace_root().exists());
-    assert_eq!(runtime.state.base, "");
-    assert!(runtime.state.publication.is_none());
+    assert_eq!(runtime.state.mode.compile_view().base, "");
+    assert!(runtime.state.mode.compile_view().publication.is_none());
     assert!(runtime.state.events.iter().all(|event| !matches!(
         event.kind,
         EventKind::SourceSnapshotted { .. } | EventKind::PublicationStarted { .. }
@@ -178,7 +178,7 @@ fn serial_does_not_update_or_reclaim_an_existing_graph_shadow_snapshot() {
     );
     assert_eq!(fs::read(shadow.join("index")).unwrap(), index);
     assert!(!source.join(".git").exists());
-    assert!(runtime.state.publication.is_none());
+    assert!(runtime.state.mode.compile_view().publication.is_none());
 }
 
 #[test]
@@ -198,7 +198,7 @@ fn serial_runs_do_not_keep_published_graph_snapshots_alive() {
             .finish(&job.execution, Ok((head, "completed".into())))
             .unwrap();
         assert!(graph.jobs().unwrap().is_empty());
-        let publication = graph.state.publication.clone().unwrap();
+        let publication = graph.state.mode.compile_view().publication.clone().unwrap();
         let head = crate::graph_merge::merge_graph(&source, &publication.heads, || {
             Err("unexpected conflict".into())
         })
@@ -209,7 +209,7 @@ fn serial_runs_do_not_keep_published_graph_snapshots_alive() {
         assert!(graph.jobs().unwrap().is_empty());
         let mut serial = graph.open_run("").unwrap();
         serial
-            .open_direct_fixture(single().nodes.remove(0).task, graph.state.config.clone().unwrap(), None)
+            .open_direct_fixture(single().nodes.remove(0).task, graph.state.mode.compile_view().config.clone().unwrap(), None)
             .unwrap();
         if phase != "waiting" {
             let job = serial.jobs().unwrap().remove(0);

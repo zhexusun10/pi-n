@@ -34,8 +34,8 @@ impl<'a> FailureHistory<'a> {
         // Failed/Blocked pair. Only its latest, matching revision can own it.
         let mut seen = BTreeSet::new();
         let mut mergers = BTreeMap::new();
-        for merger in state.mergers.iter().rev() {
-            let Some(name) = merger.node.strip_prefix("merge:") else {
+        for merger in state.mode.compile_view().mergers.iter().rev() {
+            let Some(name) = merger.merger_node() else {
                 continue;
             };
             if seen.insert(name)
@@ -134,17 +134,16 @@ impl<'a> RecoveryIndex<'a> {
             }
         }
         let mut failed_dependencies = BTreeSet::new();
-        if !state.is_direct() {
-            for edge in state.graph.edges.iter().filter(|edge| !edge.feedback) {
-                let parent = state.nodes.get(&edge.from).map(|node| node.status.as_str());
-                if matches!(parent, Some("failed" | "blocked")) {
-                    failed_dependencies.insert(edge.to.as_str());
+        if state.is_compile() {
+            for (id, node) in &state.nodes {
+                if node.status.failed_or_blocked() {
+                    failed_dependencies.extend(state.compiled_graph().children(id).iter().map(String::as_str));
                 }
             }
         }
         let history = FailureHistory::new(state);
-        let managed = !state.is_direct()
-            && state.config.as_ref().is_some_and(|config| config.environment.is_some());
+        let managed = state.is_compile()
+            && state.mode.compile_view().config.as_ref().is_some_and(|config| config.environment.is_some());
         let mut own_blocks = BTreeSet::new();
         let mut failed = BTreeSet::new();
         let mut interrupted = BTreeSet::new();
@@ -161,17 +160,17 @@ impl<'a> RecoveryIndex<'a> {
                 continue;
             };
             if execution.status != "failed"
-                || !matches!(node.status.as_str(), "failed" | "blocked")
+                || !node.status.failed_or_blocked()
                 || node.dependency_blocked()
                 || node.admission_blocked()
             {
                 continue;
             }
             let preparation = history.preparation_only(execution);
-            if managed && preparation && node.status == "failed" {
+            if managed && preparation && node.status == crate::model::NodePhase::Failed {
                 managed_preparation.insert(name);
             }
-            if node.status == "failed" {
+            if node.status == crate::model::NodePhase::Failed {
                 failed.insert(name);
                 if node.is_user_paused() {
                     interrupted.insert(name);
@@ -224,7 +223,7 @@ impl Snapshot {
     /// Manual resolution, edits and Merger continuations use the same owner.
     fn composition_origin(&self, name: &str) -> Option<BlockOrigin<'_>> {
         let node = self.nodes.get(name)?;
-        if !matches!(node.status.as_str(), "failed" | "blocked")
+        if !node.status.failed_or_blocked()
             || node.dependency_blocked() || node.admission_blocked()
         {
             return None;
@@ -263,8 +262,8 @@ impl Snapshot {
     ) -> bool {
         (!self.phase.publishing()
             || previous.is_some_and(|e| self.retry_beside_publication(e, check)))
-            && !self.mergers.iter().filter(|m| m.status == "running").any(|merger| {
-                merger.node.strip_prefix("merge:") == Some(name)
+            && !self.mode.compile_view().mergers.iter().filter(|m| m.status == "running").any(|merger| {
+                merger.merger_node() == Some(name)
                     || latest.is_some_and(|execution| check.same(
                         std::path::Path::new(&execution.worktree),
                         std::path::Path::new(&merger.worktree),
@@ -290,7 +289,7 @@ impl Snapshot {
             || activity.has_active_executions() || activity.publishing
             || self.result_writer_active() || self.pending_planner_edit().is_some()
             || !self.nodes.get(name).is_some_and(|n| {
-                n.status == "blocked" && !n.dependency_blocked() && !n.admission_blocked()
+                n.status == crate::model::NodePhase::Blocked && !n.dependency_blocked() && !n.admission_blocked()
             })
         {
             return Err("Pause first and select a blocked node");
@@ -308,7 +307,7 @@ impl Snapshot {
     pub fn node_has_own_blocked_failure(&self, name: &str) -> bool {
         self.nodes
             .get(name)
-            .is_some_and(|node| node.status == "blocked" && !node.dependency_blocked())
+            .is_some_and(|node| node.status == crate::model::NodePhase::Blocked && !node.dependency_blocked())
             && RecoveryIndex::new(self).own_blocks.contains(name)
     }
 
@@ -316,7 +315,7 @@ impl Snapshot {
         if self
             .nodes
             .values()
-            .any(|node| node.status == "blocked" && !node.dependency_blocked())
+            .any(|node| node.status == crate::model::NodePhase::Blocked && !node.dependency_blocked())
         {
             RecoveryIndex::new(self).own_blocks
         } else {
@@ -357,7 +356,7 @@ pub(super) fn project(
             return (false, BTreeSet::new());
         }
         let resumable = state.paused_direct_task()
-            || (state.nodes.get("task").is_some_and(|node| matches!(node.status.as_str(), "failed" | "blocked"))
+            || (state.nodes.get("task").is_some_and(|node| node.status.failed_or_blocked())
                 && RecoveryIndex::new(state).roots().contains("task"));
         return if resumable {
             (true, BTreeSet::from(["task".into()]))
@@ -371,18 +370,17 @@ pub(super) fn project(
         || (state.phase.publishing() && (state.stop_requested || state.paused))
         // Healthy work has no retry roots. In particular, never scan the
         // failure history on every progress tick of an ordinary execution.
-        || !state.nodes.values().any(|node| matches!(node.status.as_str(), "failed" | "blocked"))
+        || !state.nodes.values().any(|node| node.status.failed_or_blocked())
     {
         return (false, BTreeSet::new());
     }
     let index = RecoveryIndex::new(state);
     let candidates = index.roots();
     let can_resume = state.recovery_is_idle() && !candidates.is_empty();
-    if candidates.is_empty() || (state.paused && state.graph.nodes.len() != 1) {
+    if candidates.is_empty() || (state.paused && state.mode.compile_view().graph.nodes.len() != 1) {
         return (can_resume, BTreeSet::new());
     }
-    let children = crate::compiler::DependencyIndex::children(&state.graph);
-    let unready = state.unready_graph_inputs(&children);
+    let unready = state.unready_graph_inputs();
     let nodes = candidates
         .into_iter()
         .filter(|name| {

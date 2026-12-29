@@ -272,7 +272,7 @@ mod tests {
         assert_eq!(rt.store.load(&owner).unwrap().event_cursor(), rejected.event_cursor());
 
         rt.emit(EventKind::DraftEdited {
-            graph: rejected.graph, config: rejected.config.unwrap(), invalidated: Some(vec![]),
+            graph: rejected.mode.compile_view().graph.clone(), config: rejected.mode.compile_view().config.clone().unwrap(), invalidated: Some(vec![]),
         }).unwrap();
         assert!(PendingDraft::reviewed(&rt.state, draft).is_err());
         rt.emit(EventKind::Approved { base: "base".into() }).unwrap();

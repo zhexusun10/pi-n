@@ -1,3 +1,4 @@
+import { fixtureGraphView } from "./fixtures/graph-view.ts";
 import { completed, homeFixture, planningActivity, runFixture, settledFixture, workerActivity } from "./fixtures/run-snapshot.ts";
 import { fixtureDeliveries } from "./fixtures/delivery.ts";
 import { fixturePoll, fixtureSnapshot, routeFixtureApi } from "./fixtures/ui-api.mjs";
@@ -433,7 +434,7 @@ async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavi
   }), config, planType: direct ? "serial" : "graph", ...(!direct && { approved: true }), paused: false, phase: "running",
     originalGoal: "Pause steer goal", graph: { nodes: nodes.map(id => ({ id, task: "Task " + id })), edges: [] },
     nodes: Object.fromEntries(nodes.map(id => [id, { status: "running", revision: 1, head: "", instruction: "", error: null, pendingMessages: [] }])),
-    executions: nodes.map(node => attempt(node, "exec-" + node)), mergers: merger ? [attempt(merger, "merge-exec")] : [],
+    executions: nodes.map(node => attempt(node, "exec-" + node)), mergers: merger ? [{ ...attempt(merger, "merge-exec"), mergerTarget: { kind: "node", value: "task" } }] : [],
     plan: null, events: [], base: "", feedbackCounts: {} };
   const empty = homeFixture();
 
@@ -446,7 +447,10 @@ async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavi
     if (current.workbench.directRecovery) current.workbench.directRecovery.recoverySequence = sequence;
     return entry;
   };
-  if (direct) event("direct_opened", {});
+  if (direct) {
+    event("direct_opened", {});
+    current.workbench.directStop = { executionId: current.executions[0].id };
+  }
   for (const execution of current.executions) event("started", { execution: { ...execution }, message_sequences: [] });
   for (const execution of current.mergers) event("merger_started", { execution: { ...execution } });
   const receipt = ({ execution_id, request_id }, status) => event("node_steer_status", { execution_id, request_id, status });
@@ -458,6 +462,7 @@ async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavi
   const stopped = (...workers) => {
     if (workers.length === current.executions.length && !merger) Object.assign(current, { paused: true, phase: "paused" });
     event("execution_stop_requested", { execution_ids: workers.map(item => item.id) });
+    if (direct) delete current.workbench.directStop;
     const live = [...current.executions, ...current.mergers].filter(item => !workers.includes(item));
     current.deliveryFacts = fixtureDeliveries(current.events, live.map(e => e.id));
     current.deliveryFacts.stoppedQueues = workers.filter(worker => current.events.some(e =>
@@ -700,6 +705,7 @@ for (const direct of [true, false]) for (const interrupt of [false, true]) for (
       event("completed", { execution_id: previous.id, node });
       const next = { ...previous, id, attempt: previous.attempt + 1, status: "running", startedAt: previous.completedAt + 1, completedAt: null };
       current.executions.push(next);
+      if (direct) current.workbench.directStop = { executionId: next.id };
       event("started", { execution: { ...next }, message_sequences: [] });
       await page.locator(`[data-execution-id="${id}"]`).waitFor({ state: "attached" });
       return next;
@@ -1062,6 +1068,38 @@ test("pausing a node returns an unread steer to the composer and removes its car
   assert.deepEqual(errors, []);
 });
 
+test("Direct Stop uses the projected replacement slot while the previous execution drains", async t => {
+  const { current, page, open, interrupt, event, controls, recoveries, errors } = await stopFixture(t, { direct: true });
+  const [old] = current.executions;
+  event("execution_stop_requested", { execution_ids: [old.id] });
+  const edit = event("conversation_edited", { target: "task", nodes: ["task"], first_turn: true,
+    instruction: "Edited opening", old_instruction: current.originalGoal, from_execution_id: old.id,
+    from_event_sequence: 2, retained_steer_sequences: [] });
+  current.originalGoal = current.graph.nodes[0].task = edit.instruction;
+  current.supersededExecutionIds = [old.id];
+  current.activityFacts.nodeRunning = false;
+  Object.assign(current.nodes.task, { status: "dirty", revision: 2, pendingWork: "dispatch" });
+  current.workbench.directStop = { directStartIndex: 1, directStartSequence: edit.sequence };
+  await open();
+  await page.locator(".chat-bubble-user").filter({ hasText: edit.instruction }).waitFor();
+  await interrupt();
+  await waitFor(() => controls.length === 1);
+  const [{ body, reply }] = controls;
+  assert.deepEqual([body.action, body.runId, body.directStartIndex, body.directStartSequence],
+    ["stop", current.runId, 1, edit.sequence]);
+  assert.ok(!body.node && !body.executionId);
+  current.paused = current.stopRequested = true;
+  current.phase = "paused";
+  delete current.nodes.task.pendingWork;
+  delete current.workbench.directStop;
+  event("paused", { paused: true });
+  event("stop_requested", {});
+  await reply(current);
+  await page.getByRole("button", { name: "Click to interrupt execution", exact: true }).waitFor({ state: "hidden" });
+  assert.deepEqual(recoveries, []);
+  assert.deepEqual(errors, []);
+});
+
 test("Direct Stop rejection leaves the queue alone; a delayed receipt follows its Run with duplicate text and images", { timeout: 45_000 }, async t => {
   const { current, page, open, interrupt, composer, draft, steer, stopped, withdraw, controls, recoveries, errors } =
     await stopFixture(t, { direct: true });
@@ -1411,7 +1449,9 @@ for (const scenario of ["publication", "node", "failed-handoff"]) {
     const cardSelector = kind === "publication" ? '.task-node[data-card-id="merger:publication"]' : '.task-node[data-card-id="merger:task"]';
     const initialStatus = "failed";
     const first = {
-      id: `${kind}-merger-1`, node: mergerNode, revision: 1, attempt: 1, sessionId: `${kind}-session`,
+      id: `${kind}-merger-1`, node: mergerNode,
+      mergerTarget: kind === "publication" ? { kind: "publication" } : { kind: "node", value: "task" },
+      revision: 1, attempt: 1, sessionId: `${kind}-session`,
       worktree: "/a", before: "base", after: null,
       status: initialStatus, startedAt: 1, completedAt: 2, output: output("Initial merger output"),
     };
@@ -1421,12 +1461,16 @@ for (const scenario of ["publication", "node", "failed-handoff"]) {
     };
     const empty = homeFixture();
 
-    const mergerActivity = { active: true, live: true, activity: ["mergerRunning"] };
+    const graph = { nodes: [{ id: "task", task: "Do task" }], edges: [] };
+    const workbench = { graphView: fixtureGraphView(graph, {
+      publication: kind === "publication" ? { producers: ["task"], consumers: [], handoff } : undefined,
+    }) };
+    const mergerActivity = { active: true, live: true, activity: ["mergerRunning"], workbench };
     let current = {
-      ...runFixture(`${kind}-merger-order-run`, 4, { turnOutcome: { status: "failed", sequence: 4 } }), config, planType: "graph",
+      ...runFixture(`${kind}-merger-order-run`, 4, { workbench, turnOutcome: { status: "failed", sequence: 4 } }), config, planType: "graph",
       phase: kind === "publication" ? "publication_failed" : "needs_attention",
       approved: true, paused: handoff, base: "base",
-      originalGoal: "Resolve conflicts", graph: { nodes: [{ id: "task", task: "Do task" }], edges: [] },
+      originalGoal: "Resolve conflicts", graph,
       nodes: { task: { status: kind === "publication" ? "completed" : "blocked", revision: 1, instruction: "", error: null } },
       executions: [taskExec],
       mergers: [first],
@@ -1485,7 +1529,7 @@ for (const scenario of ["publication", "node", "failed-handoff"]) {
           if (body.action === "continue_merger") {
             await continueGate.promise;
             const second = {
-              id: `${kind}-merger-2`, node: mergerNode, revision: 1, attempt: 2, sessionId: first.sessionId,
+              id: `${kind}-merger-2`, node: mergerNode, mergerTarget: first.mergerTarget, revision: 1, attempt: 2, sessionId: first.sessionId,
               worktree: "/a", before: "head-1", after: null, status: "running", startedAt: 10, completedAt: null,
               output: output("Continuation merger output"),
             };

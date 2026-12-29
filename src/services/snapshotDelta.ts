@@ -1,6 +1,7 @@
+import { isMergerTarget } from '../lib/actor';
 import { isRunPhase } from '../lib/runPhases.generated';
 import { isSteerReceipt, requestKey, requireExecutionDelivery, requireQueuedInput } from '../lib/steerRecords';
-import type { DisplayFields, GraphEvent, HistoryTrace, HomeSnapshot, Snapshot, WireSnapshot } from '../types';
+import type { DisplayFields, Graph, GraphEvent, PlanStreamEvent, HistoryTrace, HomeSnapshot, Snapshot, WireSnapshot } from '../types';
 import type { PlanningSummary, SnapshotDelta, SnapshotPollResponse } from './apiContract.generated';
 import { shareJson } from './structuralSharing';
 import { validDirectConfig, validDirectProfile, validModelProfile, validRoleProfile } from './configFields';
@@ -348,14 +349,15 @@ function checkOutcome(snapshot: WireSnapshot, base?: Evidence) {
   if (index < 0 || !validSource(snapshot, index, notification.source)) throw new Error('Invalid notification source');
 }
 
-const verifiedRows = new WeakMap<object, boolean>();
-function runningRows(rows: unknown, trace: boolean) {
+const verifiedRows = new WeakMap<object, { merger: boolean; running: boolean }>();
+function runningRows(rows: unknown, trace: boolean, merger = false) {
   if (!Array.isArray(rows)) throw new Error('Invalid execution rows');
   const known = verifiedRows.get(rows);
-  if (!trace && known !== undefined) return known;
+  if (!trace && known?.merger === merger) return known.running;
   let running = false;
   for (const row of rows) {
     if (!record(row) || !identifier(row.id) || typeof row.node !== 'string' || typeof row.status !== 'string' ||
+        (merger ? !isMergerTarget(row.mergerTarget) : Object.hasOwn(row, 'mergerTarget')) ||
         !validFailure(row.failureKind) ||
         !optionalTag(row.composer, ['steer', 'continue', 'blocked', 'read_only']) ||
         (!trace && (!offset(row.outputBytes) || typeof row.output !== 'string' ||
@@ -369,8 +371,51 @@ function runningRows(rows: unknown, trace: boolean) {
     }
     running ||= row.status === 'running';
   }
-  if (!trace) verifiedRows.set(rows, running);
+  if (!trace) verifiedRows.set(rows, { merger, running });
   return running;
+}
+
+// A card is an opaque selector. Neither duplicate assignments nor a helper
+// aliasing an ordinary task can be accepted, including on a graph delta.
+const verifiedViews = new WeakMap<object, object>();
+function checkGraphView(value: Pick<DisplayFields, 'planType' | 'mergers' | 'graph'>, view: unknown) {
+  if (view === undefined) {
+    if (value.mergers?.length) throw new Error('Missing Merger card projection');
+    return;
+  }
+  if (value.planType !== 'graph' || !record(view) || !Array.isArray(view.layers) || !Array.isArray(view.mergerCards)) {
+    throw new Error('Invalid graph projection');
+  }
+  if (verifiedViews.get(view) === value.graph) return;
+  const tasks = new Set(value.graph.nodes.map(node => node.id));
+  const unscheduled = new Set(tasks);
+  for (const row of view.layers) {
+    if (!list(row, id => identifier(id) && unscheduled.delete(id))) throw new Error('Invalid graph layer');
+  }
+  const cards = new Set(tasks);
+  const targets = new Set<string>();
+  let publication = false;
+  for (const card of view.mergerCards) {
+    if (!record(card) || !identifier(card.id) || cards.has(card.id) || !isMergerTarget(card.target)) {
+      throw new Error('Invalid Merger card');
+    }
+    cards.add(card.id);
+    if (card.target.kind === 'publication') {
+      if (publication) throw new Error('Duplicate publication card');
+      publication = true;
+    } else {
+      const node = card.target.value;
+      if (!tasks.has(node) || targets.has(node)) throw new Error('Invalid Merger card target');
+      targets.add(node);
+    }
+  }
+  const receipt = view.publication;
+  const task = (id: unknown) => identifier(id) && tasks.has(id);
+  if (receipt !== undefined && (!publication || !record(receipt) || typeof receipt.handoff !== 'boolean' ||
+      !list(receipt.producers, task) || !list(receipt.consumers, task))) {
+    throw new Error('Invalid publication projection');
+  }
+  verifiedViews.set(view, value.graph);
 }
 
 function validPlan(plan: unknown, base?: Evidence) {
@@ -390,8 +435,32 @@ export function validWireConfig(value: unknown) {
     (value.isolatedWorkspacesEnabled === undefined || typeof value.isolatedWorkspacesEnabled === 'boolean');
 }
 
+function checkGraph(graph: unknown): asserts graph is Graph {
+  if (!record(graph) || !Array.isArray(graph.nodes) || !Array.isArray(graph.edges)) {
+    throw new Error('Invalid snapshot graph');
+  }
+  if (verifiedGraphs.has(graph)) return;
+  if (graph.nodes.some(node => !record(node) || typeof node.id !== 'string' || typeof node.task !== 'string' ||
+      (node.isolatedWorkspace !== undefined && typeof node.isolatedWorkspace !== 'boolean')) ||
+      graph.edges.some(edge => !record(edge) || typeof edge.from !== 'string' || typeof edge.to !== 'string' ||
+        typeof edge.feedback !== 'boolean')) throw new Error('Invalid snapshot graph');
+  verifiedGraphs.add(graph);
+}
+
+type Preview = Extract<PlanStreamEvent, { type: 'graph_preview' }>;
+
+export function decodeGraphPreview(payload: unknown): Preview {
+  if (!record(payload) || !sequence(payload.eventCursor) || !record(payload.graphView)) {
+    throw new Error('Invalid graph preview');
+  }
+  const { eventCursor, graph, graphView } = payload;
+  checkGraph(graph);
+  checkGraphView({ graph, planType: 'graph' }, graphView);
+  return { type: 'graph_preview', eventCursor, graph, graphView: graphView as Preview['graphView'] };
+}
+
 function checkDisplay(value: unknown, trace: boolean, base?: Evidence): asserts value is DisplayFields & Record<string, unknown> {
-  if (!record(value) || 'snapshot' in value || typeof value.runId !== 'string' || typeof value.originalGoal !== 'string' ||
+  if (!record(value) || 'snapshot' in value || 'previewGraphView' in value || typeof value.runId !== 'string' || typeof value.originalGoal !== 'string' ||
       'entry' in value || (value.planType === 'graph' ? typeof value.approved !== 'boolean' : 'approved' in value) ||
       typeof value.paused !== 'boolean' || typeof value.base !== 'string' ||
       (value.title !== undefined && typeof value.title !== 'string') ||
@@ -413,13 +482,7 @@ function checkDisplay(value: unknown, trace: boolean, base?: Evidence): asserts 
         !list(value.supersededExecutionIds, identifier))) {
     throw new Error('Invalid browser snapshot');
   }
-  if (!verifiedGraphs.has(value.graph)) {
-    if (value.graph.nodes.some(node => !record(node) || typeof node.id !== 'string' || typeof node.task !== 'string' ||
-        (node.isolatedWorkspace !== undefined && typeof node.isolatedWorkspace !== 'boolean')) ||
-        value.graph.edges.some(edge => !record(edge) || typeof edge.from !== 'string' || typeof edge.to !== 'string' ||
-          typeof edge.feedback !== 'boolean')) throw new Error('Invalid snapshot graph');
-    verifiedGraphs.add(value.graph);
-  }
+  checkGraph(value.graph);
   if (trace || !verifiedNodes.has(value.nodes)) {
     let running = false;
     for (const node of Object.values(value.nodes)) {
@@ -448,7 +511,7 @@ export function validateHistoryTrace(value: unknown, runId: string): HistoryTrac
   }
   checkEvents(value.events, 0, runId, value.planType);
   runningRows(value.executions, true);
-  if (value.mergers !== undefined) runningRows(value.mergers, true);
+  if (value.mergers !== undefined) runningRows(value.mergers, true, true);
   return value;
 }
 
@@ -476,6 +539,20 @@ function checkFields(value: unknown, base?: Evidence): asserts value is WireSnap
       !optionalTag(ui.publication, ['failed', 'publishing', 'merging'])) {
     throw new Error('Invalid workbench projection');
   }
+  checkGraphView(value, ui.graphView);
+  const stop = ui.directStop;
+  if (stop !== undefined) {
+    // Check references against this response, never infer eligibility or
+    // synthesize a missing target. Slots count even the retired attempts.
+    if (value.planType !== 'serial' || !record(stop)) throw new Error('Invalid Direct Stop target');
+    const fields = Object.keys(stop).length;
+    const writer = value.executions.at(-1);
+    const valid = 'executionId' in stop
+      ? fields === 1 && identifier(stop.executionId) && stop.executionId.trim() &&
+        writer?.node === 'task' && writer.id === stop.executionId
+      : fields === 2 && stop.directStartIndex === value.executions.length && stop.directStartSequence === value.eventCursor;
+    if (!valid) throw new Error('Invalid Direct Stop target');
+  }
   const recovery = ui.directRecovery;
   if (value.planType === 'serial' ? !record(recovery) ||
       !identifier(recovery.action) || !['resume', 'wait', 'new', 'reinvoke', 'none'].includes(recovery.action) ||
@@ -489,8 +566,8 @@ function checkFields(value: unknown, base?: Evidence): asserts value is WireSnap
   const facts = value.activityFacts;
   if (!record(facts) || facts.plannerRunning !== (plan?.status === 'running') ||
       facts.executionRunning !== runningRows(value.executions, false) ||
-      facts.mergerRunning !== (value.mergers !== undefined && runningRows(value.mergers, false)) ||
-      // A live input merger can project a running node as waiting (visible_status).
+      facts.mergerRunning !== (value.mergers !== undefined && runningRows(value.mergers, false, true)) ||
+      // A live input merger can project a running node as waiting.
       typeof facts.nodeRunning !== 'boolean' || (facts.nodeRunning !== verifiedNodes.get(value.nodes) &&
         !(facts.nodeRunning && facts.mergerRunning)) ||
       facts.resultRunning !== (value.resultExecution?.status === 'running') ||
@@ -634,7 +711,7 @@ function applyOutput(base: WireSnapshot, delta: SnapshotDelta) {
       rowIds.set(source, id);
       rowParents.set(rows, { id, positions: [] });
       // Only the log fields of an existing running attempt may change.
-      verifiedRows.set(rows, true);
+      verifiedRows.set(rows, { merger: patch.merger, running: true });
     }
     if (rows[patch.index] !== row) throw new Error('Duplicate execution update');
     rowParents.get(rows)!.positions.push(patch.index);

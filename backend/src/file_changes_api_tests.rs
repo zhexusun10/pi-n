@@ -1,4 +1,5 @@
 use super::*;
+use crate::model::{Actor, MergerTarget};
 
 // Other tests deliberately hold the process-wide display cache. Like the UI,
 // retry only its explicit contention response, not validation or routing errors.
@@ -319,6 +320,7 @@ fn file_changes_api_unions_scoped_paths_before_capping_and_preserves_empty_scope
         ("other", 1000, 1001, false),
     ] {
         let execution = Execution {
+            merger_target: merger.then_some(crate::model::MergerTarget::Publication),
             id: id.into(),
             node: if merger { "merger" } else { "task" }.into(),
             revision: 1,
@@ -504,7 +506,7 @@ fn planner_changes_and_diffs_follow_the_active_branch_across_review_and_reload()
     let list = || read_changes(|| get_file_changes(&json!({"runId":run}), &service));
     let diff = |name: &str| {
         get_file_diff(
-            &json!({"runId":run,"path":name,"nodes":["planner"],"status":"added"}),
+            &json!({"runId":run,"path":name,"owners": [Actor::Planner],"status":"added"}),
             &service,
         )
         .unwrap()
@@ -607,7 +609,7 @@ fn edited_attempt_windows_match_lists_and_previews_across_cold_reads() {
         let mut runtime = Runtime::open(temp.path()).unwrap();
         let run = Uuid::new_v4().to_string();
         runtime.state.run_id = run.clone();
-        let config = open_file_state(&repo).config.unwrap();
+        let config = open_file_state(&repo).mode.compile_view().config.clone().unwrap();
         if direct {
             runtime.open_direct_fixture("work".into(), config, None).unwrap();
         } else {
@@ -810,7 +812,7 @@ fn mixed_planner_writes_follow_dispatch_order_in_the_list_and_diff() {
                 }],
                 edges: vec![],
             },
-            config: open_file_state(&repo).config.unwrap(),
+            config: open_file_state(&repo).mode.compile_view().config.clone().unwrap(),
             planning_id: Some(opening.planning_id.clone()),
             planning: Some(opening),
         })
@@ -888,7 +890,7 @@ fn mixed_planner_writes_follow_dispatch_order_in_the_list_and_diff() {
         let row = rows.iter().find(|row| row["path"] == path).unwrap();
         assert_eq!(row["additions"], expected.len());
         assert_eq!(
-            lines(json!({"runId":run,"path":path,"nodes":row["nodes"]})),
+            lines(json!({"runId":run,"path":path,"owners":row["owners"]})),
             expected
         );
     }
@@ -934,6 +936,7 @@ fn file_changes_require_the_explicit_owner_even_when_active() {
     runtime
         .emit(EventKind::Started {
             execution: Execution {
+                merger_target: None,
                 id: "active-exec".into(),
                 node: "task".into(),
                 revision: 1,
@@ -1034,6 +1037,7 @@ fn historical_run_routes_to_its_own_projection_while_the_active_run_is_busy() {
         runtime
             .emit(EventKind::Started {
                 execution: Execution {
+                    merger_target: None,
                     id: "hist-exec".into(),
                     node: "task".into(),
                     revision: 1,
@@ -1110,18 +1114,22 @@ fn historical_run_routes_to_its_own_projection_while_the_active_run_is_busy() {
 
 fn open_file_state(repository: &std::path::Path) -> Snapshot {
     Snapshot {
-        config: Some(
-            serde_json::from_value(serde_json::json!({
-                "repository": repository.to_string_lossy(), "model": "test", "maxParallel": 1
-            }))
-            .unwrap(),
-        ),
+        mode: crate::model::CompileState {
+            config: Some(
+                serde_json::from_value(serde_json::json!({
+                    "repository": repository.to_string_lossy(), "model": "test", "maxParallel": 1
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        }.into(),
         ..Snapshot::default()
     }
 }
 
 fn open_file_execution(id: &str, worktree: &std::path::Path, started_at: u64) -> Execution {
     Execution {
+        merger_target: None,
         id: id.into(),
         node: "task".into(),
         revision: 1,
@@ -1153,11 +1161,11 @@ fn write_open_file(root: &std::path::Path, relative: &str, text: &str) -> PathBu
 fn assert_open_target(
     state: &Snapshot,
     execution_ids: Option<&[String]>,
-    nodes: &[String],
+    owners: &[Actor],
     expected: &std::path::Path,
 ) {
     let context = open_file_context(state);
-    let roots = open_file_roots(&context, execution_ids, nodes).unwrap();
+    let roots = open_file_roots(&context, execution_ids, owners).unwrap();
     assert_eq!(
         resolve_open_file_target(&roots, "src/lib.rs").unwrap(),
         expected.canonicalize().unwrap()
@@ -1220,7 +1228,7 @@ fn file_open_resolution_prefers_the_repository_after_publication() {
 
     let mut state = open_file_state(&repository);
     state.executions = vec![open_file_execution("execution", &workspace, 1)];
-    state.publication = Some(Publication {
+    state.mode.compile_mut().publication = Some(Publication {
         repository: repository.to_string_lossy().into(),
         heads: vec![],
         status: "completed".into(),
@@ -1252,19 +1260,87 @@ fn file_open_resolution_prefers_a_planner_only_workspace() {
 
     let mut state = open_file_state(&repository);
     state.executions = vec![open_file_execution("execution", &workspace, 1)];
-    state.planning = Some(PlanningSummary {
+    state.executions[0].node = "worker".into();
+    state.mode.compile_mut().planning = Some(PlanningSummary {
         planning_id: "planning".into(),
         worktree: Some(planning.to_string_lossy().into()),
         ..Default::default()
     });
-    assert_open_target(&state, None, &["planner".into()], &planning_file);
-    assert_open_target(&state, None, &["worker".into()], &workspace_file);
+    assert_open_target(&state, None, &[Actor::Planner], &planning_file);
+    assert_open_target(&state, None, &[Actor::Task("worker".into())], &workspace_file);
     assert_open_target(
         &state,
         None,
-        &["planner".into(), "worker".into()],
+        &[Actor::Planner, Actor::Task("worker".into())],
         &workspace_file,
     );
+}
+
+#[test]
+fn file_commands_require_explicit_actor_shapes_before_opening_a_workspace() {
+    use serde_json::json;
+
+    for name in ["open_workspace_file", "get_file_diff"] {
+        let command = commands::lookup(name).unwrap();
+        let validate = |body| command.validate_request(&body, |_| Ok(()));
+        for owner in [
+            Actor::Planner, Actor::Task("planner".into()), Actor::Task("merger".into()),
+            Actor::Merger(MergerTarget::Publication), Actor::Merger(MergerTarget::Node("merge:build".into())),
+        ] {
+            validate(json!({"runId":"run","path":"source.txt","owners":[owner]})).unwrap();
+        }
+        for malformed in [
+            json!("planner"),
+            json!({"kind":"task","value":""}),
+            json!({"kind":"merger","value":"merge:build"}),
+            json!({"kind":"merger","value":{"kind":"node","value":""}}),
+            json!({"kind":"planner","node":"planner"}),
+        ] {
+            assert!(validate(json!({"runId":"run","path":"source.txt","owners":[malformed]})).is_err());
+        }
+        assert!(validate(json!({"runId":"run","path":"source.txt","nodes":["planner"]})).is_err());
+    }
+}
+
+#[test]
+fn file_open_actor_scope_never_crosses_task_planner_or_merger_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let repository = root.join("repository");
+    let source_file = write_open_file(&repository, "src/lib.rs", "source");
+    let planning = root.join("planning");
+    let planner_file = write_open_file(&planning, "src/lib.rs", "plan");
+    let mut state = open_file_state(&repository);
+    state.mode.compile_mut().planning = Some(PlanningSummary {
+        planning_id: "plan".into(),
+        worktree: Some(planning.to_string_lossy().into()),
+        ..Default::default()
+    });
+    for (index, node) in ["planner", "merger", "merge:build"].into_iter().enumerate() {
+        let dir = root.join(format!("task-{index}"));
+        let file = write_open_file(&dir, "src/lib.rs", node);
+        let mut execution = open_file_execution(node, &dir, index as u64);
+        execution.node = node.into();
+        state.executions.push(execution);
+        if index > 0 {
+            let target = if index == 1 { MergerTarget::Publication } else { MergerTarget::Node("build".into()) };
+            let dir = root.join(format!("merge-{index}"));
+            let merged = write_open_file(&dir, "src/lib.rs", "helper");
+            let mut helper = open_file_execution(&format!("helper{index}"), &dir, 10 + index as u64);
+            helper.node = node.into();
+            helper.merger_target = Some(target.clone());
+            state.mode.compile_mut().mergers.push(helper);
+            assert_open_target(&state, None, &[Actor::Merger(target)], &merged);
+        }
+        let owners = [Actor::Task(node.into())];
+        assert_open_target(&state, None, &owners, &file);
+        assert_open_target(&state, None, &[Actor::Planner], &planner_file);
+        fs::remove_file(&file).unwrap();
+        // A reclaimed task must never resolve to the identically named helper.
+        assert_open_target(&state, None, &owners, &source_file);
+    }
+    let context = open_file_context(&state);
+    assert!(open_file_roots(&context, Some(&["helper1".into()]), &[Actor::Task("merger".into())]).is_err());
 }
 
 #[test]
@@ -1496,7 +1572,7 @@ fn get_file_diff_returns_unified_hunks_untracked_files_and_rejects_traversal() {
     let mut runtime = Runtime::open(temp.path()).unwrap();
     let run = Uuid::new_v4().to_string();
     runtime.state.run_id = run.clone();
-    runtime.state.base = before.clone();
+    runtime.state.mode.compile_mut().base = before.clone();
     runtime
         .emit(EventKind::Created {
             goal: "diff test".into(),
@@ -1517,6 +1593,7 @@ fn get_file_diff_returns_unified_hunks_untracked_files_and_rejects_traversal() {
         })
         .unwrap();
     runtime.state.executions.push(Execution {
+        merger_target: None,
         id: "exec-1".into(),
         node: "worker".into(),
         revision: 1,
@@ -1627,6 +1704,7 @@ fn get_file_diff_falls_back_to_transcript_when_serial_changes_are_committed_or_n
     runtime
         .emit(EventKind::Started {
             execution: Execution {
+                merger_target: None,
                 id: "serial-exec".into(),
                 node: "task".into(),
                 revision: 1,
@@ -1710,7 +1788,7 @@ fn get_file_diff_falls_back_to_transcript_when_serial_changes_are_committed_or_n
             "runId": run,
             "path": "src/main.rs",
             "status": "modified",
-            "nodes": ["task"]
+            "owners": [Actor::Task("task".into())]
         }),
         &service,
     )
@@ -1748,6 +1826,7 @@ fn get_file_diff_falls_back_to_transcript_when_serial_changes_are_committed_or_n
     plain_runtime
         .emit(EventKind::Started {
             execution: Execution {
+                merger_target: None,
                 id: "plain-exec".into(),
                 node: "task".into(),
                 revision: 1,
@@ -1819,7 +1898,7 @@ fn get_file_diff_falls_back_to_transcript_when_serial_changes_are_committed_or_n
             "runId": plain_run,
             "path": "notes.txt",
             "status": "modified",
-            "nodes": ["task"]
+            "owners": [Actor::Task("task".into())]
         }),
         &plain_service,
     )
@@ -1877,6 +1956,7 @@ fn get_file_diff_reads_live_worktree_for_failed_execution_without_after_commit()
         })
         .unwrap();
     runtime.state.executions.push(Execution {
+        merger_target: None,
         id: "failed-exec".into(),
         node: "worker".into(),
         revision: 1,
@@ -1954,6 +2034,7 @@ fn direct_snapshot_workspace_changes_open_to_content_and_survive_a_commit() {
     runtime
         .emit(EventKind::Started {
             execution: Execution {
+                merger_target: None,
                 id: "bash-exec".into(),
                 node: "task".into(),
                 revision: 1,
@@ -2050,7 +2131,7 @@ fn direct_snapshot_workspace_changes_open_to_content_and_survive_a_commit() {
     for (path, status, _, _) in &expected {
         let diff = get_file_diff(
             &serde_json::json!({
-                "runId": run, "path": path, "status": status, "nodes": ["task"]
+                "runId": run, "path": path, "status": status, "owners": [Actor::Task("task".into())]
             }),
             &service,
         )
@@ -2244,6 +2325,7 @@ fn file_changes_api_hides_untracked_gitignored_build_outputs_while_keeping_sourc
     runtime
         .emit(EventKind::Started {
             execution: Execution {
+                merger_target: None,
                 id: "exec-1".into(),
                 node: "worker".into(),
                 revision: 1,
@@ -2356,7 +2438,7 @@ fn lazy_snapshot_run_hydrates_publication_file_changes_when_state_base_is_empty(
         })
         .unwrap();
 
-    assert_eq!(runtime.state.base, "");
+    assert_eq!(runtime.state.mode.compile_view().base, "");
     assert_eq!(runtime.state.publication_base(), source_head);
 
     crate::file_changes::invalidate_run(&run);
@@ -2465,6 +2547,7 @@ fn merger_file_changes_attribute_only_conflict_resolutions_not_clean_incoming_fi
     runtime
         .emit(EventKind::MergerStarted {
             execution: Execution {
+                merger_target: Some(crate::model::MergerTarget::Publication),
                 id: merger_id.clone(),
                 node: "merger".into(),
                 revision: 1,
@@ -2537,7 +2620,7 @@ fn file_changes_content_version_changes_when_line_counts_stay_equal() {
     for content in ["first\n", "second\n", "third\n"] {
         fs::write(repo.join("note.txt"), content).unwrap();
         let summary =
-            crate::file_changes::compute_git_changes(&repo, &base, None, "worker", "exec").unwrap();
+            crate::file_changes::compute_git_changes(&repo, &base, None, Some(&Actor::Task("worker".into())), "exec").unwrap();
         assert_eq!(summary.files.len(), 1);
         let item = &summary.files[0];
         assert_eq!((item.additions, item.deletions), (1, 1));
@@ -2549,6 +2632,7 @@ fn file_changes_content_version_changes_when_line_counts_stay_equal() {
 
     let run = format!("content-version-{}", Uuid::new_v4());
     let completed_exec = Execution {
+        merger_target: None,
         id: "exec".into(),
         node: "worker".into(),
         revision: 1,
@@ -2587,7 +2671,7 @@ fn file_changes_content_version_changes_when_line_counts_stay_equal() {
     crate::file_changes::update_from_log_text(
         &run,
         "exec",
-        "worker",
+        Some(&Actor::Task("worker".into())),
         &repo.to_string_lossy(),
         &repo.to_string_lossy(),
         &log_for("first\n"),
@@ -2598,7 +2682,7 @@ fn file_changes_content_version_changes_when_line_counts_stay_equal() {
     crate::file_changes::update_from_log_text(
         &run,
         "exec",
-        "worker",
+        Some(&Actor::Task("worker".into())),
         &repo.to_string_lossy(),
         &repo.to_string_lossy(),
         &log_for("second\n"),
@@ -2621,7 +2705,7 @@ fn file_changes_api_paginates_all_files_deterministically() {
     let data = temp.path().join("data");
     fs::create_dir_all(&source).unwrap();
     let mut runtime = Runtime::open(&data).unwrap();
-    runtime.state.config = Some(
+    runtime.state.mode.compile_mut().config = Some(
         serde_json::from_value(serde_json::json!({
             "repository": source.to_string_lossy(),
             "model": "test/model",
@@ -2631,6 +2715,7 @@ fn file_changes_api_paginates_all_files_deterministically() {
     let run = format!("paginate-{}", Uuid::new_v4());
     runtime.state.run_id = run.clone();
     runtime.state.executions.push(Execution {
+        merger_target: None,
         id: "exec-1".into(),
         node: "worker".into(),
         revision: 1,
@@ -2670,7 +2755,7 @@ fn file_changes_api_paginates_all_files_deterministically() {
     crate::file_changes::update_from_log_text(
         &run,
         "exec-1",
-        "worker",
+        Some(&Actor::Task("worker".into())),
         &source.to_string_lossy(),
         &source.to_string_lossy(),
         &log,
@@ -2710,7 +2795,7 @@ fn file_changes_api_paginates_all_files_deterministically() {
     crate::file_changes::update_from_log_text(
         &run,
         "exec-1",
-        "worker",
+        Some(&Actor::Task("worker".into())),
         &source.to_string_lossy(),
         &source.to_string_lossy(),
         &log.replace("file-084.ts", "file-085.ts"),
@@ -2793,6 +2878,7 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
         }),
     );
     let prep_exec = Execution {
+        merger_target: None,
         id: "exec-prep".into(),
         node: "prep".into(),
         attempt: 1,
@@ -2865,7 +2951,7 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
     }).unwrap();
 
     // Private Batch 3 publication (`s2..pub2`).
-    let saved = crate::file_changes::compute_git_changes(&repo, &s2, Some(&pub2), "", "").unwrap();
+    let saved = crate::file_changes::compute_git_changes(&repo, &s2, Some(&pub2), None, "").unwrap();
     runtime
         .emit(EventKind::SourceSnapshotted { head: s2 })
         .unwrap();
@@ -2899,11 +2985,11 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
             let row = rows.iter().find(|row| row["path"] == path).unwrap();
             // Git itself supplies no node IDs. Use exactly the ownership the
             // list supplied, even when it only mentions the earlier Planner.
-            assert_eq!(row["nodes"], json!(["planner"]));
+            assert_eq!(row["owners"], json!([Actor::Planner]));
             assert_eq!(row["source"], source);
             assert_eq!(row["additions"], count);
             let preview = get_file_diff(&json!({
-                "runId": run, "path": path, "nodes": row["nodes"], "status": row["status"],
+                "runId": run, "path": path, "owners": row["owners"], "status": row["status"],
             }), &service).unwrap();
             let lines = preview["lines"].as_array().unwrap();
             if reclaimed && source == "git" {
@@ -2916,14 +3002,14 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
     };
     check_history(false);
     let shared = get_file_diff(
-        &serde_json::json!({"runId": run, "path": "shared.txt", "nodes": ["b1", "planner"]}),
+        &serde_json::json!({"runId": run, "path": "shared.txt", "owners": [Actor::Task("b1".into()), Actor::Planner]}),
         &service,
     ).unwrap();
     assert_eq!(shared["lines"].as_array().unwrap().last().unwrap()["text"], "planner rewrite");
 
     // Latest publication diff (`s2..pub2`).
     let diff_b2 = get_file_diff(
-        &serde_json::json!({"runId": run, "path": "src/batch2.rs", "nodes": ["b2", "planner"]}),
+        &serde_json::json!({"runId": run, "path": "src/batch2.rs", "owners": [Actor::Task("b2".into()), Actor::Planner]}),
         &service,
     )
     .unwrap();
@@ -2934,7 +3020,7 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
 
     // Earlier private publication diff (`s1..pub1`).
     let diff_b1 = get_file_diff(
-        &serde_json::json!({"runId": run, "path": "src/batch1.rs", "nodes": ["b1"]}),
+        &serde_json::json!({"runId": run, "path": "src/batch1.rs", "owners": [Actor::Task("b1".into())]}),
         &service,
     )
     .unwrap();
@@ -2945,7 +3031,7 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
 
     // Earlier shared-source batch diff (`prep`).
     let diff_prep = get_file_diff(
-        &serde_json::json!({"runId": run, "path": "src/prep.rs", "nodes": ["prep"]}),
+        &serde_json::json!({"runId": run, "path": "src/prep.rs", "owners": [Actor::Task("prep".into())]}),
         &service,
     )
     .unwrap();
@@ -2961,17 +3047,17 @@ fn multi_batch_published_run_file_diff_resolves_earlier_publication_and_direct_b
     crate::workspace::remove_shadow_repo(&repo).unwrap();
     crate::file_changes::invalidate_run(&run);
     check_history(true);
-    for nodes in [vec!["b2"], vec!["b2", "planner"], vec![]] {
+    for owners in [vec![Actor::Task("b2".into())], vec![Actor::Task("b2".into()), Actor::Planner], vec![]] {
         let reclaimed_b2 = get_file_diff(
-            &serde_json::json!({"runId": run, "path": "src/batch2.rs", "nodes": nodes}),
+            &serde_json::json!({"runId": run, "path": "src/batch2.rs", "owners": owners}),
             &service,
         )
         .unwrap();
-        assert_eq!(reclaimed_b2["snapshotUnavailable"], true, "{nodes:?}: {reclaimed_b2}");
+        assert_eq!(reclaimed_b2["snapshotUnavailable"], true, "{owners:?}: {reclaimed_b2}");
         assert!(reclaimed_b2["lines"].as_array().unwrap().is_empty());
     }
     let persisted_prep = get_file_diff(
-        &serde_json::json!({"runId": run, "path": "src/prep.rs", "nodes": ["prep"]}),
+        &serde_json::json!({"runId": run, "path": "src/prep.rs", "owners": [Actor::Task("prep".into())]}),
         &service,
     )
     .unwrap();
@@ -3054,7 +3140,7 @@ fn file_diff_tracks_prior_publication_base_from_graph_revision_source_head() {
         extension: PathBuf::new(),
     });
     let diff_a = get_file_diff(
-        &serde_json::json!({"runId": run, "path": "src/a.rs", "nodes": ["a"]}),
+        &serde_json::json!({"runId": run, "path": "src/a.rs", "owners": [Actor::Task("a".into())]}),
         &service,
     )
     .unwrap();

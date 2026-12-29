@@ -9,22 +9,22 @@ fn fixture_runs_remain_unmanaged_on_replay_and_approval() {
     drop(runtime);
     let mut replayed = Runtime::open(&root).unwrap();
     assert_eq!(replayed.state.run_id, run_id);
-    assert!(replayed.state.environment_policy.is_none());
+    assert!(replayed.state.mode.compile_view().environment_policy.is_none());
     replayed.approve().unwrap();
-    assert!(replayed.state.environment_policy.is_none());
+    assert!(replayed.state.mode.compile_view().environment_policy.is_none());
     assert!(replayed
         .state
-        .config
+        .mode.compile_view().config
         .as_ref()
         .unwrap()
         .environment
         .is_none());
-    assert!(replayed.state.environment_baseline.is_none());
+    assert!(replayed.state.mode.compile_view().environment_baseline.is_none());
     assert!(replayed
         .store
         .load(&run_id)
         .unwrap()
-        .environment_policy
+        .mode.compile_view().environment_policy
         .is_none());
 }
 
@@ -51,7 +51,7 @@ fn missing_environment_input_is_rejected_before_private_checkout() {
 #[test]
 fn new_graph_runs_require_composite_evidence_and_retain_managed_workspaces() {
     let (_temp, source, mut runtime) = setup(true, single());
-    let mut config = runtime.state.config.clone().unwrap();
+    let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
     config.max_parallel = 0;
     let mut graph = single();
     graph.nodes[0].isolated_workspace = Some(true);
@@ -64,18 +64,18 @@ fn new_graph_runs_require_composite_evidence_and_retain_managed_workspaces() {
     }
     runtime.create(graph, config).unwrap();
     assert_eq!(
-        runtime.state.environment_policy.as_deref(),
+        runtime.state.mode.compile_view().environment_policy.as_deref(),
         Some("automatic-pending")
     );
     runtime.set_route("graph").unwrap();
     runtime.approve().unwrap();
-    assert!(runtime.state.environment_baseline.is_none());
+    assert!(runtime.state.mode.compile_view().environment_baseline.is_none());
     let mut jobs = runtime.jobs().unwrap();
     assert_eq!(
-        runtime.state.environment_policy.as_deref(),
+        runtime.state.mode.compile_view().environment_policy.as_deref(),
         Some("automatic-lazy")
     );
-    assert!(runtime.state.environment_baseline.is_some());
+    assert!(runtime.state.mode.compile_view().environment_baseline.is_some());
     assert_eq!(jobs.len(), 4);
     assert!(jobs.iter().all(|job| !job.in_source() && job.plan.environment.selected.is_some()));
     let mut job = jobs.remove(0);
@@ -183,7 +183,8 @@ fn cleanup_uses_physical_source_parent_and_preserves_alias_parent_workspaces() {
     fs::create_dir(&alias_parent).unwrap();
     let alias = alias_parent.join("source-alias");
     crate::path_safety::directory_link(&source, &alias);
-    runtime.state.direct.as_mut().unwrap().config.repository = alias.to_string_lossy().into();
+    let crate::model::RunData::Direct(direct) = &mut runtime.state.mode else { panic!() };
+    direct.config.repository = alias.to_string_lossy().into();
     let actual = temp
         .path()
         .join(".pi-n-worktrees")
@@ -260,7 +261,7 @@ fn deleting_a_historical_run_recursively_cleans_its_nodes_without_changing_selec
     for git in [false, true] {
         let (temp, source, mut runtime) = setup(git, single());
         let historical = runtime.state.run_id.clone();
-        let config = runtime.state.config.clone().unwrap();
+        let config = runtime.state.mode.compile_view().config.clone().unwrap();
         runtime.create(single(), config).unwrap();
         runtime.set_route("graph").unwrap();
         let current = runtime.state.run_id.clone();
@@ -308,7 +309,7 @@ fn deleting_a_run_cleans_recorded_planner_workspaces_and_preserves_unrecorded_si
         .create_with_planning(
             String::new(),
             single(),
-            runtime.state.config.clone().unwrap(),
+            runtime.state.mode.compile_view().config.clone().unwrap(),
             Some(first.clone()),
             None,
         )
@@ -386,7 +387,7 @@ fn deleting_a_run_cleans_recorded_planner_workspaces_and_preserves_unrecorded_si
             source_head: None,
         })
         .unwrap();
-    assert_eq!(runtime.state.planning_id.as_deref(), Some(latest.as_str()));
+    assert_eq!(runtime.state.mode.compile_view().planning_id.as_deref(), Some(latest.as_str()));
     runtime.delete_run(&run_id).unwrap();
     assert!(
         !legacy.exists(),
@@ -434,7 +435,7 @@ fn clearing_history_cleans_every_saved_run_and_preserves_unknown_directories() {
     let mut ids = vec![runtime.state.run_id.clone()];
     for _ in 0..2 {
         runtime
-            .create(single(), runtime.state.config.clone().unwrap())
+            .create(single(), runtime.state.mode.compile_view().config.clone().unwrap())
             .unwrap();
         ids.push(runtime.state.run_id.clone());
     }
@@ -484,7 +485,7 @@ fn failed_historical_cleanup_keeps_database_ownership_for_retry() {
     let (temp, _source, mut runtime) = setup(true, single());
     let old_id = runtime.state.run_id.clone();
     runtime
-        .create(single(), runtime.state.config.clone().unwrap())
+        .create(single(), runtime.state.mode.compile_view().config.clone().unwrap())
         .unwrap();
     let retained = temp.path().join(".pi-n-worktrees").join(&old_id);
     fs::create_dir_all(&retained).unwrap();
@@ -567,7 +568,7 @@ fn deleting_last_plain_directory_run_removes_only_unused_shadow_repo() {
     assert!(shadow.exists());
 
     let first = runtime.state.run_id.clone();
-    let config = runtime.state.config.clone().unwrap();
+    let config = runtime.state.mode.compile_view().config.clone().unwrap();
     runtime.create(single(), config).unwrap();
     let second = runtime.state.run_id.clone();
     assert_ne!(first, second);
@@ -618,7 +619,7 @@ fn check_publication_reclaims_shadow(git: bool) {
     assert!(runtime.store.shadow_repo_in_use(&shadow).unwrap());
     // Retry writes the merged result back to the source.
     runtime.retry_publication().unwrap();
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     let published =
         crate::graph_merge::merge_graph(&source, &publication.heads, || Err("conflict".into()))
             .unwrap();
@@ -629,7 +630,7 @@ fn check_publication_reclaims_shadow(git: bool) {
     assert_eq!(runtime.state.phase, "completed");
     // A launchable result owns its code snapshot until the Run is deleted.
     let pinned = git && !cfg!(feature = "fixture");
-    assert_eq!(runtime.state.published.result.is_some(), pinned);
+    assert_eq!(runtime.state.mode.compile_view().published.result.is_some(), pinned);
     assert_eq!(runtime.shadow_reclaimable(&source).unwrap(), !pinned);
     runtime.reclaim_shadow(&source).unwrap();
     if pinned {
@@ -647,7 +648,7 @@ fn check_publication_reclaims_shadow(git: bool) {
 fn shared_source_reclaims_after_last_incomplete_run() {
     let (_temp, source, mut runtime) = prepare_shadow_publication(false);
     let run_id = runtime.state.run_id.clone();
-    let publication = runtime.state.publication.clone().unwrap();
+    let publication = runtime.state.mode.compile_view().publication.clone().unwrap();
     let published =
         crate::graph_merge::merge_graph(&source, &publication.heads, || Err("conflict".into()))
             .unwrap();
@@ -657,7 +658,7 @@ fn shared_source_reclaims_after_last_incomplete_run() {
     assert!(runtime.jobs().unwrap().is_empty());
     assert!(runtime.shadow_reclaimable(&source).unwrap());
     // A second, still-incomplete Run on the same source keeps the snapshot.
-    let config = runtime.state.config.clone().unwrap();
+    let config = runtime.state.mode.compile_view().config.clone().unwrap();
     let mut other = Snapshot {
         run_id: Uuid::new_v4().to_string(),
         ..Default::default()
@@ -711,13 +712,13 @@ fn completed_runs_release_only_snapshots_with_no_pending_downstream() {
     // A Direct Run cannot reclaim another Run's graph snapshot, even if
     // its projection carries an unrelated publication head.
     let mut direct = runtime.open_run("").unwrap();
-    direct.open_direct_fixture("work".into(), runtime.state.config.clone().unwrap(), None).unwrap();
+    direct.open_direct_fixture("work".into(), runtime.state.mode.compile_view().config.clone().unwrap(), None).unwrap();
     let task = direct.jobs().unwrap().remove(0);
     direct.finish(&task.execution, Ok((String::new(), "done".into()))).unwrap();
     assert!(direct.jobs().unwrap().is_empty());
     assert_eq!(direct.state.phase, "completed");
     assert_direct_slot(&direct.state, "work");
-    direct.state.published.head = Some("unrelated-head".into());
+    direct.state.mode.compile_mut().published.head = Some("unrelated-head".into());
     assert!(!direct.shadow_reclaimable(&source).unwrap());
     direct.reclaim_shadow(&source).unwrap();
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_some());
@@ -726,7 +727,7 @@ fn completed_runs_release_only_snapshots_with_no_pending_downstream() {
 #[test]
 fn clear_history_rejects_active_merger_and_launching_result_runs() {
     let (_temp, _source, mut runtime) = setup(true, single());
-    let config = runtime.state.config.clone().unwrap();
+    let config = runtime.state.mode.compile_view().config.clone().unwrap();
     let other_id = runtime.state.run_id.clone();
     runtime.create(single(), config).unwrap();
 
@@ -778,6 +779,7 @@ fn clear_history_rejects_active_merger_and_launching_result_runs() {
             &mut other,
             EventKind::MergerStarted {
                 execution: Execution {
+                    merger_target: Some(crate::model::MergerTarget::Node("task".into())),
                     id: "merger-active".into(),
                     node: "merge:task".into(),
                     revision: 1,
@@ -806,7 +808,7 @@ fn clear_history_rejects_active_merger_and_launching_result_runs() {
         "planning" | "publishing" | "merging" | "launching_result"
     ));
     assert!(other
-        .mergers
+        .mode.compile_view().mergers
         .iter()
         .any(|merger| merger.status == "running"));
 

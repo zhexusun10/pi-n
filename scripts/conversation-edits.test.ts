@@ -48,7 +48,7 @@ test("composer routes require the projected mode for the viewed role", () => {
     head: null, error: null, instruction: "", intervention: "start" as const } } };
   assert.equal(executionDestination(view, "task", writer.node, writer)?.kind, "intervene");
   assert.equal(executionDestination(view, "merger", writer.node, writer), null);
-  assert.equal(executionDestination(view, "merger", writer.node, { ...writer, composer: "continue" })?.kind, "continue");
+  assert.equal(executionDestination(view, "merger", writer.node, { ...writer, composer: "continue", mergerTarget: { kind: "publication" } })?.kind, "continue");
   const draining = { ...writer, composer: "blocked" as const, status: "running", completedAt: null };
   assert.equal(executionDestination(view, "task", writer.node, draining), null);
   assert.equal(executionDestination(view, "merger", writer.node, draining), null);
@@ -189,7 +189,7 @@ test("a rejected fresh-Run preflight does not replace the initial turn or clear 
 
 for (const version of [undefined, 0]) {
   test(`Merger ${version === undefined ? "edit" : "version switch"} verifies the original request after a lost reply`, async t => {
-    const prior = executionFixture({ id: "prior", node: "merge:task", status: "failed", composer: "continue" });
+    const prior = executionFixture({ id: "prior", node: "merge:task", mergerTarget: { kind: "node", value: "task" }, status: "failed", composer: "continue" });
     const next = { ...prior, id: "fresh", status: "running" };
     const input = { ...message, id: "event-3", node: prior.node, executionId: prior.id, conversationKind: "merger" as const,
       steerRequestId: "old", versions: [{ id: "v1", text: "Retry", timestamp: 1 }] };
@@ -205,13 +205,14 @@ for (const version of [undefined, 0]) {
       throw new CompletedWithoutResultError();
     });
     t.mock.method(conversationApi, "snapshotForRun", async () => ({ ...graph,
-      mergers: scenario === "later" ? [prior, next, { ...next, id: "later" }] : [prior, next], events: [
+      mergers: scenario === "later" ? [prior, next, { ...next, id: "later" }]
+        : scenario === "target" ? [prior, { ...next, mergerTarget: { kind: "publication" } }] : [prior, next], events: [
       { type: "merger_continued", sequence: 4, timestamp: 4, node: prior.node, execution_id: next.id, instruction: "Retry",
         previous_execution_id: scenario === "owner" ? "other" : prior.id,
         request_id: scenario === "request" ? input.steerRequestId : requests.at(-1) },
     ] }));
-    for (scenario of ["current", "later", "owner", "request"]) {
-      const mismatch = scenario === "owner" || scenario === "request";
+    for (scenario of ["current", "later", "owner", "target", "request"]) {
+      const mismatch = scenario === "owner" || scenario === "target" || scenario === "request";
       const { actions, errors, effects } = fixture({ state: graph, routeType: "graph", sessionEntries: [message, input] });
       const before = requests.length;
       assert.equal(await actions.handleEditMessageSubmit(input, "Retry", version === undefined ? bodyEdit() : versionEdit(version)), !mismatch);
@@ -225,7 +226,7 @@ for (const version of [undefined, 0]) {
 }
 
 test("Merger edits send only the images retained in the editor", async t => {
-  const writer = executionFixture({ id: "running", node: "merger", status: "running", completedAt: null });
+  const writer = executionFixture({ id: "running", node: "merger", mergerTarget: { kind: "publication" }, status: "running", completedAt: null });
   const images: ImageAttachment[] = [{ type: "image", mimeType: "image/png", data: "AAAA" }];
   const input = { ...message, id: "event-3", node: writer.node, executionId: writer.id, images };
   const graph = { ...compile, phase: "merging" as const, mergers: [writer] };
@@ -237,7 +238,7 @@ test("Merger edits send only the images retained in the editor", async t => {
 });
 
 test("a lost live Merger edit response reports its scoped rejection and keeps the editor open", async t => {
-  const writer = executionFixture({ id: "running", node: "merger", status: "running", completedAt: null });
+  const writer = executionFixture({ id: "running", node: "merger", mergerTarget: { kind: "publication" }, status: "running", completedAt: null });
   const input = { ...message, id: "event-3", node: writer.node, executionId: writer.id, conversationKind: "merger" as const };
   const graph = { ...compile, phase: "merging" as const, mergers: [writer] };
   const { actions, errors, effects } = fixture({ state: graph, routeType: "graph", sessionEntries: [message, input] });
@@ -648,7 +649,7 @@ for (const kind of ["send", "edit"] as const) {
 
 for (const route of ["direct", "node", "planner", "merger"] as const) {
   test(`${route} body edits preserve managed files while clearing removed images`, async t => {
-    const writer = executionFixture({ node: route === "merger" ? "merger" : "task", status: "running", completedAt: null });
+    const writer = executionFixture({ node: route === "merger" ? "merger" : "task", mergerTarget: route === "merger" ? { kind: "publication" } : undefined, status: "running", completedAt: null });
     const file = "@/data/attachment-inputs/00000000-0000-4000-8000-000000000001/fixture.txt";
     const images: ImageAttachment[] = [{ type: "image", data: "AQ==", mimeType: "image/png" }];
     const row = { ...message, id: "follow", text: `Old ${file} text`, images,
@@ -681,7 +682,7 @@ for (const route of ["direct", "node", "planner", "merger"] as const) {
 
 for (const phase of ["running", "stopping"]) {
   test(`a delayed Merger edit cannot continue a ${phase} writer that failed during conversion`, async t => {
-    const writer = executionFixture({ node: "merger", status: "running", completedAt: null, composer: phase === "running" ? "steer" : "blocked" });
+    const writer = executionFixture({ node: "merger", mergerTarget: { kind: "publication" }, status: "running", completedAt: null, composer: phase === "running" ? "steer" : "blocked" });
     const row = { ...message, id: "follow", node: writer.node, executionId: writer.id };
     const before = { ...compile, mergers: [writer], events: phase === "running" ? [] : [
       { type: "execution_stop_requested", sequence: 1, timestamp: 1, execution_ids: [writer.id] },
@@ -748,7 +749,7 @@ for (const route of ["Direct", "Planner", "Node", "Merger"] as const) {
   test(`${route} binds the displayed input at open but takes recovery authority from Save`, async t => {
     const serial = route === "Direct", planner = route === "Planner", merger = route === "Merger";
     const mode = serial ? "serial" : "graph";
-    const writer = executionFixture({ id: "original-writer", node: merger ? "merger" : "task",
+    const writer = executionFixture({ id: "original-writer", node: merger ? "merger" : "task", mergerTarget: merger ? { kind: "publication" } : undefined,
       status: merger ? "running" : "completed", completedAt: merger ? null : 2 });
     const path = "@/data/attachment-inputs/00000000-0000-4000-8000-000000000001/old.txt";
     const original = `Read ${path} before`;
@@ -849,7 +850,7 @@ test("a reopened identical Run does not inherit the old Save or the old editor",
 });
 
 test("a Merger editor cannot follow a replacement writer with the same continuation mode", async t => {
-  const prior = executionFixture({ id: "original", node: "merger", status: "failed", composer: "continue" });
+  const prior = executionFixture({ id: "original", node: "merger", mergerTarget: { kind: "publication" }, status: "failed", composer: "continue" });
   const later = { ...prior, id: "later" };
   const view = { ...compile, mergers: [prior, later] };
   const row = { ...message, id: "input", node: "merger", executionId: prior.id };

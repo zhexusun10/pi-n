@@ -1,6 +1,6 @@
 //! A ranked window belongs to one observation. Restrict it before quoting
 //! private work, then admit alternatives only under a limited disk budget.
-use crate::model::{Node, NodeState, Snapshot};
+use crate::model::{Node, Snapshot};
 use super::dag::{prioritize, Decision};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -61,7 +61,7 @@ pub(super) fn pending_inputs<'a>(
         .iter()
         .map(|(id, head)| (Input::FeedbackSender(id), head));
     deps.chain(feedback)
-        .filter(|(_, head)| state.published.needs_writeback(head))
+        .filter(|(_, head)| state.mode.compile_view().published.needs_writeback(head))
 }
 
 pub(crate) fn admission_heads(
@@ -126,12 +126,4 @@ impl Window {
             self.ready.append(&mut self.alternatives);
         }
     }
-}
-
-pub(crate) fn ordinary(node: &NodeState) -> bool {
-    node.status == "waiting"
-        && !node.continuation
-        && !node.human_instruction
-        && node.feedback_continuation.is_none()
-        && node.edit_execution_id.is_none()
 }

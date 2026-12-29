@@ -99,7 +99,7 @@ fn planner_turn_progress_publishes_live_session_metrics() {
     );
 
     assert_eq!(
-        state.planning.as_ref().unwrap().roles["planner"]
+        state.mode.compile_view().planning.as_ref().unwrap().roles["planner"]
             .usage
             .consumed_tokens,
         160
@@ -190,13 +190,13 @@ fn planning_metrics_parsing_and_persistence() {
             Some(summary.clone()),
         )
         .unwrap();
-    assert_eq!(runtime.state.planning_id.as_deref(), Some("test-plan-id"));
-    assert_eq!(runtime.state.planning.as_ref(), Some(&summary));
+    assert_eq!(runtime.state.mode.compile_view().planning_id.as_deref(), Some("test-plan-id"));
+    assert_eq!(runtime.state.mode.compile_view().planning.as_ref(), Some(&summary));
 
     // Replay from store to ensure durability across reload
     let loaded = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert_eq!(loaded.planning_id.as_deref(), Some("test-plan-id"));
-    assert_eq!(loaded.planning.as_ref(), Some(&summary));
+    assert_eq!(loaded.mode.compile_view().planning_id.as_deref(), Some("test-plan-id"));
+    assert_eq!(loaded.mode.compile_view().planning.as_ref(), Some(&summary));
 }
 
 #[test]
@@ -222,6 +222,7 @@ fn completion_keeps_the_prelaunch_model_when_the_transcript_recorded_none() {
     let mut state = Snapshot::default();
     state.nodes.insert("task".into(), NodeState::default());
     state.executions.push(Execution {
+        merger_target: None,
         id: "exec-model".into(),
         node: "task".into(),
         revision: 1,
@@ -346,6 +347,7 @@ fn execution_and_run_metrics_parsing_and_persistence() {
         .unwrap();
 
     let execution = Execution {
+        merger_target: None,
         id: "exec-1".into(),
         node: "worker".into(),
         revision: 1,

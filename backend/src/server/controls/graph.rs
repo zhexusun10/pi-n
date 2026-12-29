@@ -12,6 +12,15 @@ fn idle(service: &Service) -> ApiResult<()> {
     Ok(())
 }
 
+fn manual_ready(service: &Service) -> ApiResult<()> {
+    if service.planning.load(Ordering::SeqCst) {
+        return Err(ApiError::conflict(
+            "Wait for the Planner to finish before adding a node",
+        ));
+    }
+    Ok(())
+}
+
 impl RunCommand<'_> {
     pub(in crate::server) fn save_graph(
         mut self,
@@ -22,7 +31,7 @@ impl RunCommand<'_> {
     ) -> ApiResult<CapturedSnapshot> {
         crate::runtime::validate_run_settings(&config).map_err(ApiError::invalid)?;
         if let Some((run, seen)) = draft {
-            let runtime = self.acquire(Some(&run), idle)?;
+            let mut runtime = self.acquire(Some(&run), idle)?;
             if !runtime.state.observed(&run, seen) || runtime.state.approved()
                 || !RunDecision::Draft.is_current(&runtime.state, seen)
                 || !runtime.state.run_projection().capabilities.edit_graph.allowed
@@ -31,8 +40,11 @@ impl RunCommand<'_> {
                     "Graph changed while editing; reopen the editor and review the current draft",
                 ));
             }
-            let event = runtime.draft_event(graph, config)?;
-            return self.publish(runtime, vec![event], AfterCommit::Return);
+            let change = runtime.draft_event(graph, config)?;
+            self.commit_with(&mut runtime, |runtime, receipt| {
+                runtime.commit_graph_change(change, receipt).map_err(ApiError::internal)
+            })?;
+            return Ok(runtime.capture_snapshot());
         }
         idle(self.service)?;
         let repository = std::path::Path::new(&config.repository);
@@ -58,6 +70,19 @@ impl RunCommand<'_> {
         Ok(runtime.capture_snapshot())
     }
 
+    pub(in crate::server) fn preview_manual_node(
+        self,
+        run: String,
+        cursor: i64,
+        request: crate::runtime::ManualNodeRequest,
+    ) -> ApiResult<crate::runtime::ManualNodePreview> {
+        let runtime = self.acquire(Some(&run), manual_ready)?;
+        if runtime.state.event_cursor() != cursor || !runtime.state.run_projection().capabilities.add_manual_node.allowed {
+            return Err(ApiError::conflict("Graph changed before preview; review the latest graph"));
+        }
+        runtime.preview_manual_node(request).map_err(ApiError::invalid)
+    }
+
     pub(in crate::server) fn add_manual_node(
         mut self,
         run: String,
@@ -72,22 +97,17 @@ impl RunCommand<'_> {
         };
         let lock = source_lock(&repository)?;
         let _source_guard = lock.lock()?;
-        let mut runtime = self.acquire(Some(&run), |service| {
-            if service.planning.load(Ordering::SeqCst) {
-                return Err(ApiError::conflict(
-                    "Wait for the Planner to finish before adding a node",
-                ));
-            }
-            Ok(())
-        })?;
+        let mut runtime = self.acquire(Some(&run), manual_ready)?;
         if runtime.source_repository()?.as_ref() != Some(&repository) {
             return Err(ApiError::conflict("Run changed while adding the node"));
         }
         if !runtime.state.run_projection().capabilities.add_manual_node.allowed {
             return Err(ApiError::conflict("This Run cannot accept a manual node"));
         }
-        let event = runtime.manual_node_event(request)?;
-        self.commit(&mut runtime, vec![event])?;
+        let change = runtime.manual_node_event(request)?;
+        self.commit_with(&mut runtime, |runtime, receipt| {
+            runtime.commit_graph_change(change, receipt).map_err(ApiError::internal)
+        })?;
         runtime.retire_after_manual_node();
         let snapshot = runtime.capture_snapshot();
         if snapshot.approved() && !snapshot.paused && snapshot.phase == RunPhase::Running {

@@ -520,8 +520,8 @@ fn planner_controls_require_explicit_owner_and_canonical_request_id() {
     {
         let mut runtime = service.runtime.lock().unwrap();
         runtime.state.run_id = run.clone();
-        runtime.state.planning_id = Some(plan.clone());
-        runtime.state.planning = Some(PlanningSummary {
+        runtime.state.mode.compile_mut().planning_id = Some(plan.clone());
+        runtime.state.mode.compile_mut().planning = Some(PlanningSummary {
             planning_id: plan.clone(),
             run_id: Some(run.clone()),
             status: Some("completed".into()),
@@ -733,6 +733,12 @@ fn poll_execution(id: &str, node: &str, status: &str) -> Execution {
     })).unwrap()
 }
 
+fn poll_merger(target: crate::model::MergerTarget) -> Execution {
+    let mut writer = poll_execution("merge", &target.display_name(), "running");
+    writer.merger_target = Some(target);
+    writer
+}
+
 fn apply_output_delta(expected: &mut serde_json::Value, patch: &serde_json::Value) {
     for update in patch["executionUpdates"].as_array().unwrap() {
         let key = if update["merger"] == true { "mergers" } else { "executions" };
@@ -763,7 +769,7 @@ fn browser_poll_output_cursor_matches_full_metadata_and_expires_on_business_even
             message_sequences: None, fresh_restart: false,
         }).unwrap();
         runtime.emit(EventKind::MergerStarted {
-            execution: poll_execution("merge", "merger", "running"),
+            execution: poll_merger(crate::model::MergerTarget::Publication),
         }).unwrap();
     }
     let poll = |version: serde_json::Value| dispatch(&service, "snapshot_if_changed",
@@ -820,7 +826,7 @@ fn browser_poll_sparse_output_coalesces_rows_and_keeps_general_base_exact() {
             execution: poll_execution("live", "task", "running"),
             message_sequences: None, fresh_restart: false,
         }).unwrap();
-        runtime.emit(EventKind::MergerStarted { execution: poll_execution("merge", "merger", "running") }).unwrap();
+        runtime.emit(EventKind::MergerStarted { execution: poll_merger(crate::model::MergerTarget::Publication) }).unwrap();
         // The first Pi progress commits NodeInputObserved. Establish the
         // sparse-output base after that business event, not before it.
         runtime.emit(EventKind::Output {
@@ -1036,13 +1042,13 @@ fn browser_poll_late_output_recomputes_run_and_node_recovery_hints() {
         runtime.state.run_id = Uuid::new_v4().to_string();
         runtime.state.entry = crate::model::RunEntry::Compile { approved: true };
         runtime.state.phase = "needs_attention".into();
-        runtime.state.graph.nodes.push(Node { isolated_workspace: None, id: "task".into(), task: "test".into() });
+        runtime.state.mode.compile_mut().graph.nodes.push(Node { isolated_workspace: None, id: "task".into(), task: "test".into() });
         runtime.state.nodes.insert("task".into(), NodeState {
             status: "failed".into(),
             ..Default::default()
         });
         runtime.state.executions.push(poll_execution("exec", "task", "failed"));
-        runtime.state.mergers.push(poll_execution("merge", "merge:task", "running"));
+        runtime.state.mode.compile_mut().mergers.push(poll_merger(crate::model::MergerTarget::Node("task".into())));
         runtime.emit(EventKind::MergerFailed {
             execution_id: "merge".into(),
             error: "conflict".into(),

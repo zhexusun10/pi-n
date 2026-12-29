@@ -20,7 +20,7 @@ fn planner_tool_snapshots_use_current_run_state_at_each_tool_start() {
         let mut runtime = primary.runtime.lock().unwrap();
         runtime.state.run_id = owner.into();
         runtime.state.entry = crate::model::RunEntry::Compile { approved: true };
-        runtime.state.graph.nodes = ["completed", "running", "rerun", "blocked"]
+        runtime.state.mode.compile_mut().graph.nodes = ["completed", "running", "rerun", "blocked"]
             .into_iter()
             .map(|name| Node {
                 isolated_workspace: None,
@@ -28,7 +28,7 @@ fn planner_tool_snapshots_use_current_run_state_at_each_tool_start() {
                 task: name.into(),
             })
             .collect();
-        for node in &runtime.state.graph.nodes.clone() {
+        for node in &runtime.state.mode.compile_view().graph.nodes.clone() {
             runtime
                 .state
                 .nodes
@@ -38,7 +38,7 @@ fn planner_tool_snapshots_use_current_run_state_at_each_tool_start() {
         runtime.state.nodes.get_mut("running").unwrap().status = "running".into();
         runtime.state.nodes.get_mut("rerun").unwrap().status = "dirty".into();
         runtime.state.nodes.get_mut("blocked").unwrap().status = "blocked".into();
-        runtime.state.graph.clone()
+        runtime.state.mode.compile_view().graph.clone()
     };
     let first = write_planner_revision_context(&primary, owner, &graph_path, "call/一").unwrap();
     assert_eq!(first, planner_revision_context_path(&graph_path, "call/一"));
@@ -89,7 +89,7 @@ fn planner_tool_snapshots_use_current_run_state_at_each_tool_start() {
         "rerun": "waiting",
         "blocked": "waiting",
     }));
-    primary.runtime.lock().unwrap().state.published.heads.push("private".into());
+    primary.runtime.lock().unwrap().state.mode.compile_mut().published.heads.push("private".into());
     let read = write_planner_read_snapshot(&primary, owner, &graph_path, "after-delivery").unwrap();
     let data: serde_json::Value = serde_json::from_slice(&fs::read(read).unwrap()).unwrap();
     assert_eq!(data["nodeStatuses"]["running"], "completed");
@@ -238,7 +238,7 @@ mod turn_lifecycle {
         assert!(initial.execution_admitted() && !initial.approved());
         assert_eq!(initial.nodes["task"].status, "waiting");
         assert!(initial.executions.is_empty());
-        assert!(initial.planning.is_none() && initial.planning_id.is_none());
+        assert!(initial.mode.compile_view().planning.is_none() && initial.mode.compile_view().planning_id.is_none());
         assert!(initial.approval_sequence().is_none());
         assert_eq!(initial.events.len(), 1);
         assert!(matches!(initial.events[0].kind, EventKind::DirectOpened { .. }));
@@ -319,29 +319,29 @@ mod turn_lifecycle {
             let (_temp, service, run, original) = private_draft();
             let mut view = original.clone();
             for next in ["other task", "original task"] {
-                let mut graph = view.graph.clone();
+                let mut graph = view.mode.compile_view().graph.clone();
                 let seen = view.event_cursor();
                 view = if via_graph_editor {
                     graph.nodes[0].task = next.into();
-                    save_graph(None, graph, view.config.clone().unwrap(), Some((run.clone(), seen)), &service).unwrap()
+                    save_graph(None, graph, view.mode.compile_view().config.clone().unwrap(), Some((run.clone(), seen)), &service).unwrap()
                 } else {
-                    edit_task(&service, &run, "task", &view.graph.nodes[0].task, next, seen).unwrap()
+                    edit_task(&service, &run, "task", &view.mode.compile_view().graph.nodes[0].task, next, seen).unwrap()
                 };
             }
             let stale = edit_task(&service, &run, "task", "original task", "stale", original.event_cursor());
             assert_eq!(stale.unwrap_err().code, ErrorCode::Conflict);
             assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), view.event_cursor());
             let latest = edit_task(&service, &run, "task", "original task", "accepted", view.event_cursor()).unwrap();
-            assert_eq!(latest.graph.nodes[0].task, "accepted");
+            assert_eq!(latest.mode.compile_view().graph.nodes[0].task, "accepted");
         }
     }
 
     #[test]
     fn task_editor_survives_an_unrelated_node_change_but_not_its_first_dispatch() {
         let (_temp, service, run, mut view) = private_draft();
-        view.graph.nodes.push(Node { id: "peer".into(), task: "other".into(), isolated_workspace: Some(true) });
+        view.mode.compile_mut().graph.nodes.push(Node { id: "peer".into(), task: "other".into(), isolated_workspace: Some(true) });
         let seen = view.event_cursor();
-        let saved = save_graph(None, view.graph, view.config.unwrap(), Some((run.clone(), seen)), &service).unwrap();
+        let saved = save_graph(None, view.mode.compile_view().graph.clone(), view.mode.compile_view().config.clone().unwrap(), Some((run.clone(), seen)), &service).unwrap();
         let observed = saved.event_cursor();
         edit_task(&service, &run, "peer", "other", "changed", observed).unwrap();
         edit_task(&service, &run, "task", "original task", "accepted", observed).unwrap();
@@ -360,7 +360,7 @@ mod turn_lifecycle {
     fn graph_editor_rejects_a_stale_or_unversioned_save_but_ignores_renames() {
         let (_temp, service, run, draft) = private_draft();
         let mut request = serde_json::json!({
-            "runId": run, "graph": draft.graph, "config": draft.config,
+            "runId": run, "graph": draft.mode.compile_view().graph, "config": draft.mode.compile_view().config,
         });
         let save = |body: &serde_json::Value| dispatch(&service, "save_graph", body.clone());
         assert!(save(&request).is_err());
@@ -376,12 +376,12 @@ mod turn_lifecycle {
         let saved = save(&request).unwrap();
         request["draftSequence"] =
             saved["events"].as_array().unwrap().last().unwrap()["sequence"].clone();
-        let node = &draft.graph.nodes[0];
+        let node = &draft.mode.compile_view().graph.nodes[0];
         let current = edit_task(&service, &run, &node.id, &node.task, "new task",
             request["draftSequence"].as_i64().unwrap()).unwrap();
         assert_eq!(save(&request).unwrap_err().code, ErrorCode::Conflict);
         let replay = service.runtime.lock().unwrap().store.load(&run).unwrap();
-        assert_eq!(replay.graph, current.graph);
+        assert_eq!(replay.mode.compile_view().graph, current.mode.compile_view().graph);
 
         // Rejection leaves the graph text intact but closes this proposal.
         // Only an editor opened on that rejected state may reopen it.
@@ -525,7 +525,7 @@ mod turn_lifecycle {
         // Keep ownership of dispatch in the test while issuing real commands.
         service.driving.store(true, Ordering::SeqCst);
         let mut runtime = service.runtime.lock().unwrap();
-        let mut graph = runtime.state.graph.clone();
+        let mut graph = runtime.state.mode.compile_view().graph.clone();
         graph.nodes.push(Node {
             id: "peer".into(),
             task: "independent work".into(),
@@ -710,13 +710,13 @@ mod turn_lifecycle {
             .unwrap();
             dispatch_control(request, &service)
         };
-        let mut replacement = reviewed.graph.clone();
+        let mut replacement = reviewed.mode.compile_view().graph.clone();
         replacement.nodes[0].task = "unreviewed task".into();
         replacement.nodes[0].isolated_workspace = Some(false);
         let edited = save_graph(
             None,
             replacement,
-            reviewed.config.clone().unwrap(),
+            reviewed.mode.compile_view().config.clone().unwrap(),
             Some((run.clone(), reviewed.events.last().unwrap().sequence)),
             &service,
         )
@@ -732,7 +732,7 @@ mod turn_lifecycle {
     #[test]
     fn compile_audit_branch_switch_before_publication_capture() {
         let (_temp, service, run, reviewed) = private_draft();
-        let config = reviewed.config.unwrap();
+        let config = reviewed.mode.compile_view().config.clone().unwrap();
         let repo = PathBuf::from(&config.repository);
         let git = |args: &[&str]| crate::workspace::git(&repo, args).unwrap();
         let old_ref = git(&["symbolic-ref", "HEAD"]);
@@ -742,7 +742,7 @@ mod turn_lifecycle {
             rt.approve().unwrap();
             let job = rt.jobs().unwrap().remove(0);
             assert!(!job.in_source());
-            assert_eq!(rt.state.source_branch.as_deref(), Some(old_ref.as_str()));
+            assert_eq!(rt.state.mode.compile_view().source_branch.as_deref(), Some(old_ref.as_str()));
             let root = rt.root.clone();
             let result = crate::runtime::perform(
                 &job,
@@ -762,7 +762,7 @@ mod turn_lifecycle {
             rt.finish(&job.execution, Ok(result)).unwrap();
             assert!(rt.jobs().unwrap().is_empty());
             assert_eq!(rt.state.phase, "publishing");
-            assert_eq!(repo, PathBuf::from(&rt.state.publication.as_ref().unwrap().repository));
+            assert_eq!(repo, PathBuf::from(&rt.state.mode.compile_view().publication.as_ref().unwrap().repository));
             publication_driver::PublicationTask::capture(&rt, &run).unwrap()
         };
         // The receipt is durable. Change only the branch before its worker
@@ -778,7 +778,7 @@ mod turn_lifecycle {
             let mut rt = service.runtime.lock().unwrap();
             rt.emit(EventKind::PublicationFailed { error }).unwrap();
             rt.state = rt.store.load(&run).unwrap();
-            assert_eq!(rt.state.source_branch.as_deref(), Some(old_ref.as_str()));
+            assert_eq!(rt.state.mode.compile_view().source_branch.as_deref(), Some(old_ref.as_str()));
             rt.retry_publication().unwrap();
             publication_driver::PublicationTask::capture(&rt, &run).unwrap()
         };
@@ -798,9 +798,9 @@ mod turn_lifecycle {
         // A Git Run must have an explicit binding, even if its view still exists.
         let binding = {
             let mut rt = service.runtime.lock().unwrap();
-            let branch = rt.state.source_branch.take();
+            let branch = rt.state.mode.compile_mut().source_branch.take();
             let binding = rt.source_binding().unwrap();
-            rt.state.source_branch = branch;
+            rt.state.mode.compile_mut().source_branch = branch;
             binding
         };
         assert!(binding.resolve(&repo).unwrap_err().contains("Unsupported source binding"));
@@ -823,7 +823,7 @@ mod turn_lifecycle {
         let (old, committed) = {
             let mut runtime = service.runtime.lock().unwrap();
             let old = PendingDraft::capture(&runtime.state).unwrap();
-            let mut graph = runtime.state.graph.clone();
+            let mut graph = runtime.state.mode.compile_view().graph.clone();
             graph.nodes[0].task = "new work".into();
             let planning = PlanningSummary {
                 planning_id: Uuid::new_v4().to_string(),
@@ -836,7 +836,7 @@ mod turn_lifecycle {
                 .unwrap();
             (old, runtime.capture_snapshot())
         };
-        let mut enabled = committed.config.clone().unwrap();
+        let mut enabled = committed.mode.compile_view().config.clone().unwrap();
         enabled.auto_approve = true;
         save_config_projection(enabled, Some(run), &service, false).unwrap();
         assert!(!service.runtime.lock().unwrap().state.approved());
@@ -861,7 +861,7 @@ mod turn_lifecycle {
         let stale = {
             let mut runtime = service.runtime.lock().unwrap();
             let stale = PendingDraft::capture(&runtime.state).unwrap();
-            let mut config = runtime.state.config.clone().unwrap();
+            let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
             config.auto_approve = true;
             runtime.save_default_config(&config).unwrap();
             runtime
@@ -996,7 +996,7 @@ mod turn_lifecycle {
         assert!(error.contains("reject opening images"), "{error}");
         assert!(!runtime.store.contains_run(&runtime.state.run_id).unwrap());
         assert!(runtime.state.events.is_empty() && runtime.state.executions.is_empty());
-        assert!(runtime.state.graph.nodes.is_empty() && !runtime.state.execution_admitted());
+        assert!(runtime.state.mode.compile_view().graph.nodes.is_empty() && !runtime.state.execution_admitted());
     }
 
     #[test]
@@ -1107,7 +1107,7 @@ mod turn_lifecycle {
     #[test]
     fn planner_stop_is_bound_to_the_published_revision() {
         let (_temp, service, run) = draft();
-        let cfg = service.runtime.lock().unwrap().state.config.clone().unwrap();
+        let cfg = service.runtime.lock().unwrap().state.mode.compile_view().config.clone().unwrap();
         let stop = |attempt: &str| {
             let request = serde_json::from_value(serde_json::json!({
                 "action":"stop_planner", "runId":run, "planningId":attempt,
@@ -1160,7 +1160,7 @@ if (process.env.PI_N_CONTINUE_INTERRUPTED !== 'true') {
 }
 console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content:[{type:'text',text:'Done'}],stopReason:'stop'}}));
 "#).unwrap();
-        let mut cfg = service.runtime.lock().unwrap().state.config.clone().unwrap();
+        let mut cfg = service.runtime.lock().unwrap().state.mode.compile_view().config.clone().unwrap();
         cfg.pi_command = "node".into();
         cfg.pi_args = vec![script.to_string_lossy().into()];
         cfg.auto_approve = false;
@@ -1185,7 +1185,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         };
         let failed = revise(None).unwrap_err().1.unwrap();
         let resumed = revise(Some(&failed.planning_id)).unwrap();
-        let committed = resumed.planning_id.unwrap();
+        let committed = resumed.mode.compile_view().planning_id.clone().unwrap();
         assert_ne!(committed, failed.planning_id);
         assert_eq!(announced, [failed.planning_id, committed]);
     }
@@ -1248,7 +1248,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         let draft = PendingDraft::capture(&stopped).unwrap();
         // An approval already waiting on the source lock is now stale.
         assert!(before != draft);
-        let mut config = stopped.config.unwrap();
+        let mut config = stopped.mode.compile_view().config.clone().unwrap();
         config.auto_approve = true;
         service.runtime.lock().unwrap().save_default_config(&config).unwrap();
         assert!(draft.approve_if_enabled(&service).unwrap().is_none());
@@ -1431,7 +1431,7 @@ fn restart_recovers_current_planning_and_leaves_legacy_files_untouched() {
         assert_eq!(state.original_goal, "Original goal");
         assert!(!state.approved());
         assert!(state.executions.is_empty());
-        let summary = state.planning.as_ref().unwrap();
+        let summary = state.mode.compile_view().planning.as_ref().unwrap();
         assert_eq!(summary.roles["planner"].tools, 1);
         assert_eq!(summary.roles["planner"].usage.total_tokens, 100);
         assert_eq!(summary.roles["planner"].duration_seconds, 5.0);
@@ -1484,14 +1484,14 @@ fn restart_recovers_changed_failure_before_skipping_identical_retries() {
     write_planning_summary(&directory, &failure).unwrap();
     recover_plannings(&primary).unwrap();
     let original = history(id.clone(), &primary).unwrap();
-    assert_eq!(original.planning.as_ref(), Some(&failure));
+    assert_eq!(original.mode.compile_view().planning.as_ref(), Some(&failure));
 
     failure.error = Some("updated diagnostics".into());
     write_planning_summary(&directory, &failure).unwrap();
     recover_plannings(&primary).unwrap();
     recover_plannings(&primary).unwrap();
     let updated = history(id, &primary).unwrap();
-    assert_eq!(updated.planning.as_ref(), Some(&failure));
+    assert_eq!(updated.mode.compile_view().planning.as_ref(), Some(&failure));
     assert_eq!(updated.events.len(), original.events.len() + 1);
 }
 
@@ -1536,8 +1536,8 @@ fn restart_discards_a_foreground_planner_preview_before_serving_the_committed_gr
     // Restarting aborts the turn; a preview that never committed must not be
     // served as the topology of a recording conversation.
     assert_eq!(state.phase, "planning_failed");
-    assert!(state.preview_graph.is_none());
-    assert!(state.graph.nodes.is_empty());
+    assert!(state.mode.compile_view().preview_graph.is_none());
+    assert!(state.mode.compile_view().graph.nodes.is_empty());
     assert!(snapshot_metadata(&state).unwrap()["graph"]["nodes"]
         .as_array()
         .unwrap()
@@ -1593,7 +1593,7 @@ fn failed_planning_survives_cache_eviction_and_keeps_a_stable_id_on_commit() {
     invalidate_service_cache(temp.path(), Some(&id));
     drop(child);
     let reloaded = service_for_run(&primary, &id, false).unwrap();
-    assert_eq!(snapshot(&reloaded).unwrap().graph.nodes.len(), 1);
+    assert_eq!(snapshot(&reloaded).unwrap().mode.compile_view().graph.nodes.len(), 1);
     invalidate_service_cache(temp.path(), None);
 }
 
@@ -1643,7 +1643,7 @@ fn git_planning_failure_diagnostics_survive_restart() {
     assert!(!restored.approved());
     assert!(restored.executions.is_empty());
     assert_eq!(
-        restored.planning.as_ref().unwrap().error.as_deref(),
+        restored.mode.compile_view().planning.as_ref().unwrap().error.as_deref(),
         Some(error.as_str())
     );
     assert_eq!(
@@ -1843,7 +1843,7 @@ fn run_started_is_published_after_persistence_and_commit_reuses_its_id() {
                     let saved = history(run_id.to_owned(), &primary).unwrap();
                     assert_eq!(saved.phase, "planning");
                     assert_eq!(saved.original_goal, "Goal");
-                    assert!(saved.config.is_some());
+                    assert!(saved.mode.compile_view().config.is_some());
                 },
                 route: &mut |_| {},
                 line: &mut |_| {},

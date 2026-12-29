@@ -1,11 +1,12 @@
 use super::*;
+use crate::model::MergerTarget;
 
-fn setup(node: &str) -> (tempfile::TempDir, Arc<Service>, String, Execution, PathBuf) {
-    setup_with_command(node, "/bin/sh")
+fn setup(target: MergerTarget) -> (tempfile::TempDir, Arc<Service>, String, Execution, PathBuf) {
+    setup_with_command(target, "/bin/sh")
 }
 
 fn setup_with_command(
-    node: &str,
+    target: MergerTarget,
     command: &str,
 ) -> (tempfile::TempDir, Arc<Service>, String, Execution, PathBuf) {
     crate::ensure_test_data_root();
@@ -46,7 +47,8 @@ fn setup_with_command(
         .unwrap();
     let previous = Execution {
         id: Uuid::new_v4().to_string(),
-        node: node.into(),
+        node: target.display_name(),
+        merger_target: Some(target),
         revision: 1,
         attempt: 1,
         session_id: Uuid::new_v4().to_string(),
@@ -126,8 +128,8 @@ fn wait_for_worker(service: &Arc<Service>) {
 
 #[test]
 fn merger_continuation_external_attachment_never_touches_project_files() {
-    for node in ["merger", "merge:task"] {
-        let (_temp, service, run, previous, source) = setup(node);
+    for target in [MergerTarget::Publication, MergerTarget::Node("task".into())] {
+        let (_temp, service, run, previous, source) = setup(target);
         let attachment = Uuid::new_v4().to_string();
         let root = service.runtime.lock().unwrap().root.clone();
         let stored =
@@ -139,7 +141,7 @@ fn merger_continuation_external_attachment_never_touches_project_files() {
         fs::write(source.join("pi-n-attachments"), b"existing user file").unwrap();
         let snapshot = continue_with(&service, &run, &previous, format!("Read @{display}"))
             .unwrap();
-        assert!(!snapshot.mergers.is_empty());
+        assert!(!snapshot.mode.compile_view().mergers.is_empty());
         assert_eq!(
             fs::read(source.join("pi-n-attachments")).unwrap(),
             b"existing user file"
@@ -151,7 +153,7 @@ fn merger_continuation_external_attachment_never_touches_project_files() {
 
 #[test]
 fn merger_continuation_receipt_survives_retry_and_never_becomes_a_steer() {
-    let (_temp, service, run, previous, _source) = setup("merge:task");
+    let (_temp, service, run, previous, _source) = setup(MergerTarget::Node("task".into()));
     let id = Uuid::new_v4().to_string();
     let send = |action: &str, node: &str, execution: &str, text: &str| {
         control_with_request_id(
@@ -162,10 +164,10 @@ fn merger_continuation_receipt_survives_retry_and_never_becomes_a_steer() {
     let submit = || send("continue_merger", &previous.node, &previous.id, "repair");
     assert!(send("continue_merger", "merger", &previous.id, "repair").is_err());
     let started = submit().unwrap();
-    let current = &started.mergers.last().unwrap().id;
+    let current = &started.mode.compile_view().mergers.last().unwrap().id;
     let check = |state: &Snapshot| {
-        assert_eq!(state.mergers.len(), 2);
-        assert_eq!(&state.mergers.last().unwrap().id, current);
+        assert_eq!(state.mode.compile_view().mergers.len(), 2);
+        assert_eq!(&state.mode.compile_view().mergers.last().unwrap().id, current);
         let events: Vec<_> = state.prompt_submissions().collect();
         assert_eq!(events.len(), 1);
         assert!(matches!(&events[0].kind, EventKind::MergerContinued {
@@ -201,16 +203,16 @@ fn merger_continuation_receipt_survives_retry_and_never_becomes_a_steer() {
 
 #[test]
 fn merger_continuation_recovery_is_atomic_with_completion_and_replays() {
-    let (_temp, service, run, previous, _source) = setup("merge:task");
+    let (_temp, service, run, previous, _source) = setup(MergerTarget::Node("task".into()));
     let revision = service.runtime.lock().unwrap().state.nodes["task"].revision;
     let accepted = continue_with(&service, &run, &previous, "repair".into()).unwrap();
-    assert_eq!(accepted.mergers.last().unwrap().revision, revision);
+    assert_eq!(accepted.mode.compile_view().mergers.last().unwrap().revision, revision);
     wait_for_worker(&service);
     let root;
     {
         let runtime = service.runtime.lock().unwrap();
         root = runtime.root.clone();
-        assert_eq!(runtime.state.mergers.last().unwrap().status, "completed");
+        assert_eq!(runtime.state.mode.compile_view().mergers.last().unwrap().status, "completed");
         assert_eq!(runtime.state.nodes["task"].status, "dirty");
         assert_eq!(runtime.state.nodes["task"].revision, revision + 1);
         assert!(runtime.state.nodes["task"].error.is_none());
@@ -234,7 +236,7 @@ fn merger_continuation_recovery_is_atomic_with_completion_and_replays() {
 
 #[test]
 fn merger_continuation_terminal_fault_preserves_output_and_fails_without_recovery() {
-    let (_temp, service, run, previous, _source) = setup("merge:task");
+    let (_temp, service, run, previous, _source) = setup(MergerTarget::Node("task".into()));
     let db = {
         let runtime = service.runtime.lock().unwrap();
         rusqlite::Connection::open(runtime.root.join("events.sqlite")).unwrap()
@@ -245,11 +247,11 @@ fn merger_continuation_terminal_fault_preserves_output_and_fails_without_recover
     )
     .unwrap();
     let started = continue_with(&service, &run, &previous, "repair".into()).unwrap();
-    let id = &started.mergers.last().unwrap().id;
+    let id = &started.mode.compile_view().mergers.last().unwrap().id;
     wait_for_worker(&service);
     let runtime = service.runtime.lock().unwrap();
     let replay = runtime.store.load(&run).unwrap();
-    assert_eq!(replay.mergers.last().unwrap().status, "failed");
+    assert_eq!(replay.mode.compile_view().mergers.last().unwrap().status, "failed");
     assert_eq!(replay.nodes["task"].revision, started.nodes["task"].revision);
     let log = runtime.store.execution_log_page(&run, id, 0, 65536).unwrap();
     assert!(log.complete && log.content.contains("resolved"));
@@ -262,7 +264,7 @@ fn merger_continuation_terminal_fault_preserves_output_and_fails_without_recover
 
 #[test]
 fn merger_continuation_stale_or_duplicate_completion_does_not_revive_nodes() {
-    let (_temp, service, _run, previous, _source) = setup("merge:task");
+    let (_temp, service, _run, previous, _source) = setup(MergerTarget::Node("task".into()));
     let mut runtime = service.runtime.lock().unwrap();
     let mut merger = previous;
     merger.id = Uuid::new_v4().to_string();
@@ -313,7 +315,7 @@ fn merger_continuation_stale_or_duplicate_completion_does_not_revive_nodes() {
 
 #[test]
 fn retry_publication_rejects_concurrent_running_merger_and_stale_node_merger_is_rejected() {
-    let (_temp, service, run, previous, source) = setup("merger");
+    let (_temp, service, run, previous, source) = setup(MergerTarget::Publication);
     {
         let mut runtime = service.runtime.lock().unwrap();
         runtime
@@ -341,7 +343,7 @@ fn retry_publication_rejects_concurrent_running_merger_and_stale_node_merger_is_
             .contains("active executions or mergers"));
     }
 
-    let (_temp2, service2, run2, prev2, _source2) = setup("merge:task");
+    let (_temp2, service2, run2, prev2, _source2) = setup(MergerTarget::Node("task".into()));
     {
         let mut runtime = service2.runtime.lock().unwrap();
         runtime.state.nodes.get_mut("task").unwrap().status = "completed".into();
@@ -354,10 +356,10 @@ fn retry_publication_rejects_concurrent_running_merger_and_stale_node_merger_is_
 
 #[test]
 fn node_merger_cannot_repair_a_recreated_target_blocked_before_dispatch() {
-    let (_temp, service, run, previous, _source) = setup("merge:task");
+    let (_temp, service, run, previous, _source) = setup(MergerTarget::Node("task".into()));
     {
         let mut runtime = service.runtime.lock().unwrap();
-        let mut graph = runtime.state.graph.clone();
+        let mut graph = runtime.state.mode.compile_view().graph.clone();
         runtime
             .revise_graph(Graph::default(), PlanningSummary::default())
             .unwrap();
@@ -394,7 +396,7 @@ fn node_merger_cannot_repair_a_recreated_target_blocked_before_dispatch() {
     wait_for_worker(&service);
     assert!(result.unwrap_err().contains("no longer needs merge repair"));
     let runtime = service.runtime.lock().unwrap();
-    assert_eq!(runtime.state.mergers.len(), 1);
+    assert_eq!(runtime.state.mode.compile_view().mergers.len(), 1);
     assert!(runtime.state.nodes["task"].dependency_blocked());
     let replayed = runtime.store.load(&run).unwrap();
     let view = snapshot_metadata(&replayed).unwrap();
@@ -407,7 +409,7 @@ fn node_merger_cannot_repair_a_recreated_target_blocked_before_dispatch() {
 #[test]
 fn node_merger_cannot_repair_a_replacement_block_without_a_new_dispatch() {
     for kind in [FailureKind::Admission, FailureKind::UpstreamBlocked, FailureKind::WorkspaceConflict] {
-        let (_temp, service, run, previous, _source) = setup("merge:task");
+        let (_temp, service, run, previous, _source) = setup(MergerTarget::Node("task".into()));
         {
             let mut rt = service.runtime.lock().unwrap();
             // The retry never reached Started. Neither the checkout nor the
@@ -433,18 +435,19 @@ fn node_merger_cannot_repair_a_replacement_block_without_a_new_dispatch() {
         wait_for_worker(&service);
         assert!(result.is_err(), "replaced block: {kind:?}");
         let rt = service.runtime.lock().unwrap();
-        assert_eq!(rt.state.mergers.len(), 1);
+        assert_eq!(rt.state.mode.compile_view().mergers.len(), 1);
         assert_eq!(rt.state.nodes["task"].failure(), Some(kind));
     }
 }
 
 #[test]
 fn node_merger_rejects_repair_after_a_new_attempt_fails_in_the_same_workspace() {
-    let (_temp, service, run, previous, _source) = setup("merge:task");
+    let (_temp, service, run, previous, _source) = setup(MergerTarget::Node("task".into()));
     {
         let mut runtime = service.runtime.lock().unwrap();
         // A normal retry need not change the graph revision or invoke another Merger.
         let retry = Execution {
+            merger_target: None,
             id: Uuid::new_v4().to_string(),
             node: "task".into(),
             revision: runtime.state.nodes["task"].revision,
@@ -467,13 +470,13 @@ fn node_merger_rejects_repair_after_a_new_attempt_fails_in_the_same_workspace() 
     wait_for_worker(&service);
     assert!(result.unwrap_err().contains("no longer needs merge repair"));
     let runtime = service.runtime.lock().unwrap();
-    assert_eq!(runtime.state.mergers.len(), 1);
+    assert_eq!(runtime.state.mode.compile_view().mergers.len(), 1);
     assert_eq!(runtime.state.nodes["task"].status, "failed");
 }
 
 #[test]
 fn continue_merger_rejects_while_planning_and_rejects_settled_or_superseded_publication_merger() {
-    let (_temp, service, run, previous, _source) = setup("merger");
+    let (_temp, service, run, previous, _source) = setup(MergerTarget::Publication);
     // 1. Concurrent Planner turn blocks continue_merger.
     service.planning.store(true, Ordering::SeqCst);
     assert!(
@@ -486,8 +489,8 @@ fn continue_merger_rejects_while_planning_and_rejects_settled_or_superseded_publ
     // 2. A completed intermediate publication Merger (no completed `publication`) is rejected.
     {
         let mut runtime = service.runtime.lock().unwrap();
-        runtime.state.mergers[0].status = "completed".into();
-        runtime.state.publication = None;
+        runtime.state.mode.compile_mut().mergers[0].status = "completed".into();
+        runtime.state.mode.compile_mut().publication = None;
         runtime.state.phase = "running".into();
     }
     assert!(
@@ -500,12 +503,12 @@ fn continue_merger_rejects_while_planning_and_rejects_settled_or_superseded_publ
     {
         let mut runtime = service.runtime.lock().unwrap();
         runtime.state.phase = "publication_failed".into();
-        runtime.state.mergers[0].status = "failed".into();
+        runtime.state.mode.compile_mut().mergers[0].status = "failed".into();
         let mut newer = previous.clone();
         newer.id = Uuid::new_v4().to_string();
         newer.attempt = previous.attempt + 1;
         newer.status = "failed".into();
-        runtime.state.mergers.push(newer);
+        runtime.state.mode.compile_mut().mergers.push(newer);
     }
     assert!(
         continue_with(&service, &run, &previous, "old attempt".into())
@@ -515,7 +518,7 @@ fn continue_merger_rejects_while_planning_and_rejects_settled_or_superseded_publ
 
     // 4. Invalidated (dirty/waiting) node no longer accepts stale merge:<node> continuation,
     //    and a running merge:<node> blocks node invalidation in the same branch.
-    let (_temp2, service2, run2, prev2, _source2) = setup("merge:task");
+    let (_temp2, service2, run2, prev2, _source2) = setup(MergerTarget::Node("task".into()));
     {
         let mut runtime = service2.runtime.lock().unwrap();
         runtime.state.nodes.get_mut("task").unwrap().status = "dirty".into();
@@ -528,8 +531,9 @@ fn continue_merger_rejects_while_planning_and_rejects_settled_or_superseded_publ
     {
         let mut runtime = service2.runtime.lock().unwrap();
         runtime.state.nodes.get_mut("task").unwrap().status = "completed".into();
-        runtime.state.mergers[0].status = "running".into();
+        runtime.state.mode.compile_mut().mergers[0].status = "running".into();
         runtime.state.executions.push(Execution {
+            merger_target: None,
             id: Uuid::new_v4().to_string(),
             node: "task".into(),
             revision: 1,
@@ -559,7 +563,7 @@ fn continue_merger_rejects_while_planning_and_rejects_settled_or_superseded_publ
 #[test]
 fn merger_continuation_worker_start_failure_is_terminal_after_restart() {
     let (_temp, service, run, previous, _source) =
-        setup_with_command("merge:task", "pi-n-nonexistent-fixture-process");
+        setup_with_command(MergerTarget::Node("task".into()), "pi-n-nonexistent-fixture-process");
     let root = service.runtime.lock().unwrap().root.clone();
     continue_with(&service, &run, &previous, "repair".into()).unwrap();
     wait_for_worker(&service);
@@ -569,7 +573,7 @@ fn merger_continuation_worker_start_failure_is_terminal_after_restart() {
             .lock()
             .unwrap()
             .state
-            .mergers
+            .mode.compile_view().mergers
             .last()
             .unwrap()
             .status,
@@ -578,7 +582,7 @@ fn merger_continuation_worker_start_failure_is_terminal_after_restart() {
     drop(service);
     let recovered = Runtime::open(&root).unwrap().open_run(&run).unwrap();
     assert!(!recovered.active());
-    assert_eq!(recovered.state.mergers.last().unwrap().status, "failed");
+    assert_eq!(recovered.state.mode.compile_view().mergers.last().unwrap().status, "failed");
 }
 
 #[test]
@@ -717,6 +721,7 @@ if (input.trim() === "Resolve merge conflicts") {
         ("right", &right_dir, &right_head),
     ] {
         let exec = Execution {
+            merger_target: None,
             id: Uuid::new_v4().to_string(),
             node: node_name.into(),
             revision: 1,
@@ -771,9 +776,9 @@ if (input.trim() === "Resolve merge conflicts") {
         assert_eq!(runtime.state.nodes["join"].status, "blocked");
         let merger = runtime
             .state
-            .mergers
+            .mode.compile_view().mergers
             .iter()
-            .find(|m| m.node == "merge:join" && m.status == "failed")
+            .find(|m| m.merger_node() == Some("join") && m.status == "failed")
             .expect("expected failed merge:join attempt")
             .clone();
         merger
@@ -791,14 +796,14 @@ if (input.trim() === "Resolve merge conflicts") {
         assert_eq!(
             runtime.state.phase, "completed",
             "expected completed phase, got {:?}, join={:?}, pub={:?}",
-            runtime.state.phase, runtime.state.nodes["join"], runtime.state.publication
+            runtime.state.phase, runtime.state.nodes["join"], runtime.state.mode.compile_view().publication
         );
         assert_eq!(runtime.state.nodes["join"].status, "completed");
         let join_mergers: Vec<_> = runtime
             .state
-            .mergers
+            .mode.compile_view().mergers
             .iter()
-            .filter(|m| m.node == "merge:join")
+            .filter(|m| m.merger_node() == Some("join"))
             .collect();
         assert_eq!(
             join_mergers.len(),
@@ -809,8 +814,8 @@ if (input.trim() === "Resolve merge conflicts") {
     }
 
     let literal_node_ref = format!("refs/pi-n/runs/{run}/nodes/{}", crate::compiler::node_id("merge:join"));
-    let merger_head = service.runtime.lock().unwrap().state.mergers
-        .iter().filter(|m| m.node == "merge:join").last().unwrap().after.clone().unwrap();
+    let merger_head = service.runtime.lock().unwrap().state.mode.compile_view().mergers
+        .iter().filter(|m| m.merger_node() == Some("join")).last().unwrap().after.clone().unwrap();
     // Publication reclaims finished Run refs on completion; seed a pre-publication
     // check in graph_merge tests and verify here that no literal `merge:join` task ref was written.
     assert!(!merger_head.is_empty());
@@ -840,7 +845,7 @@ fn stop_targets_running_merger_without_stopping_unrelated_nodes() {
     use super::composer::tests::admit;
     use serde_json::json;
 
-    let (temp, service, run, previous, _source) = setup("merger");
+    let (temp, service, run, previous, _source) = setup(MergerTarget::Publication);
     // Replace the fixture script with one that sleeps until terminated.
     let sleep_script = temp.path().join("sleep-merger.mjs");
     fs::write(
@@ -850,14 +855,14 @@ fn stop_targets_running_merger_without_stopping_unrelated_nodes() {
     .unwrap();
     {
         let mut runtime = service.runtime.lock().unwrap();
-        if let Some(config) = runtime.state.config.as_mut() {
+        if let Some(config) = runtime.state.mode.compile_mut().config.as_mut() {
             config.pi_command = "node".into();
             config.pi_args = vec![sleep_script.to_string_lossy().into()];
         }
     }
 
     let started = continue_with(&service, &run, &previous, "long running repair".into()).unwrap();
-    let merger_id = started.mergers.last().unwrap().id.clone();
+    let merger_id = started.mode.compile_view().mergers.last().unwrap().id.clone();
 
     // Wait briefly for the merger process to launch.
     let started_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -867,7 +872,7 @@ fn stop_targets_running_merger_without_stopping_unrelated_nodes() {
             .lock()
             .unwrap()
             .state
-            .mergers
+            .mode.compile_view().mergers
             .last()
             .is_some_and(|m| m.id == merger_id && m.status == "running" && m.output.contains("pi_n_process_started"))
         {
@@ -881,7 +886,7 @@ fn stop_targets_running_merger_without_stopping_unrelated_nodes() {
     // events; only the sealed log sees an end without a marked start.
     let unread = {
         let mut runtime = service.runtime.lock().unwrap();
-        let merger = started.mergers.last().unwrap();
+        let merger = started.mode.compile_view().mergers.last().unwrap();
         let (read, _) = admit(&mut runtime, merger, "read", "queued");
         let (_, unread) = admit(&mut runtime, merger, "unread", "queued");
         let turn = json!({"type":"message_end", "piNRequestId":read,
@@ -913,7 +918,7 @@ fn stop_targets_running_merger_without_stopping_unrelated_nodes() {
         stop_started.elapsed()
     );
     let mut runtime = service.runtime.lock().unwrap();
-    let stopped = runtime.state.mergers.last().unwrap();
+    let stopped = runtime.state.mode.compile_view().mergers.last().unwrap();
     assert_eq!(stopped.status, "failed");
     let log = runtime.store.execution_log_page(&run, &merger_id, 0, 65536).unwrap();
     let exit = log.content.lines().filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
@@ -954,16 +959,17 @@ fn stop_targets_running_merger_without_stopping_unrelated_nodes() {
 
 #[test]
 fn stop_node_named_like_merger_never_stops_parallel_target_and_reserved_merger_stops_before_worker_starts() {
-    let (_temp, service, run, previous, _source) = setup("merger");
+    let (_temp, service, run, previous, _source) = setup(MergerTarget::Publication);
     // 1. Literal nodes named `merge:build` and `build` running in parallel:
     //    stopping `merge:build` must never stop `build`.
     let (merge_like_id, build_id, spaces_id) = {
         let mut runtime = service.runtime.lock().unwrap();
         for name in ["merge:build", "build", "  "] {
-            runtime.state.graph.nodes.push(Node { isolated_workspace: None, id: name.into(), task: name.into() });
+            runtime.state.mode.compile_mut().graph.nodes.push(Node { isolated_workspace: None, id: name.into(), task: name.into() });
             runtime.state.nodes.insert(name.into(), NodeState::default());
         }
         let make = |name: &str| Execution {
+            merger_target: None,
             id: Uuid::new_v4().to_string(), node: name.into(), revision: 1, attempt: 1,
             session_id: Uuid::new_v4().to_string(), worktree: previous.worktree.clone(),
             before: String::new(), workspace_lineage: vec![], after: None, input: None, result: None,
@@ -1009,6 +1015,7 @@ fn stop_node_named_like_merger_never_stops_parallel_target_and_reserved_merger_s
     // 2. MergerStarted is visible before the worker thread starts; stop_merger
     //    must cancel the reserved operation before any model turn runs.
     let pending_merger = Execution {
+        merger_target: Some(crate::model::MergerTarget::Node("build".into())),
         id: Uuid::new_v4().to_string(), node: "merge:build".into(), revision: 1, attempt: 2,
         session_id: previous.session_id.clone(), worktree: previous.worktree.clone(),
         before: String::new(), workspace_lineage: vec![], after: None, input: None, result: None,
@@ -1040,7 +1047,7 @@ fn stop_node_named_like_merger_never_stops_parallel_target_and_reserved_merger_s
 
 #[test]
 fn merger_stop_without_a_worker_terminal_is_host_interrupted_on_restart() {
-    let (_temp, service, run, previous, _source) = setup("merger");
+    let (_temp, service, run, previous, _source) = setup(MergerTarget::Publication);
     let pending_merger = Execution { id: Uuid::new_v4().to_string(), attempt: 2, ..previous };
     let root = {
         let mut runtime = service.runtime.lock().unwrap();
@@ -1050,7 +1057,7 @@ fn merger_stop_without_a_worker_terminal_is_host_interrupted_on_restart() {
     };
     drop(service);
     let mut recovered = Runtime::open(&root).unwrap().open_run(&run).unwrap();
-    assert_eq!(recovered.state.mergers.last().unwrap().status, "running");
+    assert_eq!(recovered.state.mode.compile_view().mergers.last().unwrap().status, "running");
     recovered.recover_on_startup().unwrap();
     assert!(recovered.state.events.iter().any(|event| matches!(&event.kind,
         EventKind::MergerFailed { execution_id, error, .. }
@@ -1323,7 +1330,7 @@ if (mode === "planner") {
             started: &mut |_, _| {},
             route: &mut |_| {},
             line: &mut |_| {},
-            preview: Some(Arc::new(move |graph: &Graph| {
+            preview: Some(Arc::new(move |graph: &Graph, _, _| {
                 previews_cb.lock().unwrap().push(graph.clone());
             })),
         },
@@ -1333,17 +1340,17 @@ if (mode === "planner") {
     let run_id = planned.run_id.clone();
     assert_eq!(planned.phase, "awaiting_approval");
     assert_eq!(planned.plan_type(), Some("graph"));
-    assert_eq!(planned.graph.nodes.len(), 6);
+    assert_eq!(planned.mode.compile_view().graph.nodes.len(), 6);
     assert!(
         !planned
-            .graph
+            .mode.compile_view().graph
             .edges
             .iter()
             .any(|e| e.from == "worker_a" && e.to == "reviewer"),
         "redundant edge worker_a -> reviewer must have been pruned by compiler"
     );
     assert_eq!(
-        planned.plan.as_ref().unwrap().execution_batches.len(),
+        planned.mode.compile_view().plan.as_ref().unwrap().execution_batches.len(),
         3,
         "expected 3 execution layers: [4 workers], [integrator], [reviewer]"
     );
@@ -1406,7 +1413,7 @@ if (mode === "planner") {
                         .iter()
                         .map(|(k, v)| (k.clone(), v.status.clone(), v.error.clone()))
                         .collect::<Vec<_>>(),
-                    rt.state.publication.clone(),
+                    rt.state.mode.compile_view().publication.clone(),
                 )
             }
         );
@@ -1471,11 +1478,11 @@ if (mode === "planner") {
     {
         let runtime = service.runtime.lock().unwrap();
         assert_eq!(runtime.state.phase, "completed");
-        assert!(runtime.state.published.head.is_some());
+        assert!(runtime.state.mode.compile_view().published.head.is_some());
         assert_eq!(
             runtime
                 .state
-                .feedback.counts
+                .mode.compile_view().feedback.counts
                 .get(&crate::model::feedback_key("reviewer", "integrator"))
                 .copied(),
             Some(1)
@@ -1483,9 +1490,9 @@ if (mode === "planner") {
         assert!(
             runtime
                 .state
-                .mergers
+                .mode.compile_view().mergers
                 .iter()
-                .any(|m| m.node == "merger" && m.status == "completed"),
+                .any(|m| m.is_publication_merger() && m.status == "completed"),
             "Publication Merger must be recorded as completed"
         );
         // Placement is per execution. A topology layer can span several
@@ -1498,7 +1505,7 @@ if (mode === "planner") {
             if execution.node.starts_with("worker_") {
                 assert!(!state.execution_in_source(execution));
                 let head = execution.after.as_ref().unwrap();
-                assert!(!head.is_empty() && state.published.heads.contains(head));
+                assert!(!head.is_empty() && state.mode.compile_view().published.heads.contains(head));
             } else {
                 assert!(state.execution_in_source(execution));
                 assert_eq!(execution.after.as_deref(), Some(""));
@@ -1520,11 +1527,11 @@ if (mode === "planner") {
         .nodes
         .values()
         .all(|node| node.status == "completed"));
-    assert!(replayed.state.published.head.is_some());
+    assert!(replayed.state.mode.compile_view().published.head.is_some());
     assert_eq!(
         replayed
             .state
-            .feedback.counts
+            .mode.compile_view().feedback.counts
             .get(&crate::model::feedback_key("reviewer", "integrator"))
             .copied(),
         Some(1)
@@ -1675,7 +1682,7 @@ if (mode === "planner") {
             std::time::Instant::now() < deadline,
             "expected publication_failed, got phase={} pub={:?}",
             state.phase,
-            state.publication
+            state.mode.compile_view().publication
         );
         thread::sleep(std::time::Duration::from_millis(25));
     }
@@ -1695,9 +1702,9 @@ if (mode === "planner") {
         .lock()
         .unwrap()
         .state
-        .mergers
+        .mode.compile_view().mergers
         .iter()
-        .find(|m| m.node == "merger" && m.status == "failed")
+        .find(|m| m.is_publication_merger() && m.status == "failed")
         .expect("expected failed publication merger")
         .clone();
     continue_with(
@@ -1722,10 +1729,10 @@ if (mode === "planner") {
         let runtime = service.runtime.lock().unwrap();
         let m = runtime
             .state
-            .mergers
+            .mode.compile_view().mergers
             .iter()
             .rev()
-            .find(|m| m.node == "merger")
+            .find(|m| m.is_publication_merger())
             .unwrap()
             .clone();
         assert_eq!(m.status, "completed");
@@ -1772,7 +1779,7 @@ if (mode === "planner") {
         assert!(
             !failed && std::time::Instant::now() < deadline,
             "retry publication did not settle to completed: {:?}",
-            service.runtime.lock().unwrap().state.publication
+            service.runtime.lock().unwrap().state.mode.compile_view().publication
         );
         thread::sleep(std::time::Duration::from_millis(25));
     }
@@ -1783,7 +1790,7 @@ if (mode === "planner") {
         let runtime = service.runtime.lock().unwrap();
         assert_eq!(runtime.state.phase, "completed");
         assert_eq!(
-            runtime.state.mergers.iter().filter(|m| m.node == "merger").count(),
+            runtime.state.mode.compile_view().mergers.iter().filter(|m| m.is_publication_merger()).count(),
             2,
             "retry_publication must reuse the repaired merge commit without launching a 3rd Merger"
         );
@@ -1921,6 +1928,7 @@ if (input.trim() === "Resolve merge conflicts") {
     }).unwrap();
     for (name, dir, head) in [("left", &left_dir, &left_head), ("right", &right_dir, &right_head), ("extra", &extra_dir, &extra_head)] {
         let exec = Execution {
+            merger_target: None,
             id: Uuid::new_v4().to_string(), node: name.into(), revision: 1, attempt: 1,
             session_id: Uuid::new_v4().to_string(), worktree: dir.to_string_lossy().into(),
             before: base_snapshot.clone(), workspace_lineage: vec![name.into()],
@@ -1946,7 +1954,7 @@ if (input.trim() === "Resolve merge conflicts") {
     let failed_merger = {
         let rt = service.runtime.lock().unwrap();
         assert_eq!(rt.state.nodes["join"].status, "blocked");
-        rt.state.mergers.iter().find(|m| m.node == "merge:join" && m.status == "failed").unwrap().clone()
+        rt.state.mode.compile_view().mergers.iter().find(|m| m.merger_node() == Some("join") && m.status == "failed").unwrap().clone()
     };
 
     // Step 2: Repair `merge:join` -> resolves left+right into `M_lr`, then `join` dispatches,
@@ -1997,6 +2005,7 @@ if (input.trim() === "Resolve merge conflicts") {
     rt.emit(EventKind::Approved { base: base_snapshot.clone() }).unwrap();
     for (name, dir, head) in [("left", &left_dir, &left_head), ("right", &right_dir, &right_head)] {
         let exec = Execution {
+            merger_target: None,
             id: Uuid::new_v4().to_string(), node: name.into(), revision: 1, attempt: 1,
             session_id: Uuid::new_v4().to_string(), worktree: dir.to_string_lossy().into(),
             before: base_snapshot.clone(), workspace_lineage: vec![name.into()],
@@ -2020,6 +2029,7 @@ if (input.trim() === "Resolve merge conflicts") {
         })),
     ).unwrap();
     let exec1 = Execution {
+        merger_target: None,
         id: exec1_id.clone(), node: "join".into(), revision: 1, attempt: 1,
         session_id: exec1_session.clone(), worktree: slot_dir.to_string_lossy().into(),
         before: base_snapshot.clone(), workspace_lineage: vec!["join".into()],
@@ -2034,6 +2044,7 @@ if (input.trim() === "Resolve merge conflicts") {
     rt.intervene("join", "Add structured logging").unwrap();
     let exec2_id = Uuid::new_v4().to_string();
     let exec2 = Execution {
+        merger_target: None,
         id: exec2_id.clone(), node: "join".into(), revision: rt.state.nodes["join"].revision, attempt: 2,
         session_id: Uuid::new_v4().to_string(), worktree: slot_dir.to_string_lossy().into(),
         before: base_snapshot.clone(), workspace_lineage: vec!["join".into()],
@@ -2065,6 +2076,7 @@ if (input.trim() === "Resolve merge conflicts") {
     // `merge:join` continuation repairs the conflict and emits MergerFinished -> `join` becomes dirty.
     let repair_id = Uuid::new_v4().to_string();
     let repair_exec = Execution {
+        merger_target: Some(crate::model::MergerTarget::Node("join".into())),
         id: repair_id.clone(), node: "merge:join".into(), revision: rt.state.nodes["join"].revision, attempt: 2,
         session_id: repair_id.clone(), worktree: slot_dir.to_string_lossy().into(),
         before: base_snapshot.clone(), workspace_lineage: vec![], after: None, input: None, result: None,
@@ -2305,9 +2317,9 @@ if (mode === "planner") {
         .lock()
         .unwrap()
         .state
-        .mergers
+        .mode.compile_view().mergers
         .iter()
-        .find(|m| m.node == "merger" && m.status == "failed")
+        .find(|m| m.is_publication_merger() && m.status == "failed")
         .unwrap()
         .clone();
     continue_with(&service, &run_id, &failed_merger, "repair plain pub1".into()).unwrap();
@@ -2351,7 +2363,7 @@ if (mode === "planner") {
             "plain-folder multi-batch simulation failed or timed out: {:?}",
             {
                 let rt = service.runtime.lock().unwrap();
-                (rt.state.phase.clone(), rt.state.publication.clone(), rt.state.nodes.iter().map(|(k, v)| (k.clone(), v.status.clone(), v.error.clone())).collect::<Vec<_>>())
+                (rt.state.phase.clone(), rt.state.mode.compile_view().publication.clone(), rt.state.nodes.iter().map(|(k, v)| (k.clone(), v.status.clone(), v.error.clone())).collect::<Vec<_>>())
             }
         );
         thread::sleep(std::time::Duration::from_millis(25));

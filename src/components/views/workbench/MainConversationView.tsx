@@ -28,6 +28,7 @@ import { PlanningActivity } from "../../PlanningActivity";
 import { PlannerTranscript } from "../../PlannerTranscript";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { plannerContinuation } from "../../../services/planningRecovery";
+import { directRecovery } from "../../../features/conversation/domain/nodeRecovery";
 import type { ComposerDestination } from "../../../features/conversation/domain/composerTarget";
 import type { ComposerDrafts } from "../../../services/composerDrafts";
 import { canEditFollowUp, type SerialTurn } from "../../../features/workbench/selectors/conversationProjection";
@@ -254,7 +255,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   const openingTime = inherited?.opening_timestamp ?? firstEvent?.planning?.createdAt ??
     (firstEvent && ["planning_started", "created", "direct_opened"].includes(firstEvent.type)
       ? firstEvent.timestamp : plannerTurnHistory[0]?.createdAt);
-  const recovery = state.workbench?.directRecovery;
+  const recovery = directRecovery(state);
   const missingHost = recovery?.action === "reinvoke" || recovery?.action === "new";
   const latestSerialTurn = serialTurns.at(-1);
   const latestFollowUp = latestSerialTurn && !latestSerialTurn.isInitial && latestSerialTurn.userMessage.delivery !== "steered"

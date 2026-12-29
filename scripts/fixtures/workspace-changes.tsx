@@ -2,11 +2,12 @@ import { isRunPhase } from "../../src/lib/runPhases.generated";
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
-import { planningActivity, runFixture } from "./run-snapshot";
+import { homeFixture, planningActivity, runFixture } from "./run-snapshot";
 import { executionFixture } from "./execution";
+import { fixtureGraphView } from "./graph-view";
 import { workbenchDefaults } from "./workbench";
 import { fixtureFileChangeSummary } from "./current-api.mjs";
-import { defaultConfig, emptySnapshot, publicationMergerCardId, type Execution, type FileChangeItem, type OpenWorkspaceFileRequest, type Snapshot } from "../../src/types";
+import { defaultConfig, emptySnapshot, type Execution, type FileChangeItem, type OpenWorkspaceFileRequest, type Snapshot } from "../../src/types";
 import { tokens } from "../../src/tokens";
 import "../../src/styles.css";
 import "../../src/styles-workbench.css";
@@ -14,12 +15,12 @@ import "../../src/styles-planning.css";
 
 const config = { ...defaultConfig, repository: "/project", model: "test/model" };
 const files: FileChangeItem[] = [
-  { path: "src/components/Button.tsx", status: "modified", additions: 2, deletions: 1, source: "edit", nodes: ["worker"] },
-  { path: "src/hooks/usePreview.ts", status: "added", additions: 24, deletions: 0, source: "write" , nodes: ["worker"] },
-  { path: "src/legacy.ts", status: "deleted", additions: 0, deletions: 18, nodes: ["worker"] },
-  { path: "docs/guide.md", oldPath: "docs/readme.md", status: "renamed", additions: 0, deletions: 0, nodes: ["planner"] },
-  { path: "src/styles/theme.css", status: "modified", additions: 6, deletions: 2, nodes: ["worker"] },
-  { path: "src/components/a-very-long-file-name-for-a-small-conversation-pane.tsx", status: "modified", additions: 1, deletions: 1, nodes: ["worker"] },
+  { path: "src/components/Button.tsx", status: "modified", additions: 2, deletions: 1, source: "edit", owners: [{ kind: "task", value: "worker" }] },
+  { path: "src/hooks/usePreview.ts", status: "added", additions: 24, deletions: 0, source: "write" , owners: [{ kind: "task", value: "worker" }] },
+  { path: "src/legacy.ts", status: "deleted", additions: 0, deletions: 18, owners: [{ kind: "task", value: "worker" }] },
+  { path: "docs/guide.md", oldPath: "docs/readme.md", status: "renamed", additions: 0, deletions: 0, owners: [{ kind: "planner" }] },
+  { path: "src/styles/theme.css", status: "modified", additions: 6, deletions: 2, owners: [{ kind: "task", value: "worker" }] },
+  { path: "src/components/a-very-long-file-name-for-a-small-conversation-pane.tsx", status: "modified", additions: 1, deletions: 1, owners: [{ kind: "task", value: "worker" }] },
 ];
 
 const referenceFiles: FileChangeItem[] = [
@@ -141,7 +142,7 @@ function Fixture() {
   const [empty, setEmpty] = useState(false);
   const [plannerItems, setPlannerItems] = useState(plannerCardItems);
   const [revision, setRevision] = useState(0);
-  const [selected, setSelected] = useState(mode === "node" || mode === "waiting" ? "worker" : mode === "merger" ? publicationMergerCardId : "");
+  const [selected, setSelected] = useState(mode === "node" || mode === "waiting" ? "worker" : mode === "merger" ? "merger:publication" : "");
   const [selectedMergerId, setSelectedMergerId] = useState(mode === "merger" ? "merger-execution" : "");
   const summary = fixtureFileChangeSummary(empty ? [] : (writeDebug ? [{ path: "src/components/WriteOnly.tsx", status: "added" as const, additions: 2, deletions: 0, source: "write" as const }] : shownFiles).map((file, index) => ({
     ...file, additions: file.additions + (index === 0 ? revision : 0),
@@ -164,16 +165,29 @@ function Fixture() {
     originalGoal: params.get("goal") ?? "Review the file changes in this conversation.", graph: { nodes: [{ id: "worker", task: "Implement the preview component." }], edges: [] },
     nodes: { worker: { canResume: false, status: mode === "waiting" ? "waiting" : running && livePhase !== "completed" ? "running" : "completed", revision: 1, head: null, instruction: "", error: null } },
     executions: mode === "planner" || mode === "merger" || mode === "waiting" ? [] : attempts,
-    mergers: mode === "merger" ? [{ ...execution, id: "merger-execution", node: "merger" }] : [],
+    mergers: mode === "merger" ? [{ ...execution, id: "merger-execution", node: "merger", mergerTarget: { kind: "publication" } }] : [],
     fileChangesOmitted: true,
     events: mode === "serial"
       ? [{ sequence: 1, timestamp: 1, type: "direct_opened" }, { sequence: revision + 2, timestamp: 2, type: "test_projection_changed" }]
       : [{ sequence: revision + 1, timestamp: 1, type: "test_projection_changed" }],
   };
+  if (mode === "merger") {
+    preview.workbench = { ...homeFixture().workbench, graphView: fixtureGraphView(preview.graph, {
+      publication: { producers: ["worker"], consumers: [], handoff: false },
+    }) };
+  }
+  // The phase alone cannot tell the main view whether a specific writer is
+  // still active. Supply the same live observation that a real poll returns.
+  if (params.has("phase") && (mode === "node" || mode === "merger")) {
+    Object.assign(preview, runFixture(preview.runId, preview.events.at(-1)!.sequence, {
+      active: running, live: running, workbench: preview.workbench,
+      activity: !running ? [] : mode === "merger" ? ["mergerRunning"] : ["executionRunning", "nodeRunning"],
+    }));
+  }
   // Both saved and streaming Planner card tests edit a draft during the toggle.
   const state = cardsMode && (!running || mode === "planner")
     ? { ...preview, ...runFixture(preview.runId, preview.events.at(-1)!.sequence,
-      mode === "serial" ? { direct: "none" } : running ? planningActivity : undefined) }
+      mode === "serial" ? { direct: "none" } : running ? planningActivity : { workbench: preview.workbench }) }
     : preview;
   (window as any).changesAudit = {
     settle: () => setRunning(false), empty: () => setEmpty(true),

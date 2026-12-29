@@ -2,8 +2,7 @@
 //! gap before dispatch; it never reserves a writer or authorizes a command.
 //! Keep Planner-only statuses (such as awaiting_integration) out of this view.
 use crate::capabilities::RunProjection;
-use crate::compiler::DependencyIndex;
-use crate::model::{DirectRecovery, DirectRecoveryAction, Execution, NodeState, RunPhase, Snapshot, TurnIntent};
+use crate::model::{DirectRecovery, DirectRecoveryAction, DirectStopTarget, Execution, NodePhase, NodeState, RunPhase, Snapshot, TurnIntent};
 use serde::Serialize;
 use std::collections::HashSet;
 use ts_rs::TS;
@@ -29,8 +28,14 @@ enum PublicationLabel {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkbenchView {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    graph_view: Option<super::graph::GraphView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, inline)]
     direct_recovery: Option<DirectRecovery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, inline)]
+    direct_stop: Option<DirectStopTarget>,
     // With no override the graph displays the ordinary public Run phase.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional, inline)]
@@ -47,6 +52,7 @@ pub(crate) struct WorkbenchView {
 impl WorkbenchView {
     pub(super) fn capture(
         state: &Snapshot, view: &RunProjection<'_>, cues: &NodeCues<'_>, recovery: Option<DirectRecovery>,
+        graph_view: Option<super::graph::GraphView>,
     ) -> Self {
         let phase = state.phase;
         let graph_override = if !phase.owns_publication()
@@ -58,13 +64,13 @@ impl WorkbenchView {
                 GraphOverride::Paused
             })
         } else if phase == RunPhase::NeedsAttention
-            && (view.capabilities.active || state.nodes.values().any(|node| node.status == "dirty"))
+            && (view.capabilities.active || state.nodes.values().any(|node| node.status == crate::model::NodePhase::Dirty))
         {
             Some(
                 if state
-                    .mergers
+                    .mode.compile_view().mergers
                     .iter()
-                    .any(|m| m.node == "merger" && m.status == "running")
+                    .any(|m| m.is_publication_merger() && m.status == "running")
                 {
                     GraphOverride::Merging
                 } else {
@@ -76,13 +82,13 @@ impl WorkbenchView {
         };
         let resuming_paused_work = state.nodes.iter().any(|(name, node)| {
             let status = cues.status(name, node);
-            status == "paused" || (state.paused && matches!(status, "waiting" | "dirty"))
+            status == NodePhase::Paused || (state.paused && status.ready())
         });
         let has_other_failures = state
             .nodes
             .values()
-            .any(|node| matches!(node.visible_status(false), "failed" | "blocked"));
-        let status = state.publication.as_ref().map(|p| p.status.as_str());
+            .any(|node| node.visible_phase(false).failed_or_blocked());
+        let status = state.mode.compile_view().publication.as_ref().map(|p| p.status.as_str());
         let publication = if phase == RunPhase::PublicationFailed || status == Some("failed") {
             Some(PublicationLabel::Failed)
         } else if phase == RunPhase::Merging
@@ -107,13 +113,15 @@ impl WorkbenchView {
             }
         }));
         Self {
+            graph_view,
             direct_recovery,
+            direct_stop: state.direct_stop_target(),
             graph_override,
             resuming_paused_work,
             has_other_failures,
             publication,
             source_followup: phase == RunPhase::Followup
-                && (state.is_direct() || !state.graph.nodes.iter().any(|n| n.isolated_workspace.is_some())),
+                && (state.is_direct() || !state.mode.compile_view().graph.nodes.iter().any(|n| n.isolated_workspace.is_some())),
             blocks_edits: phase.owns_publication(),
         }
     }
@@ -191,16 +199,16 @@ pub(super) struct NodeCues<'a> {
 
 impl<'a> NodeCues<'a> {
     pub(super) fn new(state: &'a Snapshot) -> Self {
-        let unready = if !state.is_direct() && !state.paused && state.nodes.values().any(|n| n.status == "dirty") {
-            state.unready_graph_inputs(&DependencyIndex::children(&state.graph))
+        let unready = if state.is_compile() && !state.paused && state.nodes.values().any(|n| n.status == crate::model::NodePhase::Dirty) {
+            state.unready_graph_inputs()
         } else {
             Default::default()
         };
         let composing = state
-            .mergers
+            .mode.compile_view().mergers
             .iter()
             .filter(|m| m.status == "running")
-            .filter_map(|m| m.node.strip_prefix("merge:"))
+            .filter_map(|m| m.merger_node())
             .collect();
         Self {
             state,
@@ -209,31 +217,27 @@ impl<'a> NodeCues<'a> {
         }
     }
 
-    pub(super) fn status<'n>(&self, name: &str, node: &'n NodeState) -> &'n str {
-        node.visible_status(self.composing.contains(name))
+    pub(super) fn status(&self, name: &str, node: &NodeState) -> NodePhase {
+        node.visible_phase(self.composing.contains(name))
     }
 
-    pub(super) fn pending(&self, name: &str, status: &str) -> Option<PendingWork> {
+    pub(super) fn pending(&self, name: &str, status: NodePhase) -> Option<PendingWork> {
         let state = self.state;
         if state.paused {
             return None;
         }
-        let direct = state.is_direct();
-        if direct
-            && matches!(state.phase, RunPhase::Running | RunPhase::Followup)
-            && matches!(status, "waiting" | "dirty")
-        {
-            return Some(PendingWork::Dispatch);
+        if state.is_direct() {
+            return state.direct_dispatch_pending().then_some(PendingWork::Dispatch);
         }
         let node = &state.nodes[name];
-        if status != "dirty"
+        if status != NodePhase::Dirty
             || !state.execution_admitted()
             || (node.pending_intent() != TurnIntent::Standalone && self.unready.contains(name))
         {
             return None;
         }
         Some(
-            if node.edit_execution_id.is_some() || !node.pending_messages.is_empty() {
+            if node.turn.edit_execution_id().is_some() || !node.pending_messages.is_empty() {
                 PendingWork::Dispatch
             } else {
                 PendingWork::Initial
@@ -241,10 +245,10 @@ impl<'a> NodeCues<'a> {
         )
     }
 
-    pub(super) fn intervention(&self, status: &str) -> Option<Intervention> {
+    pub(super) fn intervention(&self, status: NodePhase) -> Option<Intervention> {
         match status {
-            "running" => None,
-            "completed" | "failed" if !self.state.paused => Some(Intervention::Start),
+            NodePhase::Running => None,
+            NodePhase::Completed | NodePhase::Failed if !self.state.paused => Some(Intervention::Start),
             _ => Some(Intervention::Passive),
         }
     }
@@ -260,13 +264,16 @@ mod tests {
     #[test]
     fn working_cues_share_scheduler_inputs_and_preserve_the_public_phase() {
         let mut state = Snapshot {
+            mode: crate::model::CompileState {
+                graph: serde_json::from_value(json!({
+                    "nodes": [{"id":"a","task":"A"},{"id":"b","task":"B"},{"id":"c","task":"C"}],
+                    "edges": [{"from":"a","to":"b","feedback":false},{"from":"b","to":"c","feedback":false},
+                              {"from":"c","to":"a","feedback":true}]
+                })).unwrap(),
+                ..Default::default()
+            }.into(),
             run_id: "workbench".into(),
             lifecycle: RunState::fixture("needs_attention", true),
-            graph: serde_json::from_value(json!({
-                "nodes": [{"id":"a","task":"A"},{"id":"b","task":"B"},{"id":"c","task":"C"}],
-                "edges": [{"from":"a","to":"b","feedback":false},{"from":"b","to":"c","feedback":false},
-                          {"from":"c","to":"a","feedback":true}]
-            })).unwrap(),
             ..Default::default()
         };
         for (id, status) in [("a", "dirty"), ("b", "completed"), ("c", "dirty")] {
@@ -287,8 +294,7 @@ mod tests {
             assert!(view["nodes"]["c"].get("pendingWork").is_none());
         }
         let child = state.nodes.get_mut("c").unwrap();
-        child.source_direct_recovery = true;
-        child.edit_execution_id = Some("prior".into());
+        child.turn.edit("prior".into(), TurnIntent::Standalone);
         assert_eq!(
             snapshot_wire(&state, true).unwrap()["nodes"]["c"]["pendingWork"],
             "dispatch"
@@ -332,8 +338,9 @@ mod tests {
         }))
         .unwrap();
         state.executions.push(writer.clone());
-        state.mergers.push(Execution {
+        state.mode.compile_mut().mergers.push(Execution {
             id: "merge".into(),
+            merger_target: Some(crate::model::MergerTarget::Publication),
             ..writer
         });
         for (status, mode) in [
@@ -341,9 +348,9 @@ mod tests {
             ("failed", "continue"),
             ("running", "steer"),
         ] {
-            state.mergers[0].status = status.into();
+            state.mode.compile_mut().mergers[0].status = status.into();
             if status == "running" {
-                state.mergers[0].completed_at = None;
+                state.mode.compile_mut().mergers[0].completed_at = None;
             }
             for metadata in [true, false] {
                 let view = snapshot_wire(&state, metadata).unwrap();

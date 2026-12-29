@@ -36,7 +36,7 @@ pub(super) fn main_session<'a>(
         if state
             .nodes
             .get(&task.id)
-            .is_some_and(|node| node.edit_execution_id.is_some())
+            .is_some_and(|node| node.turn.edit_execution_id().is_some())
         {
             return Err("Invalid Direct session writer".into());
         }
@@ -65,7 +65,7 @@ impl MainSession<'_> {
             session
         } else {
             let Some(session) = find()? else { return Ok(None) };
-            let config = state.config.as_ref().ok_or("Missing Planner configuration")?;
+            let config = state.mode.compile_view().config.as_ref().ok_or("Missing Planner configuration")?;
             let repository = Path::new(&config.repository);
             validate_planner_cwd(&session.2, repository)?;
             session
@@ -148,13 +148,16 @@ mod tests {
         let root = temp.path().canonicalize().unwrap();
         let run = Uuid::new_v4().to_string();
         let state = Snapshot {
+            mode: crate::model::CompileState {
+                config: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "repository": root, "model": "test/model"
+                    }))
+                    .unwrap(),
+                ),
+                ..Default::default()
+            }.into(),
             run_id: run.clone(),
-            config: Some(
-                serde_json::from_value(serde_json::json!({
-                    "repository": root, "model": "test/model"
-                }))
-                .unwrap(),
-            ),
             ..Default::default()
         };
         let dir = root.join("planner-sessions").join(&run);
@@ -224,9 +227,9 @@ mod tests {
             planner
         );
         state.lifecycle = crate::model::RunState::direct_fixture("completed");
-        state.direct = Some(crate::model::DirectState { config: Default::default() });
+        state.mode = crate::model::RunData::Direct(crate::model::DirectState { config: Default::default() });
         state.original_goal = "go".into();
-        assert!(state.graph.nodes.is_empty() && state.config.is_none());
+        assert!(state.mode.compile_view().graph.nodes.is_empty() && state.mode.compile_view().config.is_none());
         assert!(main_session_file(&root, &state).unwrap().is_none());
         let session = uuid();
         let execution = |session: &str| {

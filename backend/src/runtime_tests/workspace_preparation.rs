@@ -127,7 +127,7 @@ fn approval_captures_planner_files_before_allocating_graph_workspaces() {
         fs::write(source.join("new.txt"), "created by planner").unwrap();
         fs::remove_file(source.join("deleted.txt")).unwrap();
         runtime.approve().unwrap();
-        assert_ne!(runtime.state.base, old_head);
+        assert_ne!(runtime.state.mode.compile_view().base, old_head);
         let mut job = runtime.jobs().unwrap().remove(0);
         assert_admitted_source(&mut runtime, &mut job);
         let node = Path::new(&job.execution.worktree);
@@ -206,7 +206,7 @@ fn moved_binding_blocks_scheduling_and_publication() {
     runtime
         .emit(EventKind::PublicationStarted {
             repository: source.to_string_lossy().into(),
-            heads: vec![runtime.state.base.clone()],
+            heads: vec![runtime.state.mode.compile_view().base.clone()],
         })
         .unwrap();
     runtime
@@ -247,7 +247,7 @@ fn plan_and_approve_do_not_materialize_a_plain_directory() {
     workspace::remove_shadow_repo(&source).unwrap();
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
     runtime.approve().unwrap();
-    assert_eq!(runtime.state.base, "");
+    assert_eq!(runtime.state.mode.compile_view().base, "");
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_none());
 }
 
@@ -287,7 +287,7 @@ fn serial_run_never_materializes_a_plain_directory() {
     let (_temp, source, mut runtime) = setup_direct(false);
     workspace::remove_shadow_repo(&source).unwrap();
     assert!(runtime.state.execution_admitted() && !runtime.state.approved());
-    assert_eq!(runtime.state.base, "");
+    assert_eq!(runtime.state.mode.compile_view().base, "");
     let job = runtime.jobs().unwrap().remove(0);
     assert_eq!(Path::new(&job.execution.worktree), source);
     assert_eq!(
@@ -309,6 +309,7 @@ fn fresh_workspace_path_uses_short_node_name_and_avoids_collisions() {
 
     // Existing execution path (including case-insensitive match) forces -2.
     runtime.state.executions.push(Execution {
+        merger_target: None,
         id: "exec-1".into(),
         node: "audit_backend".into(),
         revision: 1,
@@ -357,6 +358,7 @@ fn fresh_workspace_path_uses_short_node_name_and_avoids_collisions() {
         .unwrap()
         .to_string();
     runtime.state.executions.push(Execution {
+        merger_target: None,
         id: "exec-source".into(),
         node: repo_name.clone(),
         revision: 1,

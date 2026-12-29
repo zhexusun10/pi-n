@@ -4981,7 +4981,7 @@ test('refreshed catalog exposes reviewed API changes and does not resurrect reti
     ['google-vertex', 'gemini-flash-lite-latest'],
     // Retired while moving to the Pi 1.3.0 snapshot: OpenRouter dropped both the
     // free and the paid `*-sante` Ling variants, and the OpenCode Zen catalog
-    // shrank; the plain Ling models and `opencode-go/step-5-preview` remain.
+    // shrank.
     ['openrouter', 'inclusionai/ling-3.0-flash-sante'],
     ['opencode', 'step-5-preview-free'],
     // Retired while moving to the Pi 1.4.0 snapshot: Copilot dropped `gpt-5.4`

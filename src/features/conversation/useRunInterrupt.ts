@@ -1,3 +1,4 @@
+import { latestMergerFor } from "../../lib/graphNodeIdentity";
 import { useCallback } from "react";
 import { canDispatchFrom, captureDecision, currentObservation } from "../../lib/runCapabilities";
 import { directStopTarget, openingStop } from "../../services/runControls";
@@ -63,9 +64,11 @@ export function useRunInterrupt(state: Snapshot, workbench: Pick<ConversationWor
         const view = snapshots.getView();
         if (!canDispatchFrom(observed, view, foregroundGeneration.current) || !currentObservation(view, snapshots.latest(runId))) return;
         if (targetNode) {
-          const attempts = kind === "merger" ? view.mergers : view.executions;
-          const writer = attempts?.filter(item => item.node === targetNode).at(-1);
-          if (!executionId || writer?.id !== executionId || writer.status !== "running" || writer.completedAt != null) return;
+          if (!executionId) return;
+          const writer = kind === "merger"
+            ? latestMergerFor(view, executionId)
+            : view.executions.filter(item => item.node === targetNode).at(-1);
+          if (writer?.id !== executionId || writer.node !== targetNode || writer.status !== "running" || writer.completedAt != null) return;
           const fields = { runId, node: targetNode, executionId };
           stoppedSnapshot = kind === "merger" ? await conversation.control("stop_merger", fields)
             : await conversation.control("stop", fields);

@@ -33,6 +33,7 @@ fn declarations() -> impl Iterator<Item = String> {
         project_discovery::SkillItem::decl(),
         runtime::ManualNodeConfirmation::decl(),
         runtime::ManualNodeRequest::decl(),
+        runtime::ManualNodePreview::decl(),
         engine::ParkedAgentStatus::decl(),
         engine::BackgroundServiceStatus::decl(),
         engine::ResidentProcessStatus::decl(),

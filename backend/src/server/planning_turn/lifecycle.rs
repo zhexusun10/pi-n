@@ -250,7 +250,7 @@ pub(super) fn approve_committed(
     runtime: &mut Runtime,
     auto_approve: bool,
 ) -> ApiResult<()> {
-    if auto_approve && !runtime.state.approved() && !runtime.state.graph.nodes.is_empty() {
+    if auto_approve && !runtime.state.approved() && !runtime.state.mode.compile_view().graph.nodes.is_empty() {
         runtime.approve()?;
     }
     Ok(())
@@ -280,8 +280,8 @@ impl PendingDraft {
         }
         Some(Self {
             run_id: state.run_id.clone(),
-            repository: PathBuf::from(&state.config.as_ref()?.repository),
-            planning_id: state.planning_id.clone(),
+            repository: PathBuf::from(&state.mode.compile_view().config.as_ref()?.repository),
+            planning_id: state.mode.compile_view().planning_id.clone(),
             approval_sequence: view.approval_sequence?,
             approvable: view.capabilities.approve.allowed,
         })

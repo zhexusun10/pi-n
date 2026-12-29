@@ -133,7 +133,7 @@ fn tracked(
 ) -> Result<BTreeMap<String, FileChangeItem>, String> {
     let args = diff_args(staged, &["--raw", "--numstat", "--no-abbrev", "-z"], paths);
     let mut items =
-        git_diff::parse(&project_git(root, &args)?, "", "").ok_or("Invalid local Git diff")?;
+        git_diff::parse(&project_git(root, &args)?, None, "").ok_or("Invalid local Git diff")?;
     // Only filter the list. A targeted request must reject any additional
     // matches, even ones that wouldn't normally be displayed.
     if paths.is_empty() {
@@ -154,7 +154,7 @@ fn untracked(root: &Path, paths: &[&str]) -> Result<String, String> {
 fn untracked_item(path: &str) -> FileChangeItem {
     FileChangeItem {
         source: Some("untracked".into()),
-        ..super::path_change_item(path.to_owned(), None, "added", "", "")
+        ..super::path_change_item(path.to_owned(), None, "added", None, "")
     }
 }
 

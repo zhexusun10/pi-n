@@ -80,7 +80,7 @@ printf '%s\n' '{"type":"message_end","message":{"role":"assistant","content":[{"
     assert_eq!(snapshot.nodes["change"].status, "running");
     assert_eq!(snapshot.nodes["other"].status, "running");
     assert_eq!(snapshot.nodes["added"].status, "waiting");
-    let planning = snapshot.planning.as_ref().unwrap();
+    let planning = snapshot.mode.compile_view().planning.as_ref().unwrap();
     assert_eq!(
         PathBuf::from(planning.worktree.as_deref().unwrap())
             .canonicalize()

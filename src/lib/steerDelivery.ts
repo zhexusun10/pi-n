@@ -6,7 +6,7 @@ export { isExecutionSteer, requestKey };
 
 /** A new turn cannot also be a receipt, log cursor or occurrence of the old one. */
 const deliveryFields = ["plannerSteerId", "plannerAttemptId", "plannerSteerStatus", "plannerSteerError", "steerRequestId",
-  "executionId", "userTurnOffset", "piMessageTimestamp", "plannerSource", "delivery", "pendingExecution", "pendingSequence"] as const;
+  "executionId", "mergerPredecessorId", "userTurnOffset", "piMessageTimestamp", "plannerSource", "delivery", "pendingExecution", "pendingSequence"] as const;
 
 export function withoutSteerIdentity(message: ChatMessage): ChatMessage {
   if (!deliveryFields.some(key => key in message)) return message;

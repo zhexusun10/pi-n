@@ -17,8 +17,8 @@ impl Runtime {
         target: &str,
         senders: &BTreeSet<String>,
     ) -> Vec<EventKind> {
-        let scope = downstream(&self.state.graph, target);
-        let dag = self.state.planner_workspaces();
+        let scope = self.state.compiled_graph().downstream(target);
+        let dag = self.state.is_compile();
         scope
             .iter()
             .filter(|name| name.as_str() != target)
@@ -28,8 +28,7 @@ impl Runtime {
                 // own pending verdict request unless that repair invalidates
                 // the target it reviewed as well.
                 if let Some(notice) = self.state.nodes[&node]
-                    .feedback_continuation
-                    .as_ref()
+                    .turn.feedback_continuation()
                     .filter(|notice| {
                         dag && notice.sender
                             && !notice.dispatched
@@ -91,7 +90,7 @@ impl Runtime {
     ) -> Result<(), String> {
         let mut events = Vec::new();
         for node in ready {
-            let Some(mut continuation) = self.state.nodes[&node.id].feedback_continuation.clone()
+            let Some(mut continuation) = self.state.nodes[&node.id].turn.feedback_continuation().cloned()
             else {
                 continue;
             };

@@ -1,6 +1,8 @@
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
+import { fixtureGraphView } from "./graph-view";
+import { homeFixture } from "./run-snapshot";
 import { workbenchDefaults } from "./workbench";
 import { TaskNode } from "../../src/components/graph/TaskNode";
 import { SmoothWorkflowEdge } from "../../src/components/graph/WorkflowEdge";
@@ -25,8 +27,14 @@ function Fixture() {
   const [selectedMergerId, setSelectedMergerId] = useState("");
   const { nodes, edges } = useGraphElements(snapshot, selected, noNewElements, selectedMergerId);
   (window as any).graphFixture = {
-    update: (patch: Partial<LocalSnapshot>, isPlanning = planning) => {
-      setSnapshot(previous => ({ ...previous, ...patch }));
+    update: (patch: Partial<LocalSnapshot> & { publicationView?: ReturnType<typeof fixtureGraphView>["publication"] }, isPlanning = planning) => {
+      setSnapshot(previous => {
+        const { publicationView, ...fields } = patch;
+        const next = { ...previous, ...fields };
+        const publication = publicationView ?? (next.mergers?.length ? previous.workbench?.graphView?.publication : undefined);
+        return { ...next, workbench: { ...homeFixture().workbench, ...next.workbench,
+          graphView: patch.workbench?.graphView ?? fixtureGraphView(next.graph, { layers: next.plan?.executionBatches, publication }) } };
+      });
       setPlanning(isPlanning);
     },
   };

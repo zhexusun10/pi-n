@@ -490,6 +490,11 @@ static COMMANDS: &[Command] = &[
         let target = EditTarget::Unstarted { node: input.node };
         r.mutate(|command, _| command.edit(edit, target))
     }),
+    json("preview_manual_node", ExplicitRun, READ, Input::PreviewNode, Shape::ManualNodePreview, |r| {
+        value(RunCommand::new(r.service, None).preview_manual_node(
+            r.arg("runId")?, r.arg("eventCursor")?, r.arg("request")?,
+        )?)
+    }),
     json("add_manual_node", ExplicitRun, MUTATE, Input::AddNode, Shape::Snapshot, |r| {
         let run = r.arg("runId")?;
         let request = r.arg("request")?;
@@ -773,7 +778,6 @@ static COMMANDS: &[Command] = &[
         value(crate::native::host_preflight())
     }),
     json("result_descriptor", Run, READ, Input::RunTarget, Shape::ResultDescriptor, |r| {
-        // Descriptor availability is determined solely by the Run's publication state.
         value(
             r.service
                 .runtime

@@ -33,7 +33,7 @@ fn node_workers_respect_per_run_limit_and_keep_scheduling_as_slots_open() {
         (100, 40),
     ] {
         let (_temp, _source, mut runtime) = setup(true, graph.clone());
-        let mut config = runtime.state.config.clone().unwrap();
+        let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
         config.max_parallel = max_parallel;
         runtime.edit_draft_graph(graph.clone(), config).unwrap();
         runtime.approve().unwrap();
@@ -44,7 +44,7 @@ fn node_workers_respect_per_run_limit_and_keep_scheduling_as_slots_open() {
         runtime
             .finish(
                 &first.execution,
-                Ok((runtime.state.base.clone(), "completed".into())),
+                Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
             )
             .unwrap();
         assert_eq!(
@@ -141,7 +141,7 @@ fn pending_feedback_blocks_review_consumers_but_not_independent_work() {
         .collect(),
     };
     let (_temp, _source, mut runtime) = setup(true, graph.clone());
-    let mut config = runtime.state.config.clone().unwrap();
+    let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
     config.max_parallel = 4;
     runtime.edit_draft_graph(graph, config).unwrap();
     runtime.approve().unwrap();
@@ -153,7 +153,7 @@ fn pending_feedback_blocks_review_consumers_but_not_independent_work() {
     runtime
         .finish(
             &owner.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
         )
         .unwrap();
     let next = runtime.jobs().unwrap();
@@ -164,7 +164,7 @@ fn pending_feedback_blocks_review_consumers_but_not_independent_work() {
     runtime
         .finish(
             &review.execution,
-            Ok((runtime.state.base.clone(), "<FEEDBACK>".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "<FEEDBACK>".into())),
         )
         .unwrap();
     assert!(runtime.feedback_source_busy("review"));
@@ -175,7 +175,7 @@ fn pending_feedback_blocks_review_consumers_but_not_independent_work() {
     runtime
         .finish(
             &other.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
         )
         .unwrap();
     let jobs = runtime
@@ -229,7 +229,7 @@ fn resolved_feedback_allows_ready_descendants_while_sibling_runs() {
         .collect(),
     };
     let (_temp, _source, mut runtime) = setup(true, graph.clone());
-    let mut config = runtime.state.config.clone().unwrap();
+    let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
     config.max_parallel = 0;
     config.max_feedback = 3;
     runtime.edit_draft_graph(graph, config).unwrap();
@@ -246,7 +246,7 @@ fn resolved_feedback_allows_ready_descendants_while_sibling_runs() {
         runtime
             .finish(
                 &jobs[0].execution,
-                Ok((runtime.state.base.clone(), output.into())),
+                Ok((runtime.state.mode.compile_view().base.clone(), output.into())),
             )
             .unwrap();
     }
@@ -257,7 +257,7 @@ fn resolved_feedback_allows_ready_descendants_while_sibling_runs() {
             .collect::<Vec<_>>(),
         vec!["10", "13"]
     );
-    assert!(runtime.state.feedback.pending.is_empty());
+    assert!(runtime.state.mode.compile_view().feedback.pending.is_empty());
     for from in ["06", "09"] {
         assert!(runtime.state.events.iter().any(|event| matches!(
             &event.kind, EventKind::Feedback { from: source, accepted: true, .. } if source == from
@@ -267,15 +267,15 @@ fn resolved_feedback_allows_ready_descendants_while_sibling_runs() {
     runtime
         .finish(
             &evaluation.execution,
-            Ok((runtime.state.base.clone(), "evaluated".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "evaluated".into())),
         )
         .unwrap();
     // Replay the durable projection, without restarting/recovering live workers.
     runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
     assert_eq!(runtime.state.nodes["13"].status, "running");
-    assert!(runtime.state.feedback.pending.is_empty());
+    assert!(runtime.state.mode.compile_view().feedback.pending.is_empty());
     assert!(
-        runtime.state.feedback.counts.is_empty(),
+        runtime.state.mode.compile_view().feedback.counts.is_empty(),
         "acceptance does not exhaust the feedback budget"
     );
     let consumers = runtime.jobs().unwrap();
@@ -330,7 +330,7 @@ fn queued_feedback_keeps_scope_blocked_until_related_workers_drain() {
             .collect(),
         };
         let (_temp, _source, mut runtime) = setup(true, graph.clone());
-        let mut config = runtime.state.config.clone().unwrap();
+        let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
         config.max_parallel = 4;
         runtime.edit_draft_graph(graph, config).unwrap();
         runtime.approve().unwrap();
@@ -342,7 +342,7 @@ fn queued_feedback_keeps_scope_blocked_until_related_workers_drain() {
         runtime
             .finish(
                 &owner.execution,
-                Ok((runtime.state.base.clone(), "completed".into())),
+                Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
             )
             .unwrap();
         let jobs = runtime.jobs().unwrap();
@@ -359,7 +359,7 @@ fn queued_feedback_keeps_scope_blocked_until_related_workers_drain() {
         runtime
             .finish(
                 &fast.execution,
-                Ok((runtime.state.base.clone(), "completed".into())),
+                Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
             )
             .unwrap();
         let review = jobs
@@ -369,7 +369,7 @@ fn queued_feedback_keeps_scope_blocked_until_related_workers_drain() {
         runtime
             .finish(
                 &review.execution,
-                Ok((runtime.state.base.clone(), verdict.into())),
+                Ok((runtime.state.mode.compile_view().base.clone(), verdict.into())),
             )
             .unwrap();
         let other = roots
@@ -379,13 +379,13 @@ fn queued_feedback_keeps_scope_blocked_until_related_workers_drain() {
         runtime
             .finish(
                 &other.execution,
-                Ok((runtime.state.base.clone(), "completed".into())),
+                Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
             )
             .unwrap();
         runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
         assert_eq!(runtime.state.nodes["review"].status, "completed");
         assert_eq!(runtime.state.nodes["slow"].status, "running");
-        assert_eq!(runtime.state.feedback.pending.len(), 1);
+        assert_eq!(runtime.state.mode.compile_view().feedback.pending.len(), 1);
         let independent = runtime.jobs().unwrap();
         let dispatched = independent
             .iter()
@@ -396,7 +396,7 @@ fn queued_feedback_keeps_scope_blocked_until_related_workers_drain() {
             // than stalling ready descendants behind unrelated running siblings.
             assert_eq!(dispatched, vec!["after_other", "after_fast", "consumer"]);
             assert!(
-                runtime.state.feedback.pending.is_empty(),
+                runtime.state.mode.compile_view().feedback.pending.is_empty(),
                 "<ACCEPT> must resolve immediately without waiting for unrelated siblings"
             );
             assert_eq!(runtime.state.nodes["slow"].status, "running");
@@ -405,7 +405,7 @@ fn queued_feedback_keeps_scope_blocked_until_related_workers_drain() {
             assert_eq!(runtime.state.nodes["after_fast"].status, "waiting");
             assert_eq!(runtime.state.nodes["consumer"].status, "waiting");
             assert_eq!(
-                runtime.state.feedback.pending.len(),
+                runtime.state.mode.compile_view().feedback.pending.len(),
                 1,
                 "{verdict} must still wait for the related worker"
             );
@@ -452,7 +452,7 @@ fn rerun_verdict_waits_for_affected_worker_without_blocking_the_reviewer() {
     }
     let related = runtime.jobs().unwrap().remove(0);
     assert_eq!(related.execution.node, "after_related");
-    assert!(runtime.state.feedback.pending.is_empty());
+    assert!(runtime.state.mode.compile_view().feedback.pending.is_empty());
     runtime
         .intervene("review", "review the owner again")
         .unwrap();
@@ -461,7 +461,7 @@ fn rerun_verdict_waits_for_affected_worker_without_blocking_the_reviewer() {
     assert_eq!(review.execution.node, "review");
     assert!(review.feedback_source);
     runtime.finish_test_turn(&review, "fix\n<FEEDBACK>");
-    assert_eq!(runtime.state.feedback.pending.len(), 1);
+    assert_eq!(runtime.state.mode.compile_view().feedback.pending.len(), 1);
     assert!(runtime.jobs().unwrap().is_empty());
     runtime
         .finish(
@@ -470,8 +470,8 @@ fn rerun_verdict_waits_for_affected_worker_without_blocking_the_reviewer() {
         )
         .unwrap();
     runtime.drain_feedback().unwrap();
-    assert!(runtime.state.feedback.pending.is_empty());
-    assert_eq!(runtime.state.feedback.counts["review->owner"], 1);
+    assert!(runtime.state.mode.compile_view().feedback.pending.is_empty());
+    assert_eq!(runtime.state.mode.compile_view().feedback.counts["review->owner"], 1);
 }
 
 #[test]
@@ -492,7 +492,7 @@ fn feedback_budgets_isolate_literal_arrow_node_ids() {
         runtime.emit(EventKind::Feedback { from: from.into(), to: to.into(), accepted: false }).unwrap();
     }
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert_eq!(replay.feedback.counts.values().copied().collect::<Vec<_>>(), vec![1, 1]);
+    assert_eq!(replay.mode.compile_view().feedback.counts.values().copied().collect::<Vec<_>>(), vec![1, 1]);
 }
 
 #[test]
@@ -521,7 +521,7 @@ fn accepted_verdict_resolves_and_dispatches_descendants_while_unrelated_sibling_
         .collect(),
     };
     let (_temp, _source, mut runtime) = setup(true, graph.clone());
-    let mut config = runtime.state.config.clone().unwrap();
+    let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
     config.max_parallel = 4;
     runtime.edit_draft_graph(graph, config).unwrap();
     runtime.approve().unwrap();
@@ -529,7 +529,7 @@ fn accepted_verdict_resolves_and_dispatches_descendants_while_unrelated_sibling_
     runtime
         .finish(
             &owner.execution,
-            Ok((runtime.state.base.clone(), "owner done".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "owner done".into())),
         )
         .unwrap();
     let branch = runtime.jobs().unwrap();
@@ -541,13 +541,13 @@ fn accepted_verdict_resolves_and_dispatches_descendants_while_unrelated_sibling_
     runtime
         .finish(
             &review.execution,
-            Ok((runtime.state.base.clone(), "<ACCEPT>".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "<ACCEPT>".into())),
         )
         .unwrap();
     // Sibling is still running, but the acceptance invalidates nothing and must
     // resolve immediately so `after_review` can dispatch without waiting.
     let next = runtime.jobs().unwrap();
-    assert!(runtime.state.feedback.pending.is_empty());
+    assert!(runtime.state.mode.compile_view().feedback.pending.is_empty());
     assert_eq!(runtime.state.nodes["sibling"].status, "running");
     assert_eq!(
         next.iter()

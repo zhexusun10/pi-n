@@ -329,7 +329,7 @@ pub(super) fn planning_snapshot(Request { body, service, .. }: Request<'_>) -> A
     let repository: String = argument(&body, "repository")?;
     let (in_memory, root) = {
         let runtime = service.runtime.lock()?;
-        if runtime.state.planning_id.as_ref() == Some(&id) {
+        if runtime.state.mode.compile_view().planning_id.as_ref() == Some(&id) {
             (
                 Some(snapshot_metadata(&runtime.state).map_err(ApiError::internal)?),
                 runtime.root.clone(),
@@ -347,7 +347,7 @@ pub(super) fn planning_snapshot(Request { body, service, .. }: Request<'_>) -> A
                 .map_err(ApiError::internal)?
                 .ok_or_else(|| ApiError::missing("Planning run not found"))?;
             let run = reader.load(&run_id).map_err(ApiError::internal)?;
-            if run.planning_id.as_ref() != Some(&id) {
+            if run.mode.compile_view().planning_id.as_ref() != Some(&id) {
                 return Err(ApiError::missing("Planning run not found"));
             }
             snapshot_metadata(&run).map_err(ApiError::internal)?

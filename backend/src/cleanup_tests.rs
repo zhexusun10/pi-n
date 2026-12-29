@@ -226,6 +226,7 @@ fn workspace_cleanup_refuses_active_mergers_and_result_processes() {
         } else {
             let mut merger = execution(&runtime, &Uuid::new_v4().to_string());
             merger.node = "merge:task".into();
+            merger.merger_target = Some(crate::model::MergerTarget::Node("task".into()));
             merger.worktree = workspace.to_string_lossy().into_owned();
             runtime
                 .emit(EventKind::MergerStarted { execution: merger })
@@ -265,6 +266,7 @@ fn graph() -> Graph {
 
 fn execution(runtime: &Runtime, id: &str) -> Execution {
     Execution {
+        merger_target: None,
         id: id.into(),
         node: "task".into(),
         revision: 1,
@@ -341,7 +343,11 @@ fn deletion_removes_sessions_mergers_planning_and_planner_sessions_only_for_its_
     failed_execution(&mut runtime, &node);
     runtime
         .emit(EventKind::MergerStarted {
-            execution: execution(&runtime, &merger),
+            execution: Execution {
+                merger_target: Some(crate::model::MergerTarget::Publication),
+                node: "merger".into(),
+                ..execution(&runtime, &merger)
+            },
         })
         .unwrap();
     runtime
@@ -426,7 +432,7 @@ fn published_command_checkout_reopens_only_a_released_slot_for_its_last_writer()
     runtime.state.executions.push(writer.clone());
     runtime.state.phase = RunPhase::Completed;
     assert!(runtime.command_checkout(&writer, &source).is_err());
-    runtime.state.published.heads.push(head);
+    runtime.state.mode.compile_mut().published.heads.push(head);
     let reopen = runtime.command_checkout(&writer, &source).unwrap().unwrap();
     fs::write(source.join("user.txt"), "changed since publication").unwrap();
     reopen().unwrap();
@@ -449,7 +455,7 @@ fn completed_git_graphs_release_the_shadow_while_conversations_still_exist() {
     crate::workspace::git(&source, &["add", "-A"]).unwrap();
     crate::workspace::git(&source, &["commit", "-q", "-m", "base"]).unwrap();
     let source_head = crate::workspace::snapshot_repository(&source).unwrap();
-    let config = runtime.state.config.clone().unwrap();
+    let config = runtime.state.mode.compile_view().config.clone().unwrap();
     let mut ids = Vec::new();
     for _ in 0..2 {
         if !ids.is_empty() {
@@ -460,7 +466,7 @@ fn completed_git_graphs_release_the_shadow_while_conversations_still_exist() {
         runtime
             .emit(EventKind::PublicationStarted {
                 repository: source.to_string_lossy().into(),
-                heads: vec![runtime.state.base.clone()],
+                heads: vec![runtime.state.mode.compile_view().base.clone()],
             })
             .unwrap();
         runtime
@@ -507,7 +513,7 @@ fn shared_node_sessions_survive_until_their_last_run_is_deleted() {
     let log = session.join(BASH_LOG);
     fs::write(&log, "shared output").unwrap();
     runtime
-        .create(graph(), runtime.state.config.clone().unwrap())
+        .create(graph(), runtime.state.mode.compile_view().config.clone().unwrap())
         .unwrap();
     let second = runtime.state.run_id.clone();
     failed_execution(&mut runtime, &node);
@@ -730,7 +736,7 @@ fn missing_source_prefers_recorded_physical_parent_over_a_dangling_alias_parent(
     fs::create_dir(&alias_parent).unwrap();
     let alias = alias_parent.join("source-alias");
     crate::path_safety::directory_link(&source, &alias);
-    runtime.state.config.as_mut().unwrap().repository = alias.to_string_lossy().into_owned();
+    runtime.state.mode.compile_mut().config.as_mut().unwrap().repository = alias.to_string_lossy().into_owned();
     let id = runtime.state.run_id.clone();
     let actual = temp.path().join(".pi-n-worktrees").join(&id);
     let decoy = alias_parent.join(".pi-n-worktrees").join(&id);
@@ -938,7 +944,7 @@ fn workspace_batch_deletion_is_atomic_and_cascades_database_and_owned_files() {
     for index in 0..2 {
         if index > 0 {
             runtime
-                .create(graph(), runtime.state.config.clone().unwrap())
+                .create(graph(), runtime.state.mode.compile_view().config.clone().unwrap())
                 .unwrap();
         }
         let id = runtime.state.run_id.clone();
@@ -1020,7 +1026,7 @@ fn workspace_batch_rejects_active_conversations_before_deleting_any_history() {
     let (_temp, _source, mut runtime) = setup();
     let first = runtime.state.run_id.clone();
     runtime
-        .create(graph(), runtime.state.config.clone().unwrap())
+        .create(graph(), runtime.state.mode.compile_view().config.clone().unwrap())
         .unwrap();
     let second = runtime.state.run_id.clone();
     runtime.state.phase = "launching_result".into();
@@ -1197,7 +1203,7 @@ fn workspace_adopted_as_source_is_not_erased_even_after_all_history_is_cleared()
     let adopted = workspace.join("adopted-project");
     directory(&adopted);
     crate::workspace::git(&adopted, &["init", "-q"]).unwrap();
-    let mut config = runtime.state.config.clone().unwrap();
+    let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
     config.repository = adopted.to_string_lossy().into_owned();
     runtime.create(graph(), config).unwrap();
     runtime.clear_history().unwrap();
@@ -1230,7 +1236,7 @@ fn intermediate_publication_retires_idle_slots_for_4_to_1_and_keeps_hot_slots_fo
             })
             .collect(),
     };
-    let mut config = runtime.state.config.clone().unwrap();
+    let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
     config.isolated_workspaces_enabled = true;
     config.max_parallel = 4;
     runtime.create(fan_in_graph, config).unwrap();
@@ -1323,7 +1329,7 @@ fn intermediate_publication_retires_idle_slots_for_4_to_1_and_keeps_hot_slots_fo
             feedback: false,
         });
     }
-    let mut config2 = runtime2.state.config.clone().unwrap();
+    let mut config2 = runtime2.state.mode.compile_view().config.clone().unwrap();
     config2.isolated_workspaces_enabled = true;
     config2.max_parallel = 4;
     runtime2
@@ -1498,7 +1504,7 @@ fn prune_shadow_unreachable_with_views_reclaims_completed_run_views_while_keepin
 
     // Mark the current Run completed referencing `completed_head`.
     runtime.state.phase = "completed".into();
-    runtime.state.base = completed_head.clone();
+    runtime.state.mode.compile_mut().base = completed_head.clone();
     runtime
         .emit(EventKind::PublicationCompleted {
             head: completed_head.clone(),
@@ -1562,7 +1568,7 @@ fn periodic_gc_and_run_deletion_prune_completed_run_agent_views_while_keeping_ac
     // Completed Run references `completed_head`; active Run references `active_head`.
     let root = runtime.root.clone();
     runtime.state.phase = "completed".into();
-    runtime.state.base = completed_head.clone();
+    runtime.state.mode.compile_mut().base = completed_head.clone();
     runtime
         .emit(EventKind::PublicationCompleted {
             head: completed_head.clone(),
@@ -1708,7 +1714,7 @@ fn intermediate_publication_retires_installed_publication_dirs_and_keeps_incompl
             feedback: false,
         }],
     };
-    let mut config = runtime.state.config.clone().unwrap();
+    let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
     config.isolated_workspaces_enabled = true;
     runtime.create(fan_in, config).unwrap();
     runtime.set_route("graph").unwrap();
@@ -1745,7 +1751,8 @@ fn intermediate_publication_retires_installed_publication_dirs_and_keeps_incompl
     let failed_pub = run_root.join("publication-files-bbbbbbbbbbbbbbbb");
     directory(&failed_pub);
     let mut merger = execution(&runtime, &Uuid::new_v4().to_string());
-    merger.node = "merge:publication".into();
+    merger.node = "merger".into();
+    merger.merger_target = Some(crate::model::MergerTarget::Publication);
     merger.worktree = failed_pub.to_string_lossy().into_owned();
     let merger_id = merger.id.clone();
     runtime
@@ -1839,7 +1846,7 @@ fn manual_graph_revision_shrinks_excess_idle_slots() {
             })
             .collect(),
     };
-    let mut config = runtime.state.config.clone().unwrap();
+    let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
     config.isolated_workspaces_enabled = true;
     config.max_parallel = 4;
     runtime.create(initial, config).unwrap();
@@ -2137,7 +2144,7 @@ fn completed_run_prunes_stale_environment_snapshots_while_keeping_published_resu
         .unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
-    let mut newer_descriptor = runtime.state.published.result.clone().unwrap();
+    let mut newer_descriptor = runtime.state.mode.compile_view().published.result.clone().unwrap();
     let input = runtime
         .state
         .executions

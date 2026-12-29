@@ -94,8 +94,7 @@ impl SearchIndex {
         self.clock
     }
 
-    /// Sync SQLite `PRAGMA data_version` once per search. When unchanged,
-    /// settled runs and execution logs require zero SQL queries.
+    /// Sync SQLite `PRAGMA data_version` once per search.
     fn sync_db_version(&mut self) -> Result<bool, String> {
         let version: i64 = self
             .connection
@@ -875,7 +874,7 @@ fn load_run_search_data(
             execution_id: None, timestamp: Some(timestamp),
         })
     }).peekable();
-    let mergers: HashSet<_> = state.mergers.iter().map(|e| e.id.as_str()).collect();
+    let mergers: HashSet<_> = state.mode.compile_view().mergers.iter().map(|e| e.id.as_str()).collect();
     let visible = execution_branch.visible_inputs(&state, &superseded);
     for cand in candidates {
         while let Some((_, prompt)) = prompts.next_if(|(seq, _)| *seq <= cand.sequence) {
@@ -919,7 +918,7 @@ fn load_run_search_data(
     user_messages.extend(prompts.map(|(_, prompt)| prompt));
 
     for (exec, merger) in state.executions.iter().map(|e| (e, false))
-        .chain(state.mergers.iter().map(|e| (e, true)))
+        .chain(state.mode.compile_view().mergers.iter().map(|e| (e, true)))
     {
         let end_offset = execution_branch.extent(&superseded, &exec.id).limit();
         if end_offset == Some(0) {
@@ -1180,8 +1179,6 @@ impl AssistantTextExtractor {
             return;
         }
 
-        // Fast pre-filter: skip tool calls, tool results, thinking deltas,
-        // compaction, turn_end, agent_end, and lifecycle frames without JSON parsing.
         let maybe_relevant = trimmed.contains("\"message_end\"")
             || trimmed.contains("\"message_start\"")
             || trimmed.contains("\"text_delta\"")
@@ -1318,13 +1315,10 @@ fn find_case_insensitive_range(
     if needle_lower.is_empty() || haystack.is_empty() {
         return None;
     }
-    // Fast path 1: pure caseless queries (e.g. Chinese/CJK, digits, symbols)
-    // match directly with SIMD str::find and zero allocations.
     if query_is_caseless {
         let start = haystack.find(needle_lower)?;
         return Some((start, start + needle_lower.len()));
     }
-    // Fast path 2: pure ASCII queries scan UTF-8 bytes directly with zero allocations.
     if needle_lower.is_ascii() {
         // Keep the allocation-free path bounded. A long repeated prefix with
         // a mismatch at the end otherwise compares N * query_length bytes.

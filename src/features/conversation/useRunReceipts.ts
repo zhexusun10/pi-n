@@ -3,7 +3,8 @@ import type { RunForeground } from "../../hooks/useRunForeground";
 import { localizeError, t } from "../../i18n";
 import type { ConversationPort } from "../../services/conversationCommands";
 import type { Snapshot } from "../../types";
-import { canDispatchFrom, captureDecision, currentObservation, runCapabilities } from "../../lib/runCapabilities";
+import { canDispatchFrom, captureDecision, currentObservation } from "../../lib/runCapabilities";
+import { canResumeAfterIntervention } from "./domain/nodeRecovery";
 import { recoveryTarget, type RecoveryTarget } from "../../services/snapshotOrdering";
 import { createRunPublication, reconcileMissingReceipt, type RunContext } from "./application/runPublication";
 
@@ -30,16 +31,12 @@ export function useRunReceipts(
   const [pendingResume, setPendingResume] = useState<Retry | null>(null);
   const claimed = useRef<Retry | null>(null);
 
-  // Failed write-back also sets paused. Its Merger can run independently;
-  // only an explicit retry_publication may release that barrier.
-  const canAutoResume = (snapshot: Snapshot) =>
-    snapshot.paused && runCapabilities(snapshot)?.resume.allowed === true &&
-      (snapshot.planType !== "serial" || snapshot.workbench?.directRecovery?.action === "resume");
   const stillPaused = ({ decision, connection }: Pick<Retry, "decision" | "connection">) => {
     const view = snapshots.getView();
+    const latest = snapshots.latest(decision.runId);
     return !connection.aborted && runNavigation.pendingId === null && !snapshots.isDeleted(decision.runId) &&
       !snapshots.status(decision.runId).suspended && canDispatchFrom(decision, view, foregroundGeneration.current) &&
-      currentObservation(view, snapshots.latest(decision.runId)) && canAutoResume(view);
+      currentObservation(view, latest) && canResumeAfterIntervention(view) && !!latest && canResumeAfterIntervention(latest);
   };
   // The message may be accepted after a new Pause. Its receipt cannot
   // authorize releasing a barrier that the sender did not see.
@@ -49,7 +46,7 @@ export function useRunReceipts(
         !receipt.eventCursor || recoverySequence > receipt.eventCursor) return receipt;
     const decision = captureDecision(receipt, generation);
     const connection = snapshots.connection;
-    if (!decision || !canAutoResume(receipt) || !stillPaused({ decision, connection })) return receipt;
+    if (!decision || !canResumeAfterIntervention(receipt) || !stillPaused({ decision, connection })) return receipt;
     const since = snapshots.capture();
     try {
       const resumed = await conversation.control("resume_after_intervention", { runId, recoverySequence });
@@ -88,7 +85,7 @@ export function useRunReceipts(
       claimed.current = pendingResume;
       return run(async () => {
         const view = snapshots.getView();
-        await resume(view, pendingResume.decision.generation, recoveryTarget(view), canAutoResume(view));
+        await resume(view, pendingResume.decision.generation, recoveryTarget(view), canResumeAfterIntervention(view));
       });
     }
     : null;

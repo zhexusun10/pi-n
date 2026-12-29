@@ -7,7 +7,6 @@ import type { WireSnapshot } from "../types";
 import type { RunSnapshotStore } from "../services/runSnapshotStore";
 import { isTauriDesktop } from "../services/desktopPlatform";
 import { runCompletionEvidence, sameCompletion, type RunCompletionEvidence } from "../services/runCompletion";
-import { workspaceKey } from "../services/workspaceConversations";
 import { useCompletionNotificationSound } from "../services/displayPreferences";
 import {
   canSendBrowserNotification, resolveFinalAgentOutput, sendCompletionNotification,
@@ -15,17 +14,16 @@ import {
 
 interface NotificationOptions {
   store: RunSnapshotStore;
-  activeWorkspaceKey: string;
   completionNotifications: boolean;
   onOpenNotificationRun: (runId: string) => void;
 }
 
 export function useRunCompletionNotifications({
-  store, activeWorkspaceKey, completionNotifications, onOpenNotificationRun,
+  store, completionNotifications, onOpenNotificationRun,
 }: NotificationOptions) {
   const sound = useCompletionNotificationSound();
-  const preferences = useRef({ sound, activeWorkspaceKey, completionNotifications, onOpenNotificationRun });
-  preferences.current = { sound, activeWorkspaceKey, completionNotifications, onOpenNotificationRun };
+  const preferences = useRef({ sound, completionNotifications, onOpenNotificationRun });
+  preferences.current = { sound, completionNotifications, onOpenNotificationRun };
   useEffect(() => {
     if (!completionNotifications) return;
     const pending = new Map<string, { notice: RunCompletionEvidence; controller: AbortController }>();
@@ -34,14 +32,10 @@ export function useRunCompletionNotifications({
       pending.delete(id);
       request?.controller.abort();
     };
-    // Read the current view again after loading the reply. Workspace selection
-    // only decides foreground delivery when no conversation is open.
-    const foregroundReason = (runId: string, repository?: string) => {
-      const viewedRunId = store.getView().runId;
-      if (viewedRunId) return viewedRunId !== runId ? "otherConversation" : undefined;
-      const owner = workspaceKey(repository ?? "");
-      return owner && owner !== preferences.current.activeWorkspaceKey ? "otherWorkspace" : undefined;
-    };
+    // Home displays no reply, even in the same workspace. Recheck the view
+    // after loading the preview in case the user opened the conversation.
+    const foregroundReason = (runId: string) =>
+      store.getView().runId !== runId ? "otherConversation" : undefined;
     // Suspending the viewed Run may not change any indicators: its unread
     // flag can already be clear. Do not cancel on ordinary navigation.
     const unsubscribeView = store.subscribeView(() => {
@@ -88,7 +82,7 @@ export function useRunCompletionNotifications({
             if (!current() || !matches(latest)) return;
             const status = latest.turnOutcome?.status === "awaiting_approval" ? t("方案已生成，等待确认。") : t("对话已完成");
             await sendCompletionNotification({ reply, status, runId, sound: preferences.current.sound,
-              foregroundReason: foregroundReason(runId, latest.config?.repository),
+              foregroundReason: foregroundReason(runId),
               onClick: id => { if (id) preferences.current.onOpenNotificationRun(id); } });
           } catch (error) {
             if (current()) console.warn("Failed to deliver completion notification:", runId, error);

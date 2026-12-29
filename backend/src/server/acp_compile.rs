@@ -216,7 +216,7 @@ fn bind_turn(
     if let Some(id) = &selected {
         if *id != runtime.state.run_id
             || runtime.state.plan_type() != Some("graph")
-            || !runtime.state.config.as_ref().is_some_and(|current| {
+            || !runtime.state.mode.compile_view().config.as_ref().is_some_and(|current| {
                 current.repository == config.repository
                     || crate::path_identity::same_repository_binding(
                         &current.repository,
@@ -226,7 +226,7 @@ fn bind_turn(
         {
             return Err("ACP Compile conversation does not match this project".into());
         }
-        if let Some(current) = runtime.state.config.as_ref() {
+        if let Some(current) = runtime.state.mode.compile_view().config.as_ref() {
             config.repository.clone_from(&current.repository);
         }
     } else if control.is_some() {
@@ -248,7 +248,7 @@ fn bind_turn(
         && RunDecision::Scheduling
             .latest(&runtime.state)
             .is_some_and(|event| matches!(event.kind, EventKind::StopRequested)))
-    .then(|| runtime.state.graph.clone());
+    .then(|| runtime.state.mode.compile_view().graph.clone());
     Ok(Admission {
         revision: selected,
         stopped_graph: stopped,
@@ -358,7 +358,7 @@ fn execute(
     // A stopped Run has no separate Resume button in ACP. A newly authorized,
     // validated change can schedule work again; a question alone cannot.
     if let Some(previous) = stopped_graph.filter(|_| state.paused) {
-        if previous == state.graph {
+        if previous == state.mode.compile_view().graph {
             // The submitted Planner answer is complete, not the paused Run.
             // Never resume the worker or manufacture a Run notification.
             return if cancelled.load(Ordering::SeqCst) {

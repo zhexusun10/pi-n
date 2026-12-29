@@ -6,6 +6,7 @@ const WRITE: &str = "{\"type\":\"tool_execution_start\",\"toolCallId\":\"write\"
 
 fn execution(bytes: usize, running: bool) -> Execution {
     Execution {
+        merger_target: None,
         id: uuid::Uuid::new_v4().to_string(),
         node: "worker".into(),
         revision: 1,
@@ -151,7 +152,7 @@ fn known_read_only_appends_advance_the_cursor_without_parsing_history() {
     warm_execution_log(&run, &exec, "/repo", |_| {
         panic!("assistant-only appends do not require a full read")
     });
-    update_from_log_chunk(&run, &exec.id, "worker", "/repo", "/repo", WRITE, true);
+    update_from_log_chunk(&run, &exec.id, Some(&Actor::Task("worker".into())), "/repo", "/repo", WRITE, true);
     assert_eq!(
         get_cached_execution_changes(&run, &exec)
             .unwrap()
@@ -189,7 +190,7 @@ fn cold_parses_cannot_overwrite_live_output_or_terminal_settlement() {
     let run = uuid::Uuid::new_v4().to_string();
     let exec = execution(READ_ONLY.len(), true);
     warm_execution_log(&run, &exec, "/repo", |_| {
-        update_from_log_chunk(&run, &exec.id, "worker", "/repo", "/repo", WRITE, true);
+        update_from_log_chunk(&run, &exec.id, Some(&Actor::Task("worker".into())), "/repo", "/repo", WRITE, true);
         Ok(READ_ONLY.into())
     });
     assert_eq!(
@@ -248,9 +249,9 @@ fn stream_sampling_releases_the_cache_and_discards_invalidated_results() {
             // capture_fence uses try_lock with a deadline, so a lock regression
             // fails here instead of hanging the same-thread writer below.
             snapshot_token(&other, &exec);
-            update_from_log_chunk(&other, &exec.id, "worker", "", "", WRITE, true);
+            update_from_log_chunk(&other, &exec.id, Some(&Actor::Task("worker".into())), "", "", WRITE, true);
             invalidate_run(&run);
-            apply_jsonl(acc, WRITE, "worker", &exec.id, "", "", true);
+            apply_jsonl(acc, WRITE, Some(&Actor::Task("worker".into())), &exec.id, "", "", true);
         });
         let guard = cache().lock().unwrap();
         assert!(!guard.log_changes.contains_key(&key));
@@ -265,7 +266,7 @@ fn an_empty_warm_does_not_hide_later_live_tool_changes() {
     let run = uuid::Uuid::new_v4().to_string();
     let exec = execution(READ_ONLY.len(), true);
     warm_execution_log(&run, &exec, "/repo", |_| Ok(READ_ONLY.into()));
-    update_from_log_chunk(&run, &exec.id, "worker", "/repo", "/repo", WRITE, true);
+    update_from_log_chunk(&run, &exec.id, Some(&Actor::Task("worker".into())), "/repo", "/repo", WRITE, true);
     assert_eq!(
         get_cached_execution_changes(&run, &exec)
             .unwrap()
@@ -374,7 +375,7 @@ fn settlement_before_cold_io_invalidates_the_snapshot_fence() {
     let run = uuid::Uuid::new_v4().to_string();
     let pending = WRITE.lines().next().unwrap().to_string() + "\n";
     let exec = execution(pending.len(), true);
-    update_from_log_chunk(&run, &exec.id, "worker", "/repo", "/repo", &pending, true);
+    update_from_log_chunk(&run, &exec.id, Some(&Actor::Task("worker".into())), "/repo", "/repo", &pending, true);
     let token = snapshot_token(&run, &exec);
     settle(&run, &exec.id);
     super::warm_execution_log(&run, &exec, "/repo", token, |_| {
@@ -390,13 +391,13 @@ fn snapshot_fence_preserves_reads_that_arrived_before_cold_io() {
     let exec = execution(READ_ONLY.len(), true);
     let token = snapshot_token(&run, &exec);
     let read_start = "{\"type\":\"tool_execution_start\",\"toolCallId\":\"read\",\"toolName\":\"read\",\"args\":{\"path\":\"new.ts\"}}\n";
-    update_from_log_chunk(&run, &exec.id, "worker", "/repo", "/repo", read_start, true);
+    update_from_log_chunk(&run, &exec.id, Some(&Actor::Task("worker".into())), "/repo", "/repo", read_start, true);
     super::warm_execution_log(&run, &exec, "/repo", token, |_| {
         panic!("older prefix must not overwrite a newer pending read")
     });
     let read_end = "{\"type\":\"tool_execution_end\",\"toolCallId\":\"read\",\"toolName\":\"read\",\"isError\":false}\n";
-    update_from_log_chunk(&run, &exec.id, "worker", "/repo", "/repo", read_end, true);
-    update_from_log_chunk(&run, &exec.id, "worker", "/repo", "/repo", WRITE, true);
+    update_from_log_chunk(&run, &exec.id, Some(&Actor::Task("worker".into())), "/repo", "/repo", read_end, true);
+    update_from_log_chunk(&run, &exec.id, Some(&Actor::Task("worker".into())), "/repo", "/repo", WRITE, true);
     assert_eq!(
         get_cached_execution_changes(&run, &exec).unwrap().files[0].status,
         "modified"
@@ -482,8 +483,11 @@ fn empty_planner_warms_are_cached_and_live_writes_supersede_them() {
     fs::create_dir_all(&directory).unwrap();
     fs::write(directory.join("planner.jsonl"), READ_ONLY).unwrap();
     let state = Snapshot {
+        mode: crate::model::CompileState {
+            planning_id: Some(planning.clone()),
+            ..Default::default()
+        }.into(),
         run_id: run.clone(),
-        planning_id: Some(planning.clone()),
         events: vec![crate::model::Event {
             sequence: 1, timestamp: 1,
             kind: crate::model::EventKind::PlannerWorkspaceSelected {

@@ -42,6 +42,17 @@ mutations, check the target and relevant versions under the Run lock.
 
 - Without `runId`, `snapshot` and `snapshot_if_changed` follow the current
   selection. `get_file_changes` and `get_file_diff` require `runId`.
+- File changes identify the contributing writers in `owners: Actor[]`.
+  Pass those identities unchanged to `get_file_diff` and `open_workspace_file`.
+  With `executionIds`, both filters must match for private workspace and
+  transcript access. A task named `planner` has `{kind:"task", value:"planner"}`.
+  The Planner itself has `{kind:"planner"}`. A Merger has `kind:"merger"`
+  and a `value` of `{kind:"publication"}` or `{kind:"node", value:nodeId}`.
+- In `mergers`, `mergerTarget` identifies the typed destination and `id` the
+  execution. Read card IDs, execution layers and publication links from
+  `workbench.graphView`. A successful Planner tool message can arrive before
+  its projection. Render the `graph` and `graphView` in the matching
+  `graph_preview` together, ordered by `eventCursor` within the same attempt.
 - Metadata writes and startup may include `snapshot.observation` (or
   `observation` directly on a returned Run). Its `version` and `activity`
   describe the exact metadata projection. Remove `observation` before using
@@ -53,10 +64,12 @@ mutations, check the target and relevant versions under the Run lock.
   use `approvalSequence` as `draftSequence`. Recovery uses the event cursor
   as `recoverySequence`; conversation edits use `branchSequence`.
 - For `control`, send `runId`, `action` and one matching form from `controls`.
-  With `action: "stop"`, send `executionId` for Direct, add `node` for a
-  graph node, or use `directStartIndex` and `directStartSequence` for Direct
-  startup. No extra fields means a graph-wide stop. The initial provisional
-  slot is (0, 0). Malformed combinations return 400. A valid selector for
+  For an admitted Direct Run, include the fields of `workbench.directStop`
+  with `action: "stop"`: either `executionId` or the pair `directStartIndex`
+  and `directStartSequence`. If absent, do not infer a target from history.
+  A click before admission uses (0, 0) after the opening receipt confirms the Run.
+  Graph Stop uses `node` and `executionId`, or neither for a graph-wide stop.
+  Malformed combinations return 400. A valid selector for
   the wrong mode or an obsolete startup returns 409 without changing the Run.
 - For `intervene` on idle Direct, send the positive `eventCursor` seen at
   submission as `branchSequence`. For live input send only `executionId`.

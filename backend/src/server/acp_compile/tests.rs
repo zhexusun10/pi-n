@@ -11,9 +11,10 @@ fn headless_compile_uses_the_browser_turn_outcome() {
         run_id: "run".into(),
         lifecycle: RunState::fixture("completed", true),
         original_goal: "Check the result".into(),
-        config: Some(
-            serde_json::from_value(json!({"repository":"project","model":"test"})).unwrap(),
-        ),
+        mode: crate::model::CompileState {
+            config: Some(serde_json::from_value(json!({"repository":"project","model":"test"})).unwrap()),
+            ..Default::default()
+        }.into(),
         ..Default::default()
     };
     // The phase alone proves nothing. A committed answer without a graph

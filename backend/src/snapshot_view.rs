@@ -8,6 +8,7 @@ use ts_rs::TS;
 #[cfg(test)]
 mod metrics;
 mod output_cursor;
+pub(crate) mod graph;
 pub(crate) mod workbench;
 use workbench::{ComposerIndex, ComposerMode, Intervention, NodeCues, PendingWork, WorkbenchView};
 pub(crate) use output_cursor::{BrowserBase, OutputCursor};
@@ -18,6 +19,9 @@ pub(crate) use output_cursor::{BrowserBase, OutputCursor};
 pub(crate) struct ExecutionMetadata<'a> {
     id: &'a str,
     node: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    merger_target: Option<&'a crate::model::MergerTarget>,
     #[ts(type = "number")]
     revision: usize,
     #[ts(type = "number")]
@@ -61,6 +65,7 @@ fn execution_metadata_with_status<'a>(
     ExecutionMetadata {
         id: &execution.id,
         node: &execution.node,
+        merger_target: execution.merger_target.as_ref(),
         revision: execution.revision,
         attempt: execution.attempt,
         session_id: &execution.session_id,
@@ -429,7 +434,7 @@ fn metadata_event(event: &Event, include_planning_goal: bool) -> Value {
         }
         EventKind::MergerStarted { execution } => json!({
             "type": "merger_started",
-            "execution": { "id": execution.id, "node": execution.node },
+            "execution": { "id": execution.id, "node": execution.node, "mergerTarget": execution.merger_target },
             "sequence": seq, "timestamp": ts,
         }),
         EventKind::QueueWithdrawalRecorded { request_id, node, scope, .. } => {
@@ -539,7 +544,7 @@ fn run_config(state: &Snapshot) -> Option<RunConfigView<'_>> {
     if state.is_direct() {
         state.direct_config().map(RunConfigView::Direct)
     } else {
-        state.config.as_ref().map(RunConfigView::Compile)
+        state.mode.compile_view().config.as_ref().map(RunConfigView::Compile)
     }
 }
 
@@ -564,14 +569,15 @@ impl<N: Serialize> Serialize for Checkpoint<'_, N> {
         let state = self.state;
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("formatVersion", &CHECKPOINT_VERSION)?;
-        map.serialize_entry("standaloneExecutionIds", &state.standalone_execution_ids)?;
-        map.serialize_entry("isolatedWorkspaces", &state.isolated_workspaces)?;
-        map.serialize_entry("batchHandoff", &state.batch_handoff)?;
+        map.serialize_entry("standaloneExecutionIds", &state.mode.compile_view().standalone_execution_ids)?;
+        let isolation = if state.is_direct() { Some(false) } else { state.mode.compile_view().isolated_workspaces };
+        map.serialize_entry("isolatedWorkspaces", &isolation)?;
+        map.serialize_entry("batchHandoff", &state.mode.compile_view().batch_handoff)?;
         map.serialize_entry("runId", &state.run_id)?;
         map.serialize_entry("title", &state.title)?;
         map.serialize_entry("entry", &state.entry)?;
-        map.serialize_entry("planningId", &state.planning_id)?;
-        map.serialize_entry("planning", &state.planning)?;
+        map.serialize_entry("planningId", &state.mode.compile_view().planning_id)?;
+        map.serialize_entry("planning", &state.mode.compile_view().planning)?;
         map.serialize_entry("originalGoal", &state.original_goal)?;
         map.serialize_entry("graph", state.projected_graph().as_ref())?;
         map.serialize_entry("config", &run_config(state))?;
@@ -579,29 +585,29 @@ impl<N: Serialize> Serialize for Checkpoint<'_, N> {
         map.serialize_entry("plan", state.projected_plan().as_ref())?;
         map.serialize_entry("nodes", &self.nodes)?;
         map.serialize_entry("executions", &Attempts(&state.executions))?;
-        map.serialize_entry("mergers", &Attempts(&state.mergers))?;
+        map.serialize_entry("mergers", &Attempts(&state.mode.compile_view().mergers))?;
         map.serialize_entry("supersededExecutionIds", &state.superseded_execution_ids)?;
-        map.serialize_entry("publication", &state.publication)?;
+        map.serialize_entry("publication", &state.mode.compile_view().publication)?;
         map.serialize_entry("events", &[] as &[Event])?;
         map.serialize_entry("paused", &state.paused)?;
         map.serialize_entry("stopRequested", &state.stop_requested)?;
         map.serialize_entry("executionStopRequests", &state.execution_stop_requests)?;
         map.serialize_entry("canResume", &state.recovery_hints().0)?;
         map.serialize_entry("phase", &state.phase)?;
-        map.serialize_entry("base", &state.base)?;
-        map.serialize_entry("latestSourceBase", &state.latest_source_base)?;
-        map.serialize_entry("sourceBranch", &state.source_branch)?;
-        map.serialize_entry("publishedHead", &state.published.head)?;
-        map.serialize_entry("publishedHeads", &state.published.heads)?;
-        map.serialize_entry("feedbackDependencies", &state.feedback.dependencies)?;
-        map.serialize_entry("feedbackCounts", &state.feedback.counts)?;
-        map.serialize_entry("pendingFeedback", &state.feedback.pending)?;
-        map.serialize_entry("reviewGraph", &state.review_graph)?;
-        map.serialize_entry("previewGraph", &state.preview_graph)?;
-        map.serialize_entry("environmentPolicy", &state.environment_policy)?;
-        map.serialize_entry("environmentBaseline", &state.environment_baseline)?;
-        map.serialize_entry("publishedResult", &state.published.result)?;
-        map.serialize_entry("resultExecution", &state.published.execution)?;
+        map.serialize_entry("base", &state.mode.compile_view().base)?;
+        map.serialize_entry("latestSourceBase", &state.mode.compile_view().latest_source_base)?;
+        map.serialize_entry("sourceBranch", &state.mode.compile_view().source_branch)?;
+        map.serialize_entry("publishedHead", &state.mode.compile_view().published.head)?;
+        map.serialize_entry("publishedHeads", &state.mode.compile_view().published.heads)?;
+        map.serialize_entry("feedbackDependencies", &state.mode.compile_view().feedback.dependencies)?;
+        map.serialize_entry("feedbackCounts", &state.mode.compile_view().feedback.counts)?;
+        map.serialize_entry("pendingFeedback", &state.mode.compile_view().feedback.pending)?;
+        map.serialize_entry("reviewGraph", &state.mode.compile_view().review_graph)?;
+        map.serialize_entry("previewGraph", &state.mode.compile_view().preview_graph)?;
+        map.serialize_entry("environmentPolicy", &state.mode.compile_view().environment_policy)?;
+        map.serialize_entry("environmentBaseline", &state.mode.compile_view().environment_baseline)?;
+        map.serialize_entry("publishedResult", &state.mode.compile_view().published.result)?;
+        map.serialize_entry("resultExecution", &state.mode.compile_view().published.execution)?;
         map.serialize_entry("runMetrics", &state.run_metrics)?;
         map.end()
     }
@@ -632,11 +638,11 @@ struct Decisions<'a> {
 }
 
 impl<'a> Decisions<'a> {
-    fn capture(state: &'a Snapshot, view: crate::capabilities::RunProjection<'a>, cues: &NodeCues<'_>, recovery: Option<DirectRecovery>) -> Self {
+    fn capture(state: &'a Snapshot, view: crate::capabilities::RunProjection<'a>, cues: &NodeCues<'_>, recovery: Option<DirectRecovery>, graph_view: Option<graph::GraphView>) -> Self {
         Self {
             event_cursor: state.event_cursor(),
             activity_facts: view.activity,
-            workbench: WorkbenchView::capture(state, &view, cues, recovery),
+            workbench: WorkbenchView::capture(state, &view, cues, recovery, graph_view),
             turn_outcome: state.turn_outcome(view.activity),
             approval_sequence: view.approval_sequence,
             can_resume: view.can_resume,
@@ -773,7 +779,8 @@ pub(crate) fn full_snapshot(state: &Snapshot, recovery: Option<DirectRecovery>) 
     let cues = NodeCues::new(state);
     let mut full = serde_json::to_value(Full {
         state,
-        decisions: Decisions::capture(state, view, &cues, recovery),
+        decisions: Decisions::capture(state, view, &cues, recovery,
+            graph::GraphView::capture(state, &state.mode.compile_view().graph, state.mode.compile_view().plan.as_ref())),
     }).map_err(|e| e.to_string())?;
     project_entry(state, &mut full);
     let composers = ComposerIndex::new(state);
@@ -792,7 +799,7 @@ pub(crate) fn full_snapshot(state: &Snapshot, recovery: Option<DirectRecovery>) 
         }
     }
     let failures = state.events.iter().filter_map(execution_failure).collect();
-    for (key, items) in [("executions", &state.executions), ("mergers", &state.mergers)] {
+    for (key, items) in [("executions", &state.executions), ("mergers", &state.mode.compile_view().mergers)] {
         let rows = full[key].as_array_mut().ok_or("Missing execution collection")?;
         for (row, execution) in rows.iter_mut().zip(items) {
             let mut projected = execution_metadata(execution, &failures, &composers, key == "mergers");
@@ -890,7 +897,7 @@ pub(crate) fn metadata_with_recovery(state: &Snapshot, recovery: Option<DirectRe
         .map(|(name, node)| {
             let status = cues.status(name, node);
             let view = NodeStateView {
-                status,
+                status: status.as_str(),
                 pending_work: cues.pending(name, status),
                 intervention: cues.intervention(status),
                 revision: node.revision,
@@ -908,15 +915,15 @@ pub(crate) fn metadata_with_recovery(state: &Snapshot, recovery: Option<DirectRe
                         source_direct: msg.source_direct,
                     })
                     .collect(),
-                edit_execution_id: node.edit_execution_id.as_deref(),
-                human_instruction: node.human_instruction,
+                edit_execution_id: node.turn.edit_execution_id(),
+                human_instruction: node.turn.human_instruction(),
                 model_config: node.model_config.as_ref(),
                 model_override: node.model_override,
-                continuation: node.continuation,
-                source_direct_recovery: node.source_direct_recovery,
+                continuation: node.turn.continuation(),
+                source_direct_recovery: node.turn.standalone(),
                 baseline_head: node.baseline_head.as_deref(),
                 feedback_workspace: node.feedback_workspace.as_ref(),
-                feedback_continuation: node.feedback_continuation.as_ref().map(|fc| {
+                feedback_continuation: node.turn.feedback_continuation().map(|fc| {
                     FeedbackContinuationView {
                         anchor_execution_id: &fc.anchor_execution_id,
                         target: &fc.target,
@@ -943,14 +950,14 @@ pub(crate) fn metadata_with_recovery(state: &Snapshot, recovery: Option<DirectRe
     let preview = if state.is_direct() {
         None
     } else {
-        state.review_graph.as_ref().or_else(|| {
-            state.preview_graph.as_ref().filter(|_| !state.has_live_work())
+        state.mode.compile_view().review_graph.as_ref().or_else(|| {
+            state.mode.compile_view().preview_graph.as_ref().filter(|_| !state.has_live_work())
         })
     };
     let (effective_graph, effective_plan) = match preview {
         Some(graph) => (
             std::borrow::Cow::Borrowed(graph),
-            std::borrow::Cow::Owned(crate::compiler::compile(graph, false).ok()),
+            std::borrow::Cow::Borrowed(state.mode.compile_view().preview_plan.get_or_init(|| crate::compiler::compile(graph, false).ok())),
         ),
         None => (state.projected_graph(), state.projected_plan()),
     };
@@ -959,10 +966,11 @@ pub(crate) fn metadata_with_recovery(state: &Snapshot, recovery: Option<DirectRe
         observation: None,
         run_id: &state.run_id,
         original_goal: &state.original_goal,
-        decisions: Decisions::capture(state, view, &cues, recovery),
+        decisions: Decisions::capture(state, view, &cues, recovery,
+            graph::GraphView::capture(state, effective_graph.as_ref(), effective_plan.as_ref().as_ref())),
         title: state.title.as_deref(),
-        isolated_workspaces: state.isolated_workspaces.filter(|_| !state.is_direct()),
-        batch_handoff: state.batch_handoff.as_ref(),
+        isolated_workspaces: state.mode.compile_view().isolated_workspaces.filter(|_| !state.is_direct()),
+        batch_handoff: state.mode.compile_view().batch_handoff.as_ref(),
         planning_id: state.current_planning_id(),
         planning,
         graph: effective_graph.as_ref(),
@@ -971,9 +979,9 @@ pub(crate) fn metadata_with_recovery(state: &Snapshot, recovery: Option<DirectRe
         plan: effective_plan.as_ref().as_ref(),
         nodes,
         executions,
-        mergers: Some(state.mergers.iter().map(|e| execution_metadata(e, &failures, &composers, true)).collect()),
+        mergers: Some(state.mode.compile_view().mergers.iter().map(|e| execution_metadata(e, &failures, &composers, true)).collect()),
         superseded_execution_ids: Some(&state.superseded_execution_ids),
-        publication: state.publication.as_ref(),
+        publication: state.mode.compile_view().publication.as_ref(),
         events,
         planner_history: matches!(state.entry, crate::model::RunEntry::Compile { .. }).then(|| branch.planner.facts(state)),
         execution_history: Some(branch.executions.facts(state)),
@@ -984,12 +992,12 @@ pub(crate) fn metadata_with_recovery(state: &Snapshot, recovery: Option<DirectRe
         },
         paused: state.paused,
         phase: state.phase,
-        base: &state.base,
-        feedback_counts: &state.feedback.counts,
-        environment_policy: &state.environment_policy,
-        environment_baseline: &state.environment_baseline,
-        published_result: &state.published.result,
-        result_execution: state.published.execution.as_ref(),
+        base: &state.mode.compile_view().base,
+        feedback_counts: &state.mode.compile_view().feedback.counts,
+        environment_policy: &state.mode.compile_view().environment_policy,
+        environment_baseline: &state.mode.compile_view().environment_baseline,
+        published_result: &state.mode.compile_view().published.result,
+        result_execution: state.mode.compile_view().published.execution.as_ref(),
         run_metrics: state.run_metrics.as_ref(),
         plan_type: state.plan_type(),
         // File changes are read on demand through `get_file_changes`: a
@@ -1045,7 +1053,7 @@ mod tests {
             },
         });
         assert!(serde_json::to_value(&state.events[2]).unwrap()["identity"].is_object());
-        assert!(state.config.is_none() && state.graph.nodes.is_empty() && state.plan.is_none());
+        assert!(state.mode.compile_view().config.is_none() && state.mode.compile_view().graph.nodes.is_empty() && state.mode.compile_view().plan.is_none());
         assert_eq!(state.repository(), Some("/project"));
         let checkpoint = checkpoint_projection(&state);
         assert_eq!(checkpoint["graph"], json!({"nodes":[{"id":"task","task":""}],"edges":[]}));
@@ -1081,7 +1089,7 @@ mod tests {
             assert_eq!(cold["eventCursor"], live["eventCursor"]);
         }
         assert!(checkpoint.get("workbench").is_none());
-        assert!(state.config.is_none() && state.graph.nodes.is_empty() && state.plan.is_none());
+        assert!(state.mode.compile_view().config.is_none() && state.mode.compile_view().graph.nodes.is_empty() && state.mode.compile_view().plan.is_none());
     }
 
     #[test]
@@ -1099,7 +1107,7 @@ mod tests {
                 2 => "blocked",
                 _ => "completed",
             };
-            state.graph.nodes.push(crate::model::Node {
+            state.mode.compile_mut().graph.nodes.push(crate::model::Node {
                 isolated_workspace: None,
                 id: name.clone(),
                 task: name.clone(),
@@ -1151,7 +1159,7 @@ mod tests {
                 });
             }
             if index > 0 {
-                state.graph.edges.push(
+                state.mode.compile_mut().graph.edges.push(
                     serde_json::from_value(
                         json!({"from":format!("node-{}",index-1),"to":name,"feedback":false}),
                     )
@@ -1163,15 +1171,16 @@ mod tests {
         let mut merger = state.executions[1].clone();
         merger.id = "merge".into();
         merger.node = "merge:node-9".into();
+        merger.merger_target = Some(crate::model::MergerTarget::Node("node-9".into()));
         merger.status = "running".into();
-        state.mergers.push(merger);
+        state.mode.compile_mut().mergers.push(merger);
         let managed_config: crate::model::Config = serde_json::from_value(json!({
             "repository":"/work", "model":"test/model", "maxParallel":1,
             "environment":{"mode":"native", "platform":"test", "arch":"test", "scopes":[],
                 "layout":"fixed", "launch":{"entry":"/bin/bash", "path":[], "shell":"/bin/bash"}, "baseline":[]}
         })).unwrap();
         for managed in [false, true] {
-            state.config = managed.then(|| managed_config.clone());
+            state.mode.compile_mut().config = managed.then(|| managed_config.clone());
             for phase in [
                 "running",
                 "needs_attention",
@@ -1182,7 +1191,7 @@ mod tests {
                 for isolated in [None, Some(false), Some(true)] {
                     for paused in [false, true] {
                         state.phase = phase.into();
-                        state.isolated_workspaces = isolated;
+                        state.mode.compile_mut().isolated_workspaces = isolated;
                         state.paused = paused;
                         let (run_hint, batched) = state.recovery_hints();
                         assert_eq!(run_hint, state.can_resume());
@@ -1203,7 +1212,7 @@ mod tests {
             lifecycle: crate::model::RunState::fixture("needs_attention", true),
             ..Default::default()
         };
-        state.graph.nodes.push(crate::model::Node {
+        state.mode.compile_mut().graph.nodes.push(crate::model::Node {
             isolated_workspace: None,
             id: "task".into(),
             task: "test".into(),
@@ -1225,8 +1234,9 @@ mod tests {
         let mut merger = execution.clone();
         merger.id = "merge-attempt".into();
         merger.node = "merge:task".into();
+        merger.merger_target = Some(crate::model::MergerTarget::Node("task".into()));
         state.executions.push(execution);
-        state.mergers.push(merger);
+        state.mode.compile_mut().mergers.push(merger);
         let check = |state: &Snapshot| {
             let (run, nodes) = state.recovery_hints();
             assert_eq!(run, state.can_resume());
@@ -1252,9 +1262,9 @@ mod tests {
         check(&state);
         assert!(state.node_has_own_blocked_failure("task"));
         assert!(state.resumable_nodes().contains("task"));
-        state.mergers[0].revision = 2;
+        state.mode.compile_mut().mergers[0].revision = 2;
         assert!(!state.node_has_own_blocked_failure("task"));
-        state.mergers[0].revision = 1;
+        state.mode.compile_mut().mergers[0].revision = 1;
         state.events.push(Event {
             sequence: 2,
             timestamp: 1,
@@ -1308,7 +1318,7 @@ mod tests {
         };
         for index in 0..count {
             let name = format!("task-{index}");
-            state.graph.nodes.push(crate::model::Node {
+            state.mode.compile_mut().graph.nodes.push(crate::model::Node {
                 isolated_workspace: None,
                 id: name.clone(),
                 task: name.clone(),
@@ -1381,6 +1391,7 @@ mod tests {
             kind: EventKind::Paused { paused: false },
         });
         state.executions.push(crate::model::Execution {
+            merger_target: None,
             id: "exec".into(),
             node: "worker".into(),
             revision: 1,
@@ -1408,7 +1419,7 @@ mod tests {
         crate::file_changes::update_from_log_text(
             "changes-run",
             "exec",
-            "worker",
+            Some(&crate::model::Actor::Task("worker".into())),
             "/repo",
             "/repo",
             &jsonl,
@@ -1463,6 +1474,7 @@ mod tests {
             kind: EventKind::Paused { paused: true },
         });
         state.executions.push(Execution {
+            merger_target: None,
             id: "worker".into(),
             node: "n".into(),
             revision: 1,
@@ -1510,6 +1522,7 @@ mod tests {
             timestamp: 1,
             kind: EventKind::Started {
                 execution: Execution {
+                    merger_target: None,
                     id: "worker".into(),
                     node: "task".into(),
                     revision: 1,
@@ -1617,7 +1630,7 @@ mod tests {
                 additions: index,
                 deletions: 0,
                 is_running: false,
-                nodes: vec![],
+                owners: vec![],
                 execution_ids: vec![],
                 source: Some("git".into()),
                 content_version: None,
@@ -1661,9 +1674,9 @@ mod tests {
         );
         // Accepted edits preview before the turn commits, and a reload replays
         // them from the checkpoint/event log instead of waiting for the commit.
-        assert_eq!(state.preview_graph, Some(draft.clone()));
+        assert_eq!(state.mode.compile_view().preview_graph, Some(draft.clone()));
         assert_eq!(
-            state.graph.nodes.len(),
+            state.mode.compile_view().graph.nodes.len(),
             0,
             "the committed graph stays unchanged"
         );
@@ -1686,7 +1699,7 @@ mod tests {
         );
         assert_eq!(
             snapshot_metadata(&state).unwrap()["graph"],
-            json!(state.graph)
+            json!(state.mode.compile_view().graph)
         );
         state.nodes.get_mut("one").unwrap().status = "waiting".into();
         assert_eq!(
@@ -1705,10 +1718,10 @@ mod tests {
                 },
             },
         );
-        assert_eq!(state.preview_graph, None);
+        assert_eq!(state.mode.compile_view().preview_graph, None);
         assert_eq!(
             snapshot_metadata(&state).unwrap()["graph"],
-            json!(state.graph)
+            json!(state.mode.compile_view().graph)
         );
     }
 
@@ -1731,7 +1744,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        state.mergers.push(Execution {
+        state.mode.compile_mut().mergers.push(Execution {
+            merger_target: Some(crate::model::MergerTarget::Node("join".into())),
             id: "merger-running".into(),
             node: "merge:join".into(),
             revision: 1,
@@ -1751,7 +1765,8 @@ mod tests {
             completed_at: None,
             metrics: None,
         });
-        state.mergers.push(Execution {
+        state.mode.compile_mut().mergers.push(Execution {
+            merger_target: Some(crate::model::MergerTarget::Node("blocked_node".into())),
             id: "merger-retry".into(),
             node: "merge:blocked_node".into(),
             revision: 1,
@@ -1780,8 +1795,8 @@ mod tests {
         );
 
         // Once the merger completes, the target node returns to running.
-        state.mergers[0].status = "completed".into();
-        state.mergers[0].completed_at = Some(3);
+        state.mode.compile_mut().mergers[0].status = "completed".into();
+        state.mode.compile_mut().mergers[0].completed_at = Some(3);
         let settled = snapshot_metadata(&state).unwrap();
         assert_eq!(settled["nodes"]["join"]["status"], json!("running"));
     }
@@ -1801,9 +1816,12 @@ mod tests {
         for enabled in [false, true] {
             planning.literal_slash = enabled;
             let state = Snapshot {
+                mode: crate::model::CompileState {
+                    planning_id: Some("turn".into()),
+                    planning: Some(planning.clone()),
+                    ..Default::default()
+                }.into(),
                 run_id: "owner".into(),
-                planning_id: Some("turn".into()),
-                planning: Some(planning.clone()),
                 ..Default::default()
             };
             let current = snapshot_metadata(&state).unwrap();
@@ -1829,11 +1847,14 @@ mod tests {
         }))
         .unwrap();
         let mut state = Snapshot {
+            mode: crate::model::CompileState {
+                planning_id: Some("plan-1".into()),
+                planning: Some(planning.clone()),
+                graph: Graph::default(),
+                ..Default::default()
+            }.into(),
             run_id: "dedup-goal".into(),
-            planning_id: Some("plan-1".into()),
-            planning: Some(planning.clone()),
             original_goal: large_goal.clone(),
-            graph: Graph::default(),
             ..Default::default()
         };
         state.events.push(Event {
@@ -1851,7 +1872,7 @@ mod tests {
             timestamp: 2,
             kind: EventKind::Created {
                 goal: state.original_goal.clone(),
-                graph: state.graph.clone(),
+                graph: state.mode.compile_view().graph.clone(),
                 config,
                 planning_id: Some("plan-1".into()),
                 planning: Some(planning.clone()),

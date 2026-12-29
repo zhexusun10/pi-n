@@ -1,7 +1,8 @@
 use super::*;
 use crate::{
     engine::PiRole,
-    graph_merge::{continue_merger_for_node, MergerRequest, MergerTarget},
+    graph_merge::{continue_merger_for_node, MergerRequest},
+    model::MergerTarget,
     model::{now, Config, EventKind, ExecutionConfig, Graph, Node},
     runtime::Runtime,
     workspace,
@@ -116,7 +117,8 @@ impl Fixture {
     fn resolve(&mut self) -> Result<(), String> {
         let root = self.runtime.root.clone();
         MergerRequest {
-            target: MergerTarget::Node { id: "join", revision: 1 },
+            target: MergerTarget::Node("join".into()),
+            revision: 1,
             repository: &self.target, query: "combine both results", config: &ExecutionConfig::from(&self.config),
             root: &root, attempt: 1, exclusions: &[],
         }.resolve(|event| self.runtime.emit(event))
@@ -126,7 +128,7 @@ impl Fixture {
         self.runtime
             .root
             .join("mergers")
-            .join(&self.runtime.state.mergers[0].session_id)
+            .join(&self.runtime.state.mode.compile_view().mergers[0].session_id)
     }
 
     fn calls(&self) -> Vec<String> {
@@ -229,8 +231,8 @@ fi
         let calls = fixture.calls();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0], calls[1]);
-        assert_eq!(fixture.runtime.state.mergers.len(), 1);
-        assert_eq!(fixture.runtime.state.mergers[0].status, "completed");
+        assert_eq!(fixture.runtime.state.mode.compile_view().mergers.len(), 1);
+        assert_eq!(fixture.runtime.state.mode.compile_view().mergers[0].status, "completed");
         assert!(!fixture
             .runtime
             .state
@@ -256,17 +258,17 @@ fi
             .store
             .load(&fixture.runtime.state.run_id)
             .unwrap();
-        assert_eq!(replay.mergers.len(), 1);
-        assert_eq!(replay.mergers[0].status, "completed");
+        assert_eq!(replay.mode.compile_view().mergers.len(), 1);
+        assert_eq!(replay.mode.compile_view().mergers[0].status, "completed");
         let claims: Vec<_> = replay.events.iter().filter_map(|event| match &event.kind {
             EventKind::MergerInputBound { execution_id, turn_id, .. } => {
-                assert_eq!(execution_id, &replay.mergers[0].id);
+                assert_eq!(execution_id, &replay.mode.compile_view().mergers[0].id);
                 Some(turn_id.to_string())
             }
             _ => None,
         }).collect();
         assert_eq!(claims.len(), 2);
-        assert_eq!(claims[0], replay.mergers[0].id);
+        assert_eq!(claims[0], replay.mode.compile_view().mergers[0].id);
         assert_ne!(claims[0], claims[1]);
     }
 }
@@ -323,13 +325,13 @@ fn cleared_index_entries_and_staged_markers_do_not_manufacture_completion() {
             fs::read(fixture.source.join("registry.jsonl")).unwrap(),
             b"base\n"
         );
-        assert_eq!(fixture.runtime.state.mergers[0].status, "failed");
+        assert_eq!(fixture.runtime.state.mode.compile_view().mergers[0].status, "failed");
         let replay = fixture
             .runtime
             .store
             .load(&fixture.runtime.state.run_id)
             .unwrap();
-        assert_eq!(replay.mergers[0].status, "failed");
+        assert_eq!(replay.mode.compile_view().mergers[0].status, "failed");
         // A later publication retry must recheck a pending merge even when
         // the model has cleared all U entries. It cannot commit these markers.
         let error =
@@ -369,7 +371,7 @@ fn private_repair_cannot_fall_back_to_source_or_replace_its_admitted_head() {
     let fixture = Fixture::new(true, ":");
     let id = Uuid::new_v4().to_string();
     let previous: crate::model::Execution = serde_json::from_value(serde_json::json!({
-        "id":id, "node":"merge:join", "attempt":1, "revision":1,
+        "id":id, "node":"merge:join", "mergerTarget": crate::model::MergerTarget::Node("join".into()), "attempt":1, "revision":1,
         "sessionId":id, "worktree":fixture.target, "before":"base", "status":"failed", "startedAt":1
     })).unwrap();
     let session = fixture.runtime.root.join("mergers").join(&id);
@@ -396,7 +398,8 @@ fn inline_worker_panic_after_start_always_records_one_failure() {
     let mut fixture = Fixture::new(false, ":");
     let root = fixture.runtime.root.clone();
     let result = MergerRequest {
-        target: MergerTarget::Node { id: "join", revision: 1 },
+        target: MergerTarget::Node("join".into()),
+        revision: 1,
         repository: &fixture.target, query: "combine", config: &ExecutionConfig::from(&fixture.config),
         root: &root, attempt: 1, exclusions: &[],
     }.resolve(|event| {
@@ -407,9 +410,9 @@ fn inline_worker_panic_after_start_always_records_one_failure() {
     });
     assert!(result.unwrap_err().contains("Merger worker panicked"));
     let state = fixture.runtime.store.load(&fixture.runtime.state.run_id).unwrap();
-    assert_eq!(state.mergers.len(), 1);
-    let id = &state.mergers[0].id;
-    assert_eq!(state.mergers[0].status, "failed");
+    assert_eq!(state.mode.compile_view().mergers.len(), 1);
+    let id = &state.mode.compile_view().mergers[0].id;
+    assert_eq!(state.mode.compile_view().mergers[0].status, "failed");
     assert_eq!(state.events.iter().filter(|e| matches!(&e.kind,
         EventKind::MergerFailed { execution_id, .. } if execution_id == id)).count(), 1);
     assert!(process_control::MergerStop::capture(id).unwrap().is_none());
@@ -423,7 +426,8 @@ fn inline_merger_stop_records_the_cancelled_reservation_on_replay() {
     let owner = process_control::execution_owner(&runtime.state.run_id, "join", "attempt");
     process_control::with_owner(&owner, || {
         MergerRequest {
-            target: MergerTarget::Node { id: "join", revision: 1 },
+            target: MergerTarget::Node("join".into()),
+            revision: 1,
             repository: &fixture.target, query: "combine", config: &ExecutionConfig::from(&fixture.config),
             root: &root, attempt: 1, exclusions: &[],
         }.resolve(|event| {
@@ -439,7 +443,7 @@ fn inline_merger_stop_records_the_cancelled_reservation_on_replay() {
         )
     }).unwrap_err();
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert_eq!(replay.execution_stop_requests, [replay.mergers[0].id.clone()]);
+    assert_eq!(replay.execution_stop_requests, [replay.mode.compile_view().mergers[0].id.clone()]);
     assert!(replay.events.iter().any(|event| matches!(&event.kind,
         EventKind::MergerFailed { error, .. } if error.kind() == FailureKind::UserStopped
     )));
@@ -455,13 +459,13 @@ fn exhausted_validation_retains_conflicts_and_continuation_repairs_after_restart
     assert!(!workspace::git(&fixture.target, &["ls-files", "-u"])
         .unwrap()
         .is_empty());
-    assert_eq!(fixture.runtime.state.mergers[0].status, "failed");
+    assert_eq!(fixture.runtime.state.mode.compile_view().mergers[0].status, "failed");
     let root = fixture.runtime.root.clone();
     let run = fixture.runtime.state.run_id.clone();
     drop(fixture.runtime);
     fixture.runtime = Runtime::open(&root).unwrap().open_run(&run).unwrap();
     fixture.runtime.recover_on_startup().unwrap();
-    let previous = fixture.runtime.state.mergers[0].clone();
+    let previous = fixture.runtime.state.mode.compile_view().mergers[0].clone();
     assert_eq!(previous.status, "failed");
     assert!(fixture.runtime.state.events.iter().any(|event| matches!(&event.kind,
         EventKind::MergerFailed { error, .. } if error.kind() == FailureKind::WorkspaceConflict
@@ -515,9 +519,9 @@ fi
     assert_eq!(calls.len(), MAX_REPAIR_TURNS + 3);
     assert!(calls.iter().all(|id| id == &previous.session_id));
     let replay = fixture.runtime.store.load(&run).unwrap();
-    assert_eq!(replay.mergers.len(), 2);
-    assert_eq!(replay.mergers[0].status, "failed");
-    assert_eq!(replay.mergers[1].status, "completed");
+    assert_eq!(replay.mode.compile_view().mergers.len(), 2);
+    assert_eq!(replay.mode.compile_view().mergers[0].status, "failed");
+    assert_eq!(replay.mode.compile_view().mergers[1].status, "completed");
 }
 
 fn simple_turn(

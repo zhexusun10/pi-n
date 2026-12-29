@@ -149,11 +149,9 @@ for (const platform of ["macOS", "Windows"]) {
 async function viewOtherConversation(page, repository) {
   await page.evaluate(other => {
     const audit = window.notificationsAudit;
-    audit.setWorkspace(other.config.repository);
     audit.snapshot(other);
     audit.select(other.runId);
   }, { ...settledFixture("other", 1), phase: "completed", config: fixtureConfig({ repository }) });
-  await page.waitForFunction(path => document.querySelector("[data-workspace]")?.dataset.workspace === path, repository);
 }
 
 async function completeTurn(page, id, owner) {
@@ -163,7 +161,7 @@ async function completeTurn(page, id, owner) {
   }, { id, owner });
 }
 
-test("focused desktop completion uses the conversation or workspace selected at delivery", { timeout: 15_000 }, async () => {
+test("focused desktop notifies on Home and checks the selected conversation again at delivery", { timeout: 15_000 }, async () => {
   const context = await browser.newContext();
   const requested = Promise.withResolvers(), release = Promise.withResolvers();
   try {
@@ -191,13 +189,11 @@ test("focused desktop completion uses the conversation or workspace selected at 
     const owner = "C:\\Work\\Pi-n\\";
     await page.evaluate(owner => window.notificationsAudit.commit("first", false, owner), owner);
     await requested.promise;
-    // Switch into the run's workspace before the final output is available.
-    await page.evaluate(() => window.notificationsAudit.setWorkspace("c:/work/pi-n"));
-    await page.locator('[data-workspace="c:/work/pi-n"]').waitFor({ state: "attached" });
+    // Opening the conversation while the reply is loading suppresses the banner.
+    await page.evaluate(() => window.notificationsAudit.select("run"));
     release.resolve();
     await page.waitForFunction(() => window.sentNotifications.length === 1);
-    await page.evaluate(() => window.notificationsAudit.setWorkspace("c:/work/other"));
-    await page.locator('[data-workspace="c:/work/other"]').waitFor({ state: "attached" });
+    await page.evaluate(() => window.notificationsAudit.home());
     await completeTurn(page, "second", owner);
     await page.waitForFunction(() => window.sentNotifications.length === 2);
     await viewOtherConversation(page, owner);
@@ -209,7 +205,7 @@ test("focused desktop completion uses the conversation or workspace selected at 
     await page.waitForFunction(() => window.sentNotifications.length === 4);
     assert.deepEqual(await page.evaluate(() => window.sentNotifications), [
       { title: "first", runId: "run", foregroundReason: null },
-      { title: "second", runId: "run", foregroundReason: "otherWorkspace" },
+      { title: "second", runId: "run", foregroundReason: "otherConversation" },
       { title: "third", runId: "run", foregroundReason: "otherConversation" },
       { title: "fourth", runId: "run", foregroundReason: null },
     ]);
@@ -404,7 +400,7 @@ test("an evicted notification read cannot use an older cursor or select its Run 
     const result = (cursor, sequence, id) => ({
       ...homeFixture(), ...runFixture("run", cursor, { turnOutcome: completed(sequence, {
         sequence, source: { kind: "execution", executionId: id },
-      }) }), phase: "completed", title: "Delivery",
+      }) }), planType: "graph", approved: true, phase: "completed", title: "Delivery",
       events: [{ type: "finished", sequence, timestamp: sequence, execution_id: id }],
       executions: [executionFixture({ id })],
     });

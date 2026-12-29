@@ -1,6 +1,6 @@
 import { fileMention } from '../../../utils/fileDrop';
 import { t } from '../../../i18n';
-import type { ComposerDraftAttachment, ComposerDrafts } from '../../../services/composerDrafts';
+import type { AttachmentTarget, ComposerDraftAttachment, ComposerDrafts } from '../../../services/composerDrafts';
 import { indexOriginalImagePath, rememberSessionOriginalImage } from '../../../services/originalImagePreview';
 import type { attachmentApi } from '../../../services/backend/attachments';
 import type { ImageAttachment } from '../../../types';
@@ -11,7 +11,7 @@ interface Submission {
   restoredImages: readonly ImageAttachment[];
   repository?: string;
   runId?: string;
-  node?: string;
+  target: AttachmentTarget;
   drafts: Pick<ComposerDrafts, 'updateAttachment'>;
   key: string;
   isCurrent: () => boolean;
@@ -71,17 +71,18 @@ export async function prepareImages(items: readonly ImageInput[], runId: string 
 
 /** Preparation can outlive the selected conversation. Only the originating
  * draft may receive upload receipts; acceptance/removal stays with the caller. */
-export async function prepareSubmission({ attachments, restoredImages, repository, runId, node,
+export async function prepareSubmission({ attachments, restoredImages, repository, runId, target,
   drafts, key, isCurrent, upload }: Submission) {
   const images: ImageInput[] = restoredImages.map(image => ({ image }));
   const externalFiles: File[] = [];
   const fileMentions: string[] = [];
 
-  async function persist(item: ComposerDraftAttachment, target?: string) {
-    const { path } = await upload(item.file, repository, { runId, node: target, attachmentId: item.attachmentId });
+  async function persist(item: ComposerDraftAttachment, owner: AttachmentTarget = {}) {
+    const context = { runId, ...owner };
+    const { path } = await upload(item.file, repository, { ...context, attachmentId: item.attachmentId });
     if (!isCurrent()) return;
     drafts.updateAttachment(key, item.attachmentId, {
-      uploadedPath: path, uploadedContext: { repository, runId, node: target },
+      uploadedPath: path, uploadedContext: { repository, ...context },
     });
     return path;
   }
@@ -91,7 +92,7 @@ export async function prepareSubmission({ attachments, restoredImages, repositor
     const mime = visionImageMimeType(item.file);
     if (!mime) {
       if (item.file.size > MAX_EXTERNAL_ATTACHMENT_BYTES) throw new Error(t('文件「{0}」超过 22 MB 上限。', item.file.name));
-      const path = await persist(item, node);
+      const path = await persist(item, target);
       if (path === undefined) return;
       externalFiles.push(item.file);
       fileMentions.push(fileMention(path));

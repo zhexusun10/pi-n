@@ -78,7 +78,7 @@ fn direct_keeps_only_the_chosen_profile_regardless_of_compile_preferences() {
         assert_eq!(rt.browser_wire().unwrap()["config"], expected);
         assert_eq!(rt.browser_metadata().unwrap()["config"], expected);
         let verify = |state: &Snapshot| {
-            assert!(state.config.is_none() && state.effective_config().is_none());
+            assert!(state.mode.compile_view().config.is_none() && state.effective_config().is_none());
             assert_eq!(json!(state.direct_config().unwrap()), expected);
             let config = state.effective_execution_config().unwrap();
             assert_eq!(config.model, "mock/model");
@@ -89,9 +89,12 @@ fn direct_keeps_only_the_chosen_profile_regardless_of_compile_preferences() {
             use crate::engine::PiConfig;
             assert_eq!(config.graph_isolation(), None);
             assert_eq!(config.planner_feedback(), None);
-            assert!(state.plan.is_none() && state.graph.nodes.is_empty() && state.graph.edges.is_empty());
+            assert!(state.mode.compile_view().plan.is_none() && state.mode.compile_view().graph.nodes.is_empty() && state.mode.compile_view().graph.edges.is_empty());
             assert!(config.environment.is_none());
-            assert_eq!(state.isolated_workspaces, Some(false));
+            assert!(matches!(&state.mode, crate::model::RunData::Direct(_)));
+            assert!(state.mode.compile().is_none());
+            assert!(state.mode.compile_view().isolated_workspaces.is_none());
+            assert_eq!(crate::snapshot_view::checkpoint_projection(state)["isolatedWorkspaces"], false);
             assert!(state.execution_admitted() && !state.approved());
             assert_eq!(state.events.len(), 1);
             assert!(matches!(state.events[0].kind, EventKind::DirectOpened { literal_slash: true, .. }));

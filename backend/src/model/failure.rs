@@ -29,7 +29,7 @@ wire_enum! {
 
 impl super::NodeState {
     pub(crate) fn failure(&self) -> Option<FailureKind> {
-        matches!(self.status.as_str(), "failed" | "blocked")
+        self.status.failed_or_blocked()
             .then(|| self.failure_kind.unwrap_or(FailureKind::Unknown))
     }
 }

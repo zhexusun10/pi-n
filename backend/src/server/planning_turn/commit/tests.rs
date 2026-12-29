@@ -18,7 +18,7 @@ fn approved() -> (tempfile::TempDir, Arc<Service>) {
 
 fn publish(service: &Service) {
     let mut runtime = service.runtime.lock().unwrap();
-    let repository = runtime.state.config.as_ref().unwrap().repository.clone();
+    let repository = runtime.state.mode.compile_view().config.as_ref().unwrap().repository.clone();
     service.driving.store(true, Ordering::SeqCst);
     runtime
         .emit(EventKind::PublicationStarted {
@@ -36,10 +36,10 @@ fn drain(service: &Arc<Service>) -> mpsc::Receiver<(Lifecycle, ApiResult<()>)> {
     let (done, result) = mpsc::channel();
     thread::spawn(move || {
         let runtime = service.runtime.lock().unwrap();
-        let mut changed = runtime.state.graph.clone();
+        let mut changed = runtime.state.mode.compile_view().graph.clone();
         changed.nodes[0].task = "replace".into();
         let plan =
-            RevisionPlan::prepare(changed, &turn.owner, runtime.state.config.as_ref().unwrap())
+            RevisionPlan::prepare(changed, &turn.owner, runtime.state.mode.compile_view().config.as_ref().unwrap())
                 .unwrap();
         // No competing commit can enter until the gate has observed the
         // generation and released the Run (or returned without waiting).
@@ -153,7 +153,7 @@ fn writer_terminal_unblocks_revision_but_cannot_undo_a_new_user_pause() {
 fn begin_merger(runtime: &mut Runtime) -> String {
     let id = Uuid::new_v4().to_string();
     let execution = serde_json::from_value(serde_json::json!({
-        "id":id, "node":"merge:task", "attempt":1, "revision":1,
+        "id":id, "node":"merge:task", "mergerTarget": crate::model::MergerTarget::Node("task".into()), "attempt":1, "revision":1,
         "sessionId":"merge", "worktree":"source", "before":"base",
         "status":"running", "startedAt":1
     }))
@@ -239,16 +239,16 @@ fn lost_terminal_fails_closed_only_for_the_affected_writer() {
             RevisionPlan::prepare(
                 graph,
                 &runtime.state.run_id,
-                runtime.state.config.as_ref().unwrap(),
+                runtime.state.mode.compile_view().config.as_ref().unwrap(),
             )
             .unwrap()
         };
-        let unaffected = plan(runtime.state.graph.clone());
+        let unaffected = plan(runtime.state.mode.compile_view().graph.clone());
         assert!(matches!(
             unaffected.gate(&runtime).unwrap(),
             RevisionGate::Ready(_)
         ));
-        let mut changed = runtime.state.graph.clone();
+        let mut changed = runtime.state.mode.compile_view().graph.clone();
         changed.nodes[0].task = "replace".into();
         let affected = plan(changed);
         assert!(matches!(

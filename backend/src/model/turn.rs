@@ -1,18 +1,18 @@
 //! A turn's intent governs its incoming edges and review protocol. A retry
 //! keeps the intent of its own attempt, even across workspace changes.
-use super::{Event, EventKind, FailureKind, NodeState, PendingNodeMessage, RunPhase, Snapshot};
-use crate::compiler::DependencyIndex;
+use super::{Event, EventKind, FailureKind, NodePhase, NodeState, PendingNodeMessage, RunPhase, Snapshot};
 use std::collections::BTreeSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum TurnIntent {
     /// A regular Direct or DAG turn. Standalone denotes a detached DAG follow-up.
+    #[default]
     Scheduled,
     Standalone,
 }
 
 impl TurnIntent {
-    fn from_standalone(standalone: bool) -> Self {
+    pub(super) fn from_standalone(standalone: bool) -> Self {
         if standalone {
             Self::Standalone
         } else {
@@ -26,13 +26,13 @@ impl NodeState {
     /// Admission takes the entire queue. Replay may claim only a subset.
     pub(crate) fn pending_intent(&self) -> TurnIntent {
         TurnIntent::from_standalone(
-            self.source_direct_recovery || self.pending_messages.iter().any(|m| m.source_direct),
+            self.turn.intent() == TurnIntent::Standalone || self.pending_messages.iter().any(|m| m.source_direct),
         )
     }
 
     pub(super) fn claim_turn(&mut self, sequences: Option<&[i64]>, dag: bool) -> TurnIntent {
         let sequences = sequences.unwrap_or_default();
-        let mut standalone = std::mem::take(&mut self.source_direct_recovery);
+        let mut standalone = self.turn.claim() == TurnIntent::Standalone;
         let messages = self.pending_messages.extract_if(.., |message| {
             let take = sequences.contains(&message.sequence);
             standalone |= take && message.source_direct;
@@ -47,11 +47,11 @@ impl NodeState {
     }
 
     pub(crate) fn admission_blocked(&self) -> bool {
-        self.status == "blocked" && self.failure() == Some(FailureKind::Admission)
+        self.status == NodePhase::Blocked && self.failure() == Some(FailureKind::Admission)
     }
 
     pub(crate) fn dependency_blocked(&self) -> bool {
-        self.status == "blocked" && self.failure() == Some(FailureKind::UpstreamBlocked)
+        self.status == NodePhase::Blocked && self.failure() == Some(FailureKind::UpstreamBlocked)
     }
 }
 
@@ -83,8 +83,9 @@ impl Snapshot {
     /// writers have no commit to compare; standalone turns have no baseline.
     /// Some(empty) still means the producer's own publication is obsolete.
     pub(crate) fn changed_dependents(&self, node: &str, head: &str) -> Option<BTreeSet<String>> {
+        if !self.is_compile() { return None; }
         let baseline = self.nodes.get(node)?.baseline_head.as_deref()?;
-        if baseline == head && !(head.is_empty() && self.planner_workspaces()) {
+        if baseline == head && !head.is_empty() {
             return None;
         }
         let mut descendants = self.affected_nodes(node);
@@ -112,27 +113,26 @@ impl Snapshot {
     /// A completed intermediate result is provisional while an upstream turn
     /// may still change it. Dispatch and targeted retries must agree on which
     /// graph inputs are usable. Standalone turns don't consume graph inputs.
-    pub(crate) fn unready_graph_inputs<'a>(
-        &'a self,
-        children: &DependencyIndex<'a>,
-    ) -> BTreeSet<&'a str> {
+    pub(crate) fn unready_graph_inputs(&self) -> BTreeSet<&str> {
+        let compiled = self.compiled_graph();
         let completed = |id: &str| {
             self.nodes
                 .get(id)
-                .is_some_and(|node| node.status == "completed")
+                .is_some_and(|node| node.status == NodePhase::Completed)
         };
         let mut unready = BTreeSet::new();
         // The graph owns membership. A missing projection cannot prove
         // completion or make a dependency disappear from a recovery hint.
-        let mut pending: Vec<_> = self
-            .graph
+        let mut pending: Vec<_> = compiled
+            .graph()
             .nodes
             .iter()
             .filter(|node| !completed(&node.id))
             .map(|node| node.id.as_str())
             .collect();
         while let Some(parent) = pending.pop() {
-            for &child in children.neighbors(parent) {
+            for child in compiled.children(parent) {
+                let child = child.as_str();
                 // Unfinished children are already roots of this walk.
                 if unready.insert(child) && completed(child) {
                     pending.push(child);
@@ -200,26 +200,26 @@ impl Snapshot {
         self.phase == RunPhase::Running
             || (self.phase == RunPhase::Followup
                 && self.plan_type() == Some("graph")
-                && self.planner_workspaces())
+                && self.is_compile())
     }
 
     /// Only unfinished graph work can keep a turn on a completed node in the graph.
     pub(crate) fn only_standalone_work(&self) -> bool {
-        self.feedback.pending.is_empty()
+        self.mode.compile_view().feedback.pending.is_empty()
             && self
                 .nodes
                 .iter()
-                .all(|(name, node)| match node.status.as_str() {
-                    "waiting" | "dirty" => node.pending_intent() == TurnIntent::Standalone,
-                    "blocked" if node.dependency_blocked() => false,
+                .all(|(name, node)| match node.status {
+                    NodePhase::Waiting | NodePhase::Dirty => node.pending_intent() == TurnIntent::Standalone,
+                    NodePhase::Blocked if node.dependency_blocked() => false,
                     // Admission can block before Started claims the question.
                     // In that case the previous attempt belongs to an older turn.
-                    "blocked" if node.pending_intent() == TurnIntent::Standalone => true,
-                    "completed"
+                    NodePhase::Blocked if node.pending_intent() == TurnIntent::Standalone => true,
+                    NodePhase::Completed
                         if node
                             .head
                             .as_ref()
-                            .is_none_or(|head| !self.published.needs_writeback(head)) =>
+                            .is_none_or(|head| !self.mode.compile_view().published.needs_writeback(head)) =>
                     {
                         true
                     }
@@ -238,7 +238,7 @@ impl Snapshot {
         if !self.only_standalone_work() {
             return false;
         }
-        if !self.planner_workspaces()
+        if !self.is_compile()
             && matches!(self.phase, RunPhase::Followup | RunPhase::NeedsAttention)
         {
             return true;
@@ -264,9 +264,9 @@ impl Snapshot {
         if turn.pending_intent() == TurnIntent::Standalone {
             return TurnIntent::Standalone;
         }
-        let standalone = match turn.status.as_str() {
-            "completed" => self.after_graph_delivery(),
-            "failed" | "running" | "blocked" if !turn.dependency_blocked() => self
+        let standalone = match turn.status {
+            NodePhase::Completed => self.after_graph_delivery(),
+            NodePhase::Failed | NodePhase::Running | NodePhase::Blocked if !turn.dependency_blocked() => self
                 .latest_attempt(node)
                 .is_some_and(|e| self.is_standalone(e)),
             _ => false,

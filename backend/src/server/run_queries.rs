@@ -143,7 +143,7 @@ fn historical_queries_enforce_weight_and_never_reinsert_invalidated_slots() {
 fn needs_owner(state: &Snapshot) -> bool {
     Runtime::is_run_active(state)
         || state.scheduling_in_progress()
-        || state.review_graph.is_some()
+        || state.mode.compile_view().review_graph.is_some()
 }
 
 pub(super) fn load(reader: &Store, id: &str) -> ApiResult<Snapshot> {

@@ -49,7 +49,7 @@ impl Runtime {
             let graph_roots = roots.iter()
                 .filter(|name| !source_direct_nodes.contains(name))
                 .map(String::as_str);
-            let mut scope = crate::compiler::DependencyIndex::children(&self.state.graph)
+            let mut scope = self.state.compiled_graph().child_index()
                 .reachable(graph_roots);
             scope.extend(source_direct_nodes.iter().cloned());
             scope
@@ -61,10 +61,10 @@ impl Runtime {
         let own_blocks = std::cell::OnceCell::new();
         recovery.retain(|name| {
             self.state.nodes.get(name).is_some_and(|node| {
-                matches!(node.status.as_str(), "failed" | "blocked")
+                node.status.failed_or_blocked()
                     && ((!targeted && resume_failed)
                         || continuation_nodes.contains(name)
-                        || (node.status == "blocked"
+                        || (node.status == crate::model::NodePhase::Blocked
                             && !node.admission_blocked()
                             && !own_blocks.get_or_init(|| self.state.own_blocked_failures())
                                 .contains(name.as_str())))
@@ -150,7 +150,7 @@ impl Runtime {
                     .state
                     .nodes
                     .values()
-                    .any(|node| matches!(node.status.as_str(), "waiting" | "dirty")));
+                    .any(|node| node.status.ready()));
         let scope = if paused_work {
             RecoveryScope::InterruptedOnly
         } else {
@@ -197,7 +197,7 @@ impl Runtime {
                 }
             }
             let scheduled: Vec<_> = self.state.nodes.iter()
-                .filter(|(_, state)| matches!(state.status.as_str(), "waiting" | "dirty"))
+                .filter(|(_, state)| state.status.ready())
                 .map(|(name, _)| name.clone()).collect();
             for name in scheduled { self.check_opening_recovery(&name, false)?; }
             self.source_repository()?.ok_or("Missing config")?;
@@ -217,7 +217,7 @@ impl Runtime {
     ) -> Result<bool, String> {
         self.check_opening_recovery(node, true)?;
         let state = self.state.nodes.get(node).ok_or("Select a node")?;
-        if !matches!(state.status.as_str(), "waiting" | "dirty" | "blocked") {
+        if !state.status.pending() {
             return Ok(false);
         }
         if !self.state.execution_admitted() {
@@ -283,9 +283,9 @@ impl Runtime {
         let writer = self.state.latest_attempt(node)
             .filter(|writer| writer.session_id == session)
             .ok_or("The prepared Pi input belongs to another writer")?;
-        if !matches!(state.status.as_str(), "completed" | "failed")
-            || !state.pending_messages.is_empty() || state.edit_execution_id.is_some()
-            || state.feedback_continuation.is_some() || self.launches.contains_key(node)
+        if !matches!(state.status, crate::model::NodePhase::Completed | crate::model::NodePhase::Failed)
+            || !state.pending_messages.is_empty() || state.turn.reserved_input()
+            || self.launches.contains_key(node)
         {
             return Err("The node is not ready for a prepared Pi input".into());
         }
@@ -354,8 +354,8 @@ impl Runtime {
         let changed = "Conversation changed. Reload before editing this message.";
         let [pending] = state.pending_messages.as_slice() else { return Err(changed.into()) };
         if pending.sequence != sequence || pending.instruction != old_text.trim()
-            || state.status != "dirty" || state.edit_execution_id.is_some()
-            || !state.feedback_inputs.is_empty() || state.feedback_continuation.is_some()
+            || state.status != crate::model::NodePhase::Dirty || state.turn.reserved_input()
+            || !state.feedback_inputs.is_empty()
             || !self.state.events.iter().rev().any(|event| event.sequence == sequence && matches!(
                 &event.kind, EventKind::Invalidated {
                     target, human: true, prepared_session: None, workspace: None, ..
@@ -454,11 +454,9 @@ impl Runtime {
         }) {
             return Err("Wait for dependent nodes and feedback repairs to finish before updating this node".into());
         }
-        if self.state.mergers.iter().any(|merger| {
+        if self.state.mode.compile_view().mergers.iter().any(|merger| {
             merger.status == "running"
-                && merger
-                    .node
-                    .strip_prefix("merge:")
+                && merger.merger_node()
                     .is_some_and(|target| self.affected_writer(target, &affected))
         }) {
             return Err("Wait for running mergers in this branch before updating this node".into());

@@ -38,18 +38,18 @@ fn run_is_stale_reclaimable(state: &Snapshot) -> bool {
     ) {
         return false;
     }
-    if state.nodes.values().any(|node| node.status == "running")
+    if state.nodes.values().any(|node| node.status == crate::model::NodePhase::Running)
         || state
             .executions
             .iter()
-            .chain(&state.mergers)
+            .chain(&state.mode.compile_view().mergers)
             .any(|execution| execution.status == "running")
         || state
-            .published.execution
+            .mode.compile_view().published.execution
             .as_ref()
             .is_some_and(|execution| execution.status == "running")
         || state
-            .planning
+            .mode.compile_view().planning
             .as_ref()
             .is_some_and(|planning| planning.status.as_deref() == Some("running"))
     {
@@ -62,7 +62,7 @@ fn run_is_stale_reclaimable(state: &Snapshot) -> bool {
         || state
             .nodes
             .values()
-            .any(|node| matches!(node.status.as_str(), "failed" | "blocked"))
+            .any(|node| node.status.failed_or_blocked())
 }
 
 /// Never let `--stale-days` delete a workspace whose atomic publication

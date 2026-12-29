@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { GraphWorkbench } from "../../src/components/views/GraphWorkbench";
+import { fixtureGraphView } from "./graph-view";
 import { executionFixture } from "./execution";
 import { runFixture, workerActivity } from "./run-snapshot.ts";
 import { workbenchDefaults } from "./workbench";
@@ -92,6 +93,7 @@ function Fixture() {
       state.nodes.sibling = { status: "completed", canResume: false, revision: 1, head: null, instruction: "", error: null };
     }
     state.mergers = [{ ...state.executions[0], id: "merger-execution", node: publicationMerger ? "merger" : "merge:task",
+      mergerTarget: publicationMerger ? { kind: "publication" } : { kind: "node", value: "task" },
       composer: mergerRunning ? "steer" : mergerStatus === "failed" ? "continue" : "read_only",
       status: mergerStatus, sessionId: "merger-session", completedAt: mergerRunning ? null : 2 }];
     if (writer) {
@@ -108,6 +110,11 @@ function Fixture() {
       repository: "/mock", heads: ["head"], status: mergerRunning ? "merging" : publicationFailed ? "failed" : "completed",
       head: null, error: publicationFailed ? "Publication interrupted" : null, startedAt: 1, completedAt: null,
     };
+  }
+  if (graph) {
+    state.workbench.graphView = fixtureGraphView(state.graph, {
+      publication: publicationMerger ? { producers: ["task"], consumers: [], handoff: !!writer } : undefined,
+    });
   }
   const selected = mode === "publication-main" || planner ? "" : publicationMerger ? "merger:publication" : nodeMerger ? "merger:task" : graph ? "task" : "";
   const { capabilities, eventCursor, canResume, canContinuePlanner, activityFacts, turnOutcome, approvalSequence,

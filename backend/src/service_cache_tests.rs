@@ -322,7 +322,7 @@ fn private_checkout_space_does_not_gate_graph_creation_or_draft_isolation() {
         &draft_service,
     )
     .unwrap();
-    assert!(edited.config.unwrap().isolated_workspaces_enabled);
+    assert!(edited.mode.compile_view().config.clone().unwrap().isolated_workspaces_enabled);
     assert!(edited.executions.is_empty());
     assert!(crate::workspace::shadow_repo_if_exists(&source)
         .unwrap()
@@ -595,13 +595,13 @@ fn workspace_deletion_rejects_active_runs_without_partially_removing_other_conve
     {
         let mut runtime = active.runtime.lock().unwrap();
         let execution = serde_json::from_value(serde_json::json!({
-            "id":Uuid::new_v4(), "node":"merger", "revision":1, "attempt":1, "sessionId":"s",
+            "id":Uuid::new_v4(), "node":"merger", "mergerTarget": crate::model::MergerTarget::Publication, "revision":1, "attempt":1, "sessionId":"s",
             "startedAt":1, "worktree":"", "before":"", "status":"running"
         })).unwrap();
         runtime.emit(EventKind::MergerStarted { execution }).unwrap();
     }
     assert!(delete_workspace(source.to_string_lossy().into_owned(), &primary).is_err());
-    assert_eq!(active.runtime.lock().unwrap().state.mergers[0].status, "running");
+    assert_eq!(active.runtime.lock().unwrap().state.mode.compile_view().mergers[0].status, "running");
     let root = primary.runtime.lock().unwrap().root.clone();
     invalidate_service_cache(&root, None);
 }

@@ -215,9 +215,9 @@ function StatusStrip({ statuses }: { statuses: (TextRow | NativeRow)[] }) {
             inert={state === "hidden"} aria-hidden={state === "hidden" || undefined}>
             <div className="prompt-status-line">
               {"label" in row ? <DisplayRow row={row} /> : <SessionTui screen={row.key} inline />}
-              <button type="button" className="prompt-status-action" aria-label={action} title={action}
+              <button type="button" className="prompt-status-action" aria-label={action}
                 onMouseDown={event => event.preventDefault()} onClick={() => togglePin(row.key)}>
-                <X size={13} /><Pin size={12} />
+                <X size={12} /><Pin size={11} />
               </button>
             </div>
           </div>;

@@ -33,7 +33,7 @@ fn dag_review_does_not_hold_ready_work_until_a_rejection() {
     assert_eq!(rt.state.nodes["slow"].status, "running");
     finish_shared(&mut rt, &review, "needs work\n<FEEDBACK>");
     assert!(rt.jobs().unwrap().is_empty());
-    assert_eq!(rt.state.feedback.pending.len(), 1);
+    assert_eq!(rt.state.mode.compile_view().feedback.pending.len(), 1);
     rt.finish(&peers[0].execution, Err("stopped for feedback".into()))
         .unwrap();
     let repair = rt.jobs().unwrap().remove(0);
@@ -153,7 +153,7 @@ fn dag_review_with_sealed_inputs_can_run_beside_an_unrelated_publication() {
     prepare_private(&mut rt, &mut review);
     finish_private(&mut rt, &roots[0], "producer.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
-    let heads = rt.state.publication.as_ref().unwrap().heads.clone();
+    let heads = rt.state.mode.compile_view().publication.as_ref().unwrap().heads.clone();
     assert_eq!(heads.len(), 1);
     finish_private(&mut rt, &review, "notes.txt", "repair\n<FEEDBACK>");
     let mut repair = rt.jobs().unwrap().remove(0);
@@ -166,7 +166,7 @@ fn dag_review_with_sealed_inputs_can_run_beside_an_unrelated_publication() {
     let mut recheck = rt.jobs().unwrap().remove(0);
     assert_eq!(recheck.execution.node, "review");
     prepare_private(&mut rt, &mut recheck);
-    assert_eq!(rt.state.publication.as_ref().unwrap().heads, heads);
+    assert_eq!(rt.state.mode.compile_view().publication.as_ref().unwrap().heads, heads);
     deliver_batch(&mut rt);
     assert!(source.join("producer.txt").exists() && !source.join("fixed.txt").exists());
 }
@@ -201,7 +201,7 @@ fn dag_review_waits_for_publication_of_its_own_target() {
 
     finish_private(&mut rt, &review, "notes.txt", "repair\n<FEEDBACK>");
     assert!(rt.jobs().unwrap().is_empty());
-    assert_eq!(rt.state.feedback.pending.len(), 1);
+    assert_eq!(rt.state.mode.compile_view().feedback.pending.len(), 1);
     assert_eq!(rt.state.nodes["owner"].status, "completed");
     deliver_batch(&mut rt);
     assert!(!source.join("notes.txt").exists());

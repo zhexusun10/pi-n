@@ -75,6 +75,7 @@ interface GraphWorkbenchProps extends Omit<MessageActions, "onEditMessage">, Ste
   followUpQueue?: Array<{ id: string; text: string; node?: string; timestamp: number }>;
   onCancelFollowUp?: (id: string) => void;
   onEditMessage?: (session: EditSession) => void;
+  onPreviewManualNode: React.ComponentProps<typeof CreateNodeForm>["onPreview"];
   onAddManualNode: (runId: string, request: ManualNodeRequest) => Promise<boolean>;
   onUpdateUnstartedNodeTask: (runId: string, node: string, oldTask: string, task: string, branchSequence: number) => Promise<boolean>;
   onOpenEditor: () => void;
@@ -405,7 +406,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
           {creatingNode ? (
             <CreateNodeForm key={state.runId} state={state} saving={!!editor.savingNodeId} busy={busy} manual={manual}
               feedbackEnabled={state.config ? undefined : config.feedbackEnabled} onCancel={editor.cancel}
-              onRequestConfirmation={onRequestConfirmation} onSave={editor.save} />
+              onPreview={props.onPreviewManualNode} onRequestConfirmation={onRequestConfirmation} onSave={editor.save} />
           ) : nodeView ? (
             <NodeConversationView {...conversation} {...viewport.node} {...node} {...editor.task} selectedNode={selectedNode}
               setSelected={setSelected} setSelectedMergerId={setSelectedMergerId}

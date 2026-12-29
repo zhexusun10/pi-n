@@ -353,7 +353,7 @@ fn one_failed_signal_does_not_skip_a_worker_or_change_acceptance() {
     assert!(left.tree.interruption_kind(None, status).is_none());
     rt.finish(&workers[0], Ok((String::new(), "late success".into()))).unwrap();
     let replay = rt.store.load(&active).unwrap();
-    assert!(replay.paused && replay.publication.is_none());
+    assert!(replay.paused && replay.mode.compile_view().publication.is_none());
     assert!(replay.events.iter().any(|e| matches!(&e.kind, EventKind::Failed {
         execution_id: Some(id), error, ..
     } if id == &workers[1].id && error.kind() == FailureKind::UserStopped)));

@@ -1,6 +1,6 @@
 import { t } from "./i18n/index.ts";
 export type Status = "waiting" | "running" | "paused" | "blocked" | "completed" | "failed" | "dirty";
-import type { Config, Graph, Intervention, PendingWork, ReplyCheckpoint, RoleModelConfig } from "./services/apiContract.generated";
+import type { Config, Graph, GraphView, Intervention, PendingWork, ReplyCheckpoint, RoleModelConfig } from "./services/apiContract.generated";
 export type {
   Config, ConversationModelConfig, DirectConfig, Graph, GraphEdge, GraphNode, ModelRole, Plan, ReplyCheckpoint, RoleModelConfig,
 } from "./services/apiContract.generated";
@@ -58,14 +58,12 @@ export interface SessionContext {
 
 export type FileChangeStatus = FileChangeItem["status"];
 
-/** A changed file plus the conversation scope that owns it. The backend uses
- * the execution IDs first, then the owning nodes, before falling back to the
- * Run's source repository. */
+/** A changed file plus its execution scope and server-issued owner identities. */
 export interface OpenWorkspaceFileRequest {
   runId: string;
   path: string;
   executionIds?: string[];
-  nodes?: string[];
+  owners?: FileChangeItem["owners"];
 }
 
 /** A local change belongs to a checkout and one side of its index, not a Run. */
@@ -76,17 +74,13 @@ export interface LocalFileRequest {
   staged: boolean;
 }
 
-export interface FileDiffRequest {
-  runId: string;
-  path: string;
+export interface FileDiffRequest extends OpenWorkspaceFileRequest {
   oldPath?: string;
   status?: FileChangeStatus;
-  executionIds?: string[];
-  nodes?: string[];
 }
 
 export type {
-  Bootstrap, DiffLineKind, Execution, FileChangeItem, FileChangeSummary, FileDiffLine, FileDiffResult,
+  Actor, MergerTarget, Bootstrap, DiffLineKind, Execution, FileChangeItem, FileChangeSummary, FileDiffLine, FileDiffResult,
   GitBranchStatus, HostPreflight, LocalFileChanges, ManualNodeConfirmation, ManualNodeRequest,
   PlannerPrefix, PlanningSummary, RuntimeActivity, SkillItem, Snapshot as WireSnapshot, WorkspaceDirectory,
 } from "./services/apiContract.generated";
@@ -101,6 +95,9 @@ type DecisionFields = "workbench" | "eventCursor" | "activityFacts" | "capabilit
 export type DisplayFields = Omit<WireSnapshot, DecisionFields>;
 export type HistoryTrace = Readonly<DisplayFields & { [P in DecisionFields]?: never }>;
 export type LocalSnapshot = DisplayFields & {
+  /** Uncommitted server projection for the foreground Planner draft. */
+  previewGraphView?: GraphView;
+} & {
   // A revoked view may keep display cues, never action grants.
   [P in DecisionFields]?: P extends "workbench" ? WireSnapshot[P] : P extends "canResume" | "canContinuePlanner" ? false : never
 };
@@ -123,7 +120,7 @@ export interface GraphEvent {
   prepared_session?: string;
   // The backend owns verification of the edit's session boundary.
   session_cut?: object;
-  invalidated?: string[]; removed_nodes?: string[]; retained_steer_sequences?: number[]; planner_cut?: PlannerCut; user_turn_offset?: number; path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; reason?: string; queued?: true; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; selected_version?: number; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
+  invalidated?: string[]; removed_nodes?: string[]; retained_steer_sequences?: number[]; planner_cut?: PlannerCut; user_turn_offset?: number; path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node" | "mergerTarget">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; reason?: string; queued?: true; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; selected_version?: number; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
 export interface Publication { repository: string; heads: string[]; status: "publishing" | "merging" | "completed" | "failed"; head: string | null; error: string | null; startedAt: number; completedAt: number | null }
 export interface TokenUsage {
   /** Included in totals, but not in the foreground cache hit rate. */
@@ -218,7 +215,6 @@ export const emptySnapshot: LocalSnapshot & { runId: "" } = {
 };
 
 /** Preferred publication helper-card ID; projections disambiguate collisions with task IDs. */
-export const publicationMergerCardId = "merger:publication";
 
 export const example: Graph = {
   nodes: [
@@ -282,6 +278,8 @@ export interface ChatMessage {
   node?: string;
   /** Distinguishes optimistic task and Merger turns when their wire node tags collide. */
   conversationKind?: "task" | "merger";
+  /** A local continuation addresses the prior Merger until its new writer is known. */
+  mergerPredecessorId?: string;
   executionId?: string;
   /** Absolute cursor in executionId's durable log, never a text-match index. */
   userTurnOffset?: number;
@@ -339,7 +337,7 @@ export type PlanStreamEvent =
   | { type: "run_started"; runId: string; planningId?: string }
   | { type: "planning_recovery"; runId: string; planningId: string }
   | { type: "route_decision"; planType: "graph" }
-  | { type: "graph_preview"; graph: Graph }
+  | { type: "graph_preview"; graph: Graph; graphView: GraphView; eventCursor: number }
   | { type: "planner"; raw?: string; event?: PlannerAgentEvent }
   | { type: "complete"; snapshot: WireSnapshot; completedPlanningId?: string }
   | { type: "error"; error?: string; planningId?: string; summary?: PlanningSummary };

@@ -173,7 +173,7 @@ fn closed_input_persists_role_scoped_failures_before_answering_and_replaying_ret
         .unwrap()
         .emit(EventKind::MergerStarted {
             execution: serde_json::from_value(json!({
-                "id":owner, "node":"merger", "sessionId":owner, "worktree":"", "startedAt":1,
+                "id":owner, "node":"merger", "mergerTarget": crate::model::MergerTarget::Publication, "sessionId":owner, "worktree":"", "startedAt":1,
                 "revision":1, "attempt":1, "before":"", "status":"running", "output":""
             }))
             .unwrap(),
@@ -486,7 +486,7 @@ fn delivery_identity_sdk_branch_contract() {
     service.planning.store(false, Ordering::SeqCst);
     {
         let mut runtime = service.runtime.lock().unwrap();
-        let mut planning = runtime.state.planning.clone().unwrap();
+        let mut planning = runtime.state.mode.compile_view().planning.clone().unwrap();
         planning.status = Some("failed".into());
         planning.goal = Some(runtime.state.original_goal.clone());
         planning.repository = Some(config.repository.clone());
@@ -649,7 +649,7 @@ fn planner_retries_replay_only_the_original_attempt_and_payload_after_replacemen
             user_turn_offset: None,
             error: None,
         }).unwrap();
-        let mut summary = rt.state.planning.clone().unwrap();
+        let mut summary = rt.state.mode.compile_view().planning.clone().unwrap();
         summary.status = Some("failed".into());
         rt.emit(EventKind::PlanningFailed { planning: summary.clone() }).unwrap();
         summary.planning_id = next.clone();
@@ -666,7 +666,7 @@ fn planner_retries_replay_only_the_original_attempt_and_payload_after_replacemen
         let receipt = dispatch_control(serde_json::from_value(original.clone()).unwrap(), &service);
         if action == "steer_planner" {
             let receipt = receipt.unwrap();
-            assert_eq!(receipt.planning_id.as_deref(), Some(next.as_str()));
+            assert_eq!(receipt.mode.compile_view().planning_id.as_deref(), Some(next.as_str()));
             let key = DeliveryTarget::Planner(first.as_str()).request(&request_id);
             assert_eq!(key.status(&receipt), Some(DeliveryStatus::Queued));
         } else {
@@ -808,7 +808,7 @@ printf '%s\n' '{{"type":"message_end","message":{{"role":"assistant","content":[
         let runtime = service.runtime.lock().unwrap();
         (
             runtime.state.run_id.clone(),
-            runtime.state.planning_id.clone().unwrap(),
+            runtime.state.mode.compile_view().planning_id.clone().unwrap(),
         )
     };
     fs::write(&start, "start").unwrap();

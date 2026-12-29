@@ -1,6 +1,7 @@
 import { homeFixture, planningActivity, runFixture, workerActivity } from "./fixtures/run-snapshot.ts";
 import { fixturePoll, completeFrame, fixtureEpoch, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
+import { fixtureGraphView } from "./fixtures/graph-view.ts";
 import { expect } from "@playwright/test";
 import { fixtureSummaries, fixtureFileChanges } from "./fixtures/current-api.mjs";
 import test, { before, after } from "node:test";
@@ -999,8 +1000,8 @@ test("Planner shows generated tools immediately and moves a queued steer only wh
         models: [{ provider: "test", id: "model", name: "Model", available: true, api: "mock", contextWindow: 1000,
           thinkingLevels: ["medium", "high"], thinkingLevelFallbacks: {} }], warning: null }; break;
       case "composer_models":
-        snapshot = { ...snapshot, ...runFixture(snapshot.runId, 4, planningActivity),
-          events: [...snapshot.events, { type: "conversation_models_updated", sequence: 4, timestamp: 4, nodes: [] }],
+        snapshot = { ...snapshot, ...runFixture(snapshot.runId, 5, planningActivity),
+          events: [...snapshot.events, { type: "conversation_models_updated", sequence: 5, timestamp: 5, nodes: [] }],
           modelConfig: { ...config, roleModels: { planner: body.settings } } };
         result = snapshot; break;
       case "composer_command":
@@ -1071,6 +1072,9 @@ test("Planner shows generated tools immediately and moves a queued steer only wh
       args: { nodes: [{ id: "preview", task: "Live draft task" }] } });
     emit({ type: "tool_execution_end", toolCallId: "preview-node", toolName: "edit_graph", isError: false,
       result: { content: [{ type: "text", text: 'Successfully created node "preview".' }], details: {} } });
+    const graph = { nodes: [...initial.graph.nodes, { id: "preview", task: "Live draft task" }], edges: [] };
+    const graphView = fixtureGraphView(graph, { layers: [["worker", "preview"]] });
+    stream.write(`event: graph_preview\ndata: ${JSON.stringify({ graph, graphView, eventCursor: 4 })}\n\n`);
     const preview = page.locator('.graph-canvas .react-flow__node[data-id="preview"]');
     await preview.waitFor();
     await input.fill("/thinking high"); await input.press("Escape"); await input.press("Enter");

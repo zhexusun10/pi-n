@@ -168,7 +168,7 @@ impl Runtime {
         } else {
             self.instruction_delivery(&node.id)
         };
-        let feedback = state.feedback_continuation.as_ref();
+        let feedback = state.turn.feedback_continuation();
         let dispatched = feedback.is_some_and(|notice| notice.dispatched);
         let mut images = match source {
             InputSource::Bound { input, .. } => input.images.map(<[_]>::to_vec),
@@ -195,7 +195,7 @@ impl Runtime {
         // turn. A recovered attempt owns its original flag even after restart.
         let literal_slash = match &source {
             InputSource::Bound { input, .. } => input.literal_slash,
-            InputSource::NewSession | InputSource::FailedBeforeSession if self.is_serial() && state.edit_execution_id.is_none() => {
+            InputSource::NewSession | InputSource::FailedBeforeSession if self.is_serial() && state.turn.edit_execution_id().is_none() => {
                 matches!(self.state.events.first().map(|event| &event.kind),
                     Some(EventKind::DirectOpened { literal_slash: true, .. }))
             }
@@ -247,7 +247,7 @@ impl Runtime {
                     format!("{}\n\n{prompt}", node.task)
                 }
                 Some(_) => with_instruction(),
-                None if state.human_instruction
+                None if state.turn.human_instruction()
                     && has_message_content(&state.instruction, Some(&images)) =>
                 {
                     state.instruction.clone()

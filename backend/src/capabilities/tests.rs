@@ -207,7 +207,7 @@ fn direct_entry_owns_the_first_dispatch_without_a_proposal() {
     let graph = check_all_cuts(&opening());
     assert!(!graph.execution_admitted());
     assert!(graph.approvable_draft());
-    assert_eq!(graph.graph.nodes[0].id, "task");
+    assert_eq!(graph.mode.compile_view().graph.nodes[0].id, "task");
     for origin in [Standalone, HomePrompt, HomePrepared, Imported] {
         let mut events = vec![direct_opening(origin)];
         let state = check_all_cuts(&events);
@@ -216,13 +216,14 @@ fn direct_entry_owns_the_first_dispatch_without_a_proposal() {
         assert!(state.execution_admitted() && !state.approved());
         assert_eq!(state.phase, RunPhase::Running);
         assert_eq!(state.nodes["task"].status, "waiting");
-        assert_eq!(state.isolated_workspaces, Some(false));
-        assert!(state.executions.is_empty() && state.plan.is_none());
-        assert!(state.config.is_none() && state.graph.nodes.is_empty());
+        assert!(state.mode.compile().is_none() && state.mode.direct().is_some());
+        assert_eq!(checkpoint_projection(&state)["isolatedWorkspaces"], false);
+        assert!(state.executions.is_empty() && state.mode.compile_view().plan.is_none());
+        assert!(state.mode.compile_view().config.is_none() && state.mode.compile_view().graph.nodes.is_empty());
         assert!(state.direct_config().is_some());
         let projection = state.projected_plan();
         assert_eq!(projection.as_ref().as_ref().unwrap().execution_batches, vec![vec!["task"]]);
-        assert!(state.planning.is_none() && state.planning_id.is_none());
+        assert!(state.mode.compile_view().planning.is_none() && state.mode.compile_view().planning_id.is_none());
         assert!(state.indexes.planning_turns.is_empty() && state.approval_sequence().is_none());
         assert!(!state.approvable_draft() && !state.editable_draft());
         let wire = snapshot_metadata(&state).unwrap();
@@ -444,6 +445,7 @@ fn source_is_optional_and_must_belong_to_the_settled_run() {
         json!({"sequence":state.event_cursor()}));
     let E::Started { mut execution, .. } = worker().remove(0) else { unreachable!() };
     execution.node = "merger".into();
+    execution.merger_target = Some(crate::model::MergerTarget::Publication);
     execution.id = "merge".into();
     events.push(E::MergerStarted { execution });
     events.push(E::MergerFinished {
@@ -461,7 +463,10 @@ fn literal_merger_worker_keeps_its_terminal_evidence_after_the_merger_finishes()
     graph.nodes[0].id = "merger".into();
     let E::Started { execution, .. } = &mut events[3] else { unreachable!() };
     execution.node = "merger".into();
-    let repair = crate::model::Execution { id: "repair".into(), ..execution.clone() };
+    let repair = crate::model::Execution {
+        id: "repair".into(), merger_target: Some(crate::model::MergerTarget::Publication),
+        ..execution.clone()
+    };
     events.splice(4..4, [
         E::MergerStarted { execution: repair },
         E::MergerFinished {

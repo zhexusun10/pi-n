@@ -5,7 +5,7 @@ use super::*;
 impl Runtime {
     fn has_single_consumer(&self, node: &str) -> bool {
         self.state
-            .graph
+            .mode.compile_view().graph
             .edges
             .iter()
             .filter(|edge| !edge.feedback && edge.from == node)
@@ -25,7 +25,7 @@ impl Runtime {
         let node = &self.state.nodes[&request.node.id];
         if request.target != DispatchTarget::Private
             || !matches!(previous.status.as_str(), "failed" | "resolved")
-            || node.edit_execution_id.is_some()
+            || node.turn.edit_execution_id().is_some()
             || node
                 .feedback_workspace
                 .as_ref()
@@ -105,7 +105,7 @@ impl Runtime {
             // opening, not a historical checkout. Compose normal sealed inputs
             // while keeping the failed attempt's session identity.
             target == DispatchTarget::Private
-                && !(state.edit_execution_id.is_some()
+                && !(state.turn.edit_execution_id().is_some()
                     && matches!(recovery.input, InputPlan::RecoverInitial(_))
                     && previous.input.is_none()
                     && self.unstarted_slot(previous))
@@ -142,11 +142,11 @@ impl Runtime {
             // A standalone edit branches the conversation, not the delivered
             // filesystem. Do not rewind even a not-yet-reclaimed checkout.
             let fresh_turn = state.pending_intent() == TurnIntent::Standalone
-                && (state.edit_execution_id.is_some() || previous_slot.is_none())
+                && (state.turn.edit_execution_id().is_some() || previous_slot.is_none())
                 && state
                     .head
                     .as_ref()
-                    .is_none_or(|head| !self.state.published.needs_writeback(head));
+                    .is_none_or(|head| !self.state.mode.compile_view().published.needs_writeback(head));
             let from_source =
                 Self::same_workspace_path(Path::new(&previous.worktree), resolved_repository);
             if !retained && (from_source || fresh_turn) {
@@ -247,7 +247,7 @@ impl Runtime {
             resolved_repository,
             target,
             preserved_workspace,
-            inherit_workspace && state.edit_execution_id.is_none(),
+            inherit_workspace && state.turn.edit_execution_id().is_none(),
         )?;
         let copy_from_workspace = if matches!(plan, WorkspacePlan::Compose)
             && !Path::new(&worktree).is_dir()
@@ -308,7 +308,7 @@ impl Runtime {
         let resolved_repository = request.repository;
         // Editing the transcript is not permission to restore an old native
         // layout. Only a private history input can request that preflight.
-        let restore_history = workspace_resume.is_some() && state.edit_execution_id.is_some();
+        let restore_history = workspace_resume.is_some() && state.turn.edit_execution_id().is_some();
         // No environment binding can consume historical layout evidence in
         // source mode. Do not walk/re-resolve private E/L history there.
         let environment_previous = config.environment.as_ref().and_then(|_| {
@@ -369,7 +369,7 @@ impl Runtime {
             }
             let selected = if let WorkspaceInput::CurrentSource = workspace.input {
                 self.state
-                    .environment_baseline
+                    .mode.compile_view().environment_baseline
                     .clone()
                     .ok_or("Environment baseline is missing")?
             } else if let Some(previous) = workspace_resume {
@@ -422,7 +422,7 @@ impl Runtime {
                 environment_sources.extend(inputs.iter().map(|(_, input)| input.clone()));
                 let baseline = self
                     .state
-                    .environment_baseline
+                    .mode.compile_view().environment_baseline
                     .as_ref()
                     .ok_or("Environment baseline is missing")?;
                 store.select_for_workspace(
@@ -434,13 +434,13 @@ impl Runtime {
                 )?
             } else {
                 self.state
-                    .environment_baseline
+                    .mode.compile_view().environment_baseline
                     .clone()
                     .ok_or("Environment was not explicitly initialized at approval")?
             };
             if self
                 .state
-                .environment_baseline
+                .mode.compile_view().environment_baseline
                 .as_ref()
                 .is_none_or(|baseline| baseline.domain != selected.domain)
             {
@@ -467,7 +467,7 @@ impl Runtime {
                     &[(node.id.clone(), selected)],
                     &execution.worktree,
                     self.state
-                        .environment_baseline
+                        .mode.compile_view().environment_baseline
                         .as_ref()
                         .ok_or("Environment baseline is missing")?,
                     environment_previous.as_ref(),

@@ -264,6 +264,14 @@ test("attachment requests preserve Run targeting and reject missing, legacy or t
     assert.equal(sent?.node, "merge:worker");
     assert.equal(sent?.attachmentId, id);
     assert.equal(commands.at(-1), "/api/write_workspace_attachment");
+    const owner = { runId, mergerId: "merger-attempt" };
+    assert.deepEqual(await attachmentApi.writeWorkspaceFile(file, "/repo", owner), result);
+    assert.equal(sent?.mergerId, owner.mergerId);
+    assert.equal(Object.hasOwn(sent!, "node"), false);
+    result = { success: true, name: file.name };
+    await attachmentApi.deleteWorkspaceFile(path, "/repo", owner);
+    assert.equal(sent?.mergerId, owner.mergerId);
+    assert.equal(Object.hasOwn(sent!, "node"), false);
     result = { name: file.name, path: windowsPath };
     assert.deepEqual(await attachmentApi.writeWorkspaceFile(file, "/repo", { runId: "", node: "" }), result);
     assert.equal(Object.hasOwn(sent!, "runId"), false, "a failed/empty conversation uploads without a Run ID");

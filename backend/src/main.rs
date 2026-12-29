@@ -47,12 +47,21 @@ fn main() {
         return;
     }
 
-    if std::env::args().nth(1).as_deref() == Some("--compile") {
+    if let Some(command @ ("--compile" | "--edit-graph")) = std::env::args().nth(1).as_deref() {
         let result = io::read_to_string(io::stdin())
             .map_err(serde_json::Error::io)
-            .and_then(|input| pi_n::compiler::compile_json(&input))
-            .and_then(serde_json::to_value);
-        println!("{}", result.unwrap_or_else(|error| serde_json::json!({ "diagnostics": [{ "code": "E000", "message": error.to_string() }] })));
+            .and_then(|input| match command {
+                "--edit-graph" => pi_n::compiler::edit_graph_json(&input),
+                _ => serde_json::to_string(&pi_n::compiler::compile_json(&input)?),
+            });
+        match result {
+            Ok(output) => println!("{output}"),
+            Err(error) => {
+                let mut response = serde_json::json!({ "diagnostics": [{ "code": "E000", "message": error.to_string() }] });
+                if command == "--edit-graph" { response["ok"] = false.into(); }
+                println!("{response}");
+            }
+        }
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("--cleanup-workspaces") {

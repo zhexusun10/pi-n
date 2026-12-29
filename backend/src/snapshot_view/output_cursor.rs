@@ -120,7 +120,7 @@ impl OutputCursor {
         outputs: &[(String, usize, bool)],
         metrics: bool,
     ) -> bool {
-        let collections = [&state.executions, &state.mergers];
+        let collections = [&state.executions, &state.mode.compile_view().mergers];
         for (id, _, _) in outputs {
             let Some(&(i, j)) = self.positions.get(id) else {
                 return false;
@@ -142,7 +142,7 @@ impl OutputCursor {
         requested: &str,
         version: &str,
     ) -> Result<Option<SnapshotDelta>, String> {
-        let collections: [&[Execution]; 2] = [&state.executions, &state.mergers];
+        let collections: [&[Execution]; 2] = [&state.executions, &state.mode.compile_view().mergers];
         if self.version != requested
             || self.run != state.run_id
             // A log-only patch can inherit decisions only from this exact

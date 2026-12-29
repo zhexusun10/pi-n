@@ -2,7 +2,7 @@
 //!
 //! Supports two compact projections over append-only Pi JSONL logs:
 //! - `Summary` (`projection=summary`, collapsed cards): strips tool return payloads,
-//!   thinking prose, large tool arguments, and streaming updates while retaining
+//!   thinking prose, and large tool arguments while retaining
 //!   assistant text, user turns (with exact original byte offsets), error
 //!   diagnostics, lifecycle markers, minimal tool metadata, and exact raw byte
 //!   ranges (`piNRawRange`) for targeted on-demand hydration.
@@ -1551,8 +1551,6 @@ pub(crate) fn compact_transcript_chunk(raw: &str, base_offset: usize, leading_fr
 }
 
 /// Compact a forward raw slice `[start_offset .. start_offset + raw.len()]`.
-/// When `reached_eof` is false, stops at the last newline so a JSONL line split
-/// by the forward read ceiling is resumed cleanly on the next poll.
 pub fn compact_forward_chunk_with_options(
     raw: &str,
     start_offset: usize,
@@ -1584,8 +1582,7 @@ pub fn compact_forward_chunk_with_options(
 
 /// Scan backward from `end` in raw chunks, projecting until `compact_limit` bytes
 /// of projected output have been produced, `0` is reached, or `MAX_COMPACT_RAW_SCAN_BYTES`
-/// of raw bytes have been inspected. Returns `(projected_content, start_offset)` where
-/// `start_offset` is aligned to an exact line boundary (or `0`).
+/// of raw bytes have been inspected. Returns `(projected_content, start_offset)`.
 pub fn compact_tail_pages_with_options<F>(
     end: usize,
     compact_limit: usize,
@@ -2544,7 +2541,7 @@ mod tests {
         assert!(projected.contains(r#""piNSubcommandWarning":true"#));
         assert!(projected.contains(r#""piNThinkingChars":4000"#));
 
-        // Hydrate the exact big tool_execution_end line and verify server-side truncation.
+        // Hydrate the exact big tool_execution_end line.
         let big_line: Value = projected
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -2652,7 +2649,6 @@ mod tests {
         assert_eq!(consumed, giant_fragment.len());
         assert!(out.is_empty());
 
-        // Tail scan stops at cap on a giant newline-free blob and still moves start_offset strictly backward.
         let blob = "B".repeat(2048);
         let (_text, start) = compact_tail_pages(blob.len(), 64, |before, _limit| {
             Ok((

@@ -1,6 +1,6 @@
 //! Best-effort snapshots of file contents for source-direct review.
 use super::{cache, direct_preview, file_diff, operations, within_deadline, FileChangeSummary};
-use crate::model::Execution;
+use crate::model::{Actor, Execution};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -399,7 +399,7 @@ pub(super) fn settle(run: &str, exec: &Execution) -> bool {
         (start, guard.run_generation(run), renames, paths)
     };
     let exec_id = exec.id.clone();
-    let node = exec.node.clone();
+    let owner = exec.actor();
     let deadline = Instant::now() + CAPTURE_TIMEOUT;
     let Some(Some(report)) = within_deadline(CAPTURE_TIMEOUT, move || {
         let mut after = capture(
@@ -424,7 +424,7 @@ pub(super) fn settle(run: &str, exec: &Execution) -> bool {
             start.capture,
             after,
             renames,
-            &node,
+            Some(&owner),
             &exec_id,
             deadline,
         )
@@ -450,7 +450,7 @@ fn compare(
     before: Capture,
     after: Capture,
     mut renames: BTreeMap<String, String>,
-    node: &str,
+    owner: Option<&Actor>,
     execution: &str,
     deadline: Instant,
 ) -> Option<Report> {
@@ -528,7 +528,7 @@ fn compare(
             (*path).to_owned(),
             old_path.cloned(),
             status,
-            node,
+            owner,
             execution,
         );
         row.source = Some(SOURCE.into());
@@ -587,7 +587,7 @@ mod tests {
             "{\"type\":\"tool_execution_end\",\"toolName\":\"write\",\"toolCallId\":\"shrink\",\"args\":{\"path\":\"shrinks.txt\",\"content\":\"after\\n\"}}\n",
             "{\"type\":\"tool_execution_end\",\"toolName\":\"write\",\"toolCallId\":\"noop\",\"args\":{\"path\":\"noop.txt\",\"content\":\"unchanged\\n\"}}\n",
         );
-        super::super::update_from_log_chunk(&run, &exec.id, "task", work, work, log, true);
+        super::super::update_from_log_chunk(&run, &exec.id, Some(&Actor::Task("task".into())), work, work, log, true);
         exec.status = "completed".into();
         super::super::settle_execution(&run, &exec, work);
         super::super::persist_run(data.path(), &run).unwrap();
@@ -645,7 +645,7 @@ mod tests {
             before,
             after,
             BTreeMap::new(),
-            "task",
+            Some(&Actor::Task("task".into())),
             "exec",
             deadline,
         )
@@ -735,7 +735,7 @@ mod tests {
             before,
             after,
             BTreeMap::new(),
-            "task",
+            Some(&Actor::Task("task".into())),
             "exec",
             deadline,
         )

@@ -141,14 +141,14 @@ fn check_private_followup(revise: impl FnOnce(&mut Graph)) {
     // Defer publication explicitly: normal DAG settlement can publish a
     // successful terminal even when unrelated workers failed.
     assert!(rt.jobs_with_publication(false).unwrap().is_empty());
-    assert!(rt.state.publication.is_none());
+    assert!(rt.state.mode.compile_view().publication.is_none());
     assert!(!source.join("original_work.txt").exists());
     rt.pause(true).unwrap();
     revise(&mut plan);
-    if plan != rt.state.graph {
+    if plan != rt.state.mode.compile_view().graph {
         rt.revise_graph(plan, PlanningSummary::default()).unwrap();
     }
-    assert!(rt.state.planner_workspaces());
+    assert!(rt.state.is_compile());
     assert_eq!(rt.state.nodes["a"].status, "completed");
     rt.intervene("a", "please build on the previous result")
         .unwrap();
@@ -252,7 +252,7 @@ fn private_retry_during_writeback_checks_pinned_paths_and_keeps_receipt() {
     finish_private(&mut rt, &roots[0], "a.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
     assert_eq!(rt.state.phase, "publishing");
-    let pinned = rt.state.publication.as_ref().unwrap().heads.clone();
+    let pinned = rt.state.mode.compile_view().publication.as_ref().unwrap().heads.clone();
     rt.finish(&roots[1].execution, Err("transient".into()))
         .unwrap();
 
@@ -270,7 +270,7 @@ fn private_retry_during_writeback_checks_pinned_paths_and_keeps_receipt() {
     let retry = prepare_next(&mut rt, "b");
     assert_eq!(retry.execution.worktree, roots[1].execution.worktree);
     finish_private(&mut rt, &retry, "b.txt", "");
-    assert_eq!(rt.state.publication.as_ref().unwrap().heads, pinned);
+    assert_eq!(rt.state.mode.compile_view().publication.as_ref().unwrap().heads, pinned);
     deliver_batch(&mut rt);
     assert!(source.join("a.txt").exists() && !source.join("b.txt").exists());
 }
@@ -560,7 +560,7 @@ fn check_manual_resolution(graph: Graph, handoff: bool) {
     assert_eq!(fs::read_to_string(source.join("answer.txt")).unwrap(), retry.task);
     assert_eq!(fs::read_to_string(source.join("resolution.txt")).unwrap(), "manual");
     assert!(rt.jobs().unwrap().is_empty());
-    assert!(rt.state.feedback.pending.is_empty());
+    assert!(rt.state.mode.compile_view().feedback.pending.is_empty());
     assert_eq!(rt.state.phase, "completed");
 }
 
@@ -577,6 +577,7 @@ fn standalone_merger_recovery_keeps_the_reviewers_turn_intent() {
     )
     .unwrap();
     let merger = Execution {
+        merger_target: Some(crate::model::MergerTarget::Node("review".into())),
         id: Uuid::new_v4().to_string(),
         node: "merge:review".into(),
         ..question.execution.clone()
@@ -618,11 +619,11 @@ fn revised_reviewer_does_not_inherit_a_cancelled_standalone_retry() {
     let checkpoint: Snapshot =
         serde_json::from_value(crate::snapshot_view::checkpoint_projection(&replay)).unwrap();
     assert_eq!(
-        checkpoint.standalone_execution_ids,
-        replay.standalone_execution_ids
+        checkpoint.mode.compile_view().standalone_execution_ids,
+        replay.mode.compile_view().standalone_execution_ids
     );
     finish_private(&mut rt, &review, "new.txt", "fix it\n<FEEDBACK>");
-    assert_eq!(rt.state.feedback.pending.len(), 1);
+    assert_eq!(rt.state.mode.compile_view().feedback.pending.len(), 1);
     let repair = prepare_next(&mut rt, "owner");
     assert_eq!(repair.task, "Feedback:\nfix it");
 }
@@ -681,8 +682,8 @@ fn withdrawn_review_keeps_queued_questions_without_rechecking_unchanged_results(
     assert_eq!(preview["leaf"], "awaiting_integration");
     rt.revise_graph(plan, PlanningSummary::default()).unwrap();
     let mut rt = reopen(rt);
-    assert_eq!(rt.planner_node_statuses(&rt.state.graph), preview);
-    assert!(rt.state.feedback.counts.is_empty());
+    assert_eq!(rt.planner_node_statuses(&rt.state.mode.compile_view().graph), preview);
+    assert!(rt.state.mode.compile_view().feedback.counts.is_empty());
     for (name, text) in questions {
         let job = prepare_next(&mut rt, name);
         assert_eq!(job.task, text, "only the user question survives withdrawal");
@@ -916,7 +917,7 @@ fn reviewer_question_stays_standalone_after_failure_and_new_message() {
         followup.feedback_source, rt.state.nodes["review"].error
     );
     assert!(!followup.feedback_source);
-    assert!(rt.state.feedback.pending.is_empty());
+    assert!(rt.state.mode.compile_view().feedback.pending.is_empty());
 }
 
 #[test]

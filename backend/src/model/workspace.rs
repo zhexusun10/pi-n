@@ -26,8 +26,8 @@ impl Snapshot {
     pub(crate) fn live_graph_writers(&self) -> impl Iterator<Item = (Option<&str>, &Execution)> {
         let nodes = self.executions.iter().filter(|e| e.status == "running")
             .map(|e| (Some(e.node.as_str()), e));
-        let mergers = self.mergers.iter().filter(|e| e.status == "running")
-            .map(|e| (e.node.strip_prefix("merge:"), e));
+        let mergers = self.mode.compile_view().mergers.iter().filter(|e| e.status == "running")
+            .map(|e| (e.merger_node(), e));
         nodes.chain(mergers)
     }
 
@@ -45,7 +45,7 @@ impl Snapshot {
     }
 
     pub(crate) fn path_is_running(&self, path: &Path) -> bool {
-        self.published.execution.as_ref().is_some_and(|e| {
+        self.mode.compile_view().published.execution.as_ref().is_some_and(|e| {
             e.status == "running"
                 && e.input
                     .layout
@@ -54,7 +54,7 @@ impl Snapshot {
         }) || self
             .executions
             .iter()
-            .chain(&self.mergers)
+            .chain(&self.mode.compile_view().mergers)
             .any(|execution| {
                 execution.status == "running" && same_path(Path::new(&execution.worktree), path)
             })
@@ -67,13 +67,13 @@ impl Snapshot {
     }
 
     pub(crate) fn retry_beside_publication(&self, previous: &Execution, check: WorkspaceCheck) -> bool {
-        let (Some(publication), Some(handoff)) = (&self.publication, &self.batch_handoff) else {
+        let (Some(publication), Some(handoff)) = (&self.mode.compile_view().publication, &self.mode.compile_view().batch_handoff) else {
             return false;
         };
         self.phase.publishing()
             && !self.stop_requested
             && !self.paused
-            && (self.planner_workspaces() || self.isolated_workspaces == Some(true))
+            && (self.is_compile() || self.mode.compile_view().isolated_workspaces == Some(true))
             && !check.same(
                 Path::new(&previous.worktree),
                 Path::new(&publication.repository),
@@ -100,9 +100,8 @@ impl Snapshot {
     ) -> bool {
         let node = &self.nodes[&previous.node];
         if previous.status != "failed"
-            || node.edit_execution_id.is_some()
+            || node.turn.replaces_history()
             || node.feedback_workspace.is_some()
-            || node.feedback_continuation.as_ref().is_some_and(|input| !input.dispatched)
             || !self.events.iter().rev().any(|event| {
                 matches!(&event.kind, EventKind::Prepared { execution_id, .. } if execution_id == &previous.id)
             })
@@ -115,13 +114,13 @@ impl Snapshot {
         if node
             .head
             .as_ref()
-            .is_some_and(|head| !self.planner_workspaces() || heads.contains(head))
+            .is_some_and(|head| !self.is_compile() || heads.contains(head))
             || node
                 .feedback_inputs
                 .values()
                 .any(|head| heads.contains(head))
             || (!self.is_standalone(previous)
-                && self.graph.edges.iter().any(|edge| {
+                && self.mode.compile_view().graph.edges.iter().any(|edge| {
                     !edge.feedback
                         && edge.to == previous.node
                         && self.nodes[&edge.from]
@@ -136,7 +135,7 @@ impl Snapshot {
         let path = Path::new(&previous.worktree);
         !previous.worktree.is_empty()
             && (check == WorkspaceCheck::Recorded || (path.is_dir() && !self.path_is_running(path)))
-            && !self.executions.iter().chain(&self.mergers).any(|e| {
+            && !self.executions.iter().chain(&self.mode.compile_view().mergers).any(|e| {
                 e.status == "running" && check.same(Path::new(&e.worktree), path)
             })
             && self.executions.iter().rev()

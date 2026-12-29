@@ -35,6 +35,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Task, Planner and Merger file ownership now uses typed identities. A task can share an agent's display name without selecting its files, workspace or conversation.
+- Both Planner transports use the Rust graph editor. Compile reuses a revision's execution plan and projects graph layers, publication links and manual insertion impact for the workbench.
+- Direct and Compile now hold separate mode data. Node phase, turn intent and recovery are validated independently within V1.
+- Sidebar lights pulse while a conversation is working, glow steadily for unread results and disappear when opened. Read, idle pins show a pin icon in the chosen color.
 - Opening history and rejecting a stale command leave interrupted work untouched. Continue checks the current writer and saves recovery together with the command receipt.
 - Direct runs one source task without compiling a graph. The workbench keeps the same task card, editing, Stop and Continue controls. Compile still requires an approved plan, including for a single task.
 - The `edit_graph` tool icon now uses a softer rose red to match the other tool icons.
@@ -82,7 +86,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Clicking a file reference in a reply expands its diff in the current conversation or node, even beyond the first page. Other references still open the file preview.
 - File previews and diffs use the conversation font with more compact spacing and wrap long lines to fit the sidebar. Copying preserves tabs.
 - Standalone File changes now opens and resets to the sidebar’s responsive default width, independently of the graph split.
-- Completion notifications lead with the reply to the current message. With notifications enabled, another conversation can notify you even in the same workspace. The conversation you are viewing stays quiet while the window has focus.
+- Completion notifications lead with the reply to the current message. With notifications enabled, a background conversation can notify you even on the New conversation screen in the same workspace. The conversation you are viewing stays quiet while the window has focus.
 - Hovering over a workspace refreshes its local branch and commit and checks the upstream without pulling. Previews and workspace switches share a five-minute fetch window. A background fetch does not replace `FETCH_HEAD`.
 - The desktop itself can be a Direct workspace. Compile requires a project folder and keeps your draft if you try to send from the desktop root.
 - **Settings** groups Node and Planner models, shows inherited choices and lists newer versions first within each model family. You can search providers, and clicking outside Settings no longer interrupts browser sign-in.
@@ -121,6 +125,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Direct ignores stale New Direct and Copy to Draft clicks if a later check changes the recovery action.
+- Direct now uses the backend's `workbench.directStop` target. Pressing Stop immediately after editing a message pauses the replacement turn even if the previous execution is still exiting.
+- Compile tasks named `merger` or `merge:…` can upload and delete attachments independently of actual Merger attempts. Composer commands preserve literal node IDs, including spaces.
 - Settings opens without flashing a loading card, even on a slow first load. The project MCP section reserves its empty row immediately and keeps the last server list in place while refreshing.
 - Direct no longer shows a card above the composer while stopping or checking a session.
 - The Home composer’s Fast button responds on the first click after switching Codex accounts, without sending the draft or replaying a command.

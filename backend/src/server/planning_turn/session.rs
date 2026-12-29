@@ -71,7 +71,7 @@ pub(super) fn retained_draft(
     let root = &runtime.root;
     let previous = runtime
         .state
-        .planning
+        .mode.compile_view().planning
         .as_ref()
         .ok_or("Missing Planner turn")?;
     let workspace = PathBuf::from(
@@ -131,7 +131,7 @@ pub(super) fn retained_draft(
             request.images.clone_from(&edit.input.images);
             // A crash immediately after the claim can predate even creation
             // of the draft. No Pi input means the admitted graph is untouched.
-            let graph = serde_json::to_vec(&runtime.state.graph).map_err(ApiError::internal)?;
+            let graph = serde_json::to_vec(&runtime.state.mode.compile_view().graph).map_err(ApiError::internal)?;
             return Ok(Some(RetainedDraft {
                 session_dir,
                 graph,
@@ -252,7 +252,7 @@ impl Turn {
         let graph_path = draft_path(&directory, &self.running.planning_id);
         // A continuation's draft was already copied before publishing the turn.
         if self.input.continuation.is_none() {
-            let graph = self.input.original_graph.as_ref();
+            let graph = self.input.original_graph.as_ref().map(|compiled| compiled.graph());
             let empty = Graph::default();
             let bytes = serde_json::to_vec(graph.unwrap_or(&empty)).map_err(ApiError::internal)?;
             fs::write(&graph_path, bytes).map_err(ApiError::internal)?;

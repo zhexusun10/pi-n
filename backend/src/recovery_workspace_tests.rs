@@ -244,19 +244,19 @@ fn check_unknown_failure_in_source_direct_followup(standard_git: bool) {
     assert!(runtime.state.can_resume());
     runtime.pause(false).unwrap();
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert!(replay.nodes["task"].source_direct_recovery);
+    assert!(replay.nodes["task"].turn.standalone());
     let checkpoint: Snapshot =
         serde_json::from_value(crate::snapshot_view::checkpoint_projection(&runtime.state))
             .unwrap();
     assert!(
-        checkpoint.nodes["task"].source_direct_recovery,
+        checkpoint.nodes["task"].turn.standalone(),
         "checkpoint keeps the source-direct decision"
     );
     let root = runtime.root.clone();
     drop(runtime);
     let mut runtime = Runtime::open(&root).unwrap();
     runtime.recover_on_startup().unwrap();
-    assert!(runtime.state.nodes["task"].source_direct_recovery);
+    assert!(runtime.state.nodes["task"].turn.standalone());
     runtime.pause(false).unwrap();
     let publications = runtime
         .state
@@ -745,6 +745,7 @@ fn interrupted_fan_in_merger_handoff_continues_and_resolves_after_restart() {
             let merger_id = Uuid::new_v4().to_string();
             runtime.emit(EventKind::MergerStarted {
                 execution: Execution {
+                    merger_target: Some(crate::model::MergerTarget::Node("join".into())),
                     id: merger_id.clone(),
                     node: "merge:join".into(),
                     revision: 1,

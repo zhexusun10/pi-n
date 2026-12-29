@@ -476,7 +476,7 @@ mod tests {
         let first = rt.jobs().unwrap();
         assert_eq!(first.len(), 2);
         assert!(first.iter().all(|job| !job.in_source()));
-        assert_eq!(rt.state.graph.nodes.iter().filter(|n| n.isolated_workspace == Some(true)).count(), 4);
+        assert_eq!(rt.state.mode.compile_view().graph.nodes.iter().filter(|n| n.isolated_workspace == Some(true)).count(), 4);
         assert_eq!(rt.disk_permits.len(), 2);
         // The preflight has sealed the source. The next free-space probe
         // sees that snapshot on disk, plus two outstanding checkout leases.
@@ -496,7 +496,7 @@ mod tests {
         assert!(rt.jobs().unwrap().is_empty());
         assert!(rt.state.paused);
         assert_eq!(rt.state.executions.len(), 2);
-        assert_eq!(rt.state.graph.nodes.iter().filter(|n| n.isolated_workspace == Some(true)).count(), 4);
+        assert_eq!(rt.state.mode.compile_view().graph.nodes.iter().filter(|n| n.isolated_workspace == Some(true)).count(), 4);
         space(HEADROOM + 3 * MIN_COPY);
         rt.pause(false).unwrap();
         let rest = rt.jobs().unwrap();
@@ -504,7 +504,7 @@ mod tests {
         assert!(rest
             .iter()
             .all(|job| !job.in_source() && job.execution.attempt == 1));
-        assert_eq!(rt.state.config.as_ref().unwrap().max_parallel, 8);
+        assert_eq!(rt.state.mode.compile_view().config.as_ref().unwrap().max_parallel, 8);
         TEST_SPACE.set(None);
     }
 
@@ -675,7 +675,7 @@ mod tests {
             8,
             &[(0, 2), (0, 3), (1, 4), (2, 5), (6, 7)],
         );
-        rt.state.config.as_mut().unwrap().max_parallel = 1;
+        rt.state.mode.compile_mut().config.as_mut().unwrap().max_parallel = 1;
         let volume = volume();
         TEST_SPACE.set(Some((volume, HEADROOM + 2 * MIN_COPY)));
         finish_parent(&mut rt, 42);
@@ -749,7 +749,7 @@ mod tests {
         let mut rt = run(temp.path(), true, 1);
         assert!(rt.jobs().unwrap().is_empty());
         let replay = rt.store.load(&rt.state.run_id).unwrap();
-        assert!(replay.paused && replay.executions.is_empty() && replay.batch_handoff.is_none());
+        assert!(replay.paused && replay.executions.is_empty() && replay.mode.compile_view().batch_handoff.is_none());
         assert!(
             matches!(replay.events.last().unwrap().kind, EventKind::WorkspaceDiskPaused {
             required_bytes, available_bytes: Some(free), ..

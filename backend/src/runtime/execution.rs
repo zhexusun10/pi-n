@@ -274,6 +274,7 @@ impl Runtime {
             &self.state, Path::new(&worktree), home.as_ref().map(|_| self.state.run_id.as_str()),
         );
         let mut execution = Execution {
+            merger_target: None,
             id: home.unwrap_or_else(|| Uuid::new_v4().to_string()),
             node: node.id.clone(),
             revision: self.state.nodes[&node.id].revision,
@@ -333,7 +334,7 @@ impl Runtime {
                     .state
                     .nodes
                     .get("task")
-                    .is_none_or(|node| node.status != "completed" || node.edit_execution_id.is_some())
+                    .is_none_or(|node| node.status != crate::model::NodePhase::Completed || node.turn.edit_execution_id().is_some())
             {
                 return;
             }
@@ -441,7 +442,7 @@ impl Runtime {
                         if input.domain != result.domain
                             || self
                                 .state
-                                .environment_baseline
+                                .mode.compile_view().environment_baseline
                                 .as_ref()
                                 .is_none_or(|baseline| baseline.domain != result.domain)
                         {

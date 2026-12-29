@@ -26,8 +26,12 @@ pub(crate) use review::{ContinuationError, PlannerContinuation, PlannerProjectio
 pub use review::ReviewDelivery;
 mod decisions;
 mod lifecycle;
+mod actor;
+pub use actor::{Actor, MergerTarget};
+mod compiled;
 mod direct;
 pub use direct::DirectState;
+pub(crate) use direct::DirectStopTarget;
 pub use lifecycle::{RunPhase, RunState, RunView};
 use lifecycle::Transition;
 mod outcome;
@@ -55,6 +59,9 @@ pub use planner_history::{PlannerCut, PlannerPrefix, ReservedPlannerCut};
 mod recovery_hints;
 pub(crate) use decisions::{RunDecision, RecoveryAction};
 mod reducer;
+mod node_state;
+pub use node_state::{NodePhase, NodeTurn};
+pub(crate) use node_state::{RecoveryState, SessionMode};
 mod turn;
 mod indexes;
 pub use indexes::JournalIndexes;
@@ -827,7 +834,10 @@ fn node_revision<'de, D: serde::Deserializer<'de>>(d: D) -> Result<usize, D::Err
 #[serde(rename_all = "camelCase")]
 pub struct Execution {
     pub id: String,
+    /// Literal ID for a task. For a Merger this is just a display label.
     pub node: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub merger_target: Option<MergerTarget>,
     #[serde(deserialize_with = "node_revision")]
     pub revision: usize,
     /// Logical attempt number; explicit pause/continue keeps this number while
@@ -866,6 +876,7 @@ impl Execution {
         Self {
             id: self.id.clone(),
             node: self.node.clone(),
+            merger_target: self.merger_target.clone(),
             revision: self.revision,
             attempt: self.attempt,
             session_id: self.session_id.clone(),
@@ -1007,8 +1018,7 @@ pub struct FeedbackContinuation {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeState {
-    #[serde(deserialize_with = "deserialize_node_status")]
-    pub status: String,
+    pub status: NodePhase,
     #[serde(deserialize_with = "node_revision")]
     pub revision: usize,
     pub head: Option<String>,
@@ -1017,13 +1027,8 @@ pub struct NodeState {
     pub pending_messages: Vec<PendingNodeMessage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instruction_images: Option<Vec<ImageAttachment>>,
-    /// Execution whose Pi session owns a pending edit until Started or
-    /// invalidation. The transcript cut lives only on ConversationEdited.
-    /// A rejected binding stays pending with an empty, unresolvable ID.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub edit_execution_id: Option<String>,
-    #[serde(default)]
-    pub human_instruction: bool,
+    #[serde(flatten)]
+    pub turn: NodeTurn,
     /// Model settings synchronized before dispatch/retry, or explicitly chosen
     /// for this node when model_override is true. Live jobs remain immutable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1031,12 +1036,6 @@ pub struct NodeState {
     /// Explicit composer selection; takes precedence over the Run profile.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub model_override: bool,
-    /// Continue this node's Pi session without adding a new task instruction.
-    #[serde(default)]
-    pub continuation: bool,
-    /// Standalone follow-up intent survives retries, including in a private DAG slot.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub source_direct_recovery: bool,
     /// Result the node held when an in-graph follow-up/edit started. A finished
     /// run that produces a different head invalidates dependency descendants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1054,12 +1053,6 @@ pub struct NodeState {
     /// Invalidation can return them if the worker never reached the model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub feedback_claims: Vec<PendingNodeMessage>,
-    /// Only a completed descendant invalidated solely for a pending review
-    /// can reuse its conversation anchor's result if the review is withdrawn.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub feedback_was_completed: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub feedback_continuation: Option<FeedbackContinuation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<CompositeResult>,
     pub error: Option<String>,
@@ -1067,42 +1060,23 @@ pub struct NodeState {
     pub failure_kind: Option<FailureKind>,
 }
 
-// Checkpoints use the current node-state vocabulary.
-fn deserialize_node_status<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<String, D::Error> {
-    let status = String::deserialize(deserializer)?;
-    if !matches!(
-        status.as_str(),
-        "waiting" | "running" | "completed" | "failed" | "blocked" | "dirty" | "paused"
-    ) {
-        return Err(serde::de::Error::custom("Unsupported node status"));
-    }
-    Ok(status)
-}
-
 impl Default for NodeState {
     fn default() -> Self {
         Self {
-            status: "waiting".into(),
+            status: NodePhase::Waiting,
             revision: 1,
             head: None,
             instruction: String::new(),
             pending_messages: Vec::new(),
             instruction_images: None,
-            edit_execution_id: None,
-            human_instruction: false,
+            turn: NodeTurn::default(),
             model_config: None,
             model_override: false,
-            continuation: false,
-            source_direct_recovery: false,
             baseline_head: None,
             feedback_workspace: None,
             feedback_inputs: BTreeMap::new(),
             feedback_parts: Vec::new(),
             feedback_claims: Vec::new(),
-            feedback_was_completed: false,
-            feedback_continuation: None,
             result: None,
             error: None,
             failure_kind: None,
@@ -1111,6 +1085,10 @@ impl Default for NodeState {
 }
 
 impl NodeState {
+    pub(crate) fn waiting_for_task(&self) -> bool {
+        self.status == NodePhase::Waiting && self.turn.fresh_task()
+    }
+
     /// Batch only undispatched turns, preserving message boundaries and the
     /// correspondence between each turn and its ordered image attachments.
     pub fn pending_prompt(&self) -> Option<(String, Option<Vec<ImageAttachment>>)> {
@@ -1150,29 +1128,29 @@ impl NodeState {
     }
 
     pub fn is_user_paused(&self) -> bool {
-        self.status == "failed" && self.failure().is_some_and(FailureKind::interrupted)
+        self.status == NodePhase::Failed && self.failure().is_some_and(FailureKind::interrupted)
     }
 
-    pub(crate) fn visible_status(&self, composing_inputs: bool) -> &str {
+    pub(crate) fn visible_phase(&self, composing_inputs: bool) -> NodePhase {
         if self.is_user_paused() {
-            "paused"
-        } else if self.status == "running" && composing_inputs {
+            NodePhase::Paused
+        } else if self.status == NodePhase::Running && composing_inputs {
             // A node waiting for its workspace merger has not started executing.
-            "waiting"
+            NodePhase::Waiting
         } else {
-            &self.status
+            self.status
         }
     }
 
-    pub(crate) fn invalidated_status(&self) -> &'static str {
-        match self.status.as_str() {
-            "waiting" | "failed" | "blocked" => "waiting",
-            _ => "dirty",
+    pub(crate) fn invalidated_status(&self) -> NodePhase {
+        match self.status {
+            NodePhase::Waiting | NodePhase::Failed | NodePhase::Blocked => NodePhase::Waiting,
+            _ => NodePhase::Dirty,
         }
     }
 
     pub fn is_real_failure(&self) -> bool {
-        self.status == "failed" && !self.is_user_paused()
+        self.status == NodePhase::Failed && !self.is_user_paused()
     }
 
     /// Replacing the task or any of its inputs withdraws the whole repair.
@@ -1190,8 +1168,7 @@ impl NodeState {
     fn clear_turn_directive(&mut self) {
         // A queued retry owns the old inputs. A feedback recheck may still
         // restore a conversation anchor, but never that retry's partial tree.
-        self.continuation = false;
-        self.source_direct_recovery = false;
+        self.turn = NodeTurn::default();
         // Keep undelivered user text, but bind it to the revised graph task.
         self.restore_feedback_claims();
         for message in &mut self.pending_messages {
@@ -1199,12 +1176,8 @@ impl NodeState {
         }
         self.feedback_workspace = None;
         self.clear_feedback_inputs();
-        self.feedback_was_completed = false;
-        self.feedback_continuation = None;
         self.instruction.clear();
         self.instruction_images = None;
-        self.edit_execution_id = None;
-        self.human_instruction = false;
     }
 }
 
@@ -1333,52 +1306,29 @@ impl RunActivityFacts {
     }
 }
 
+mod mode;
+pub use mode::{CompileState, RunData};
+
+/// Shared journal, conversation, execution and accounting facts.
+/// The lifecycle is the sole authority for selecting a mode.
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", try_from = "mode::SnapshotRecord")]
 pub struct Snapshot {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub review_graph: Option<Graph>,
-    /// Display-only foreground Planner preview of the draft topology, not the
-    /// unapproved graph itself. Cleared when the turn commits, fails or
-    /// aborts, and whenever live work starts.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preview_graph: Option<Graph>,
+    #[serde(flatten)]
+    pub mode: RunData,
     pub run_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub planning_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub planning: Option<PlanningSummary>,
     /// The opening user message belongs to the Run, independent of graph revisions.
     pub original_goal: String,
-    /// Compile-only topology. Direct owns a single source slot and never
-    /// constructs a dependency graph or a compiled plan during execution.
-    pub graph: Graph,
-    pub config: Option<CompileConfig>,
-    #[serde(skip)]
-    pub direct: Option<DirectState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub isolated_workspaces: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub batch_handoff: Option<BatchHandoff>,
     /// Model/thinking selection saved for this conversation. Missing on Runs
     /// that never changed models; those keep using their creation settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_config: Option<RunModelConfig>,
-    pub plan: Option<Plan>,
     pub nodes: BTreeMap<String, NodeState>,
     pub executions: Vec<Execution>,
     #[serde(default)]
     pub superseded_execution_ids: Vec<String>,
-    /// Logical turn intent, frozen when Started claims the input. Neither a
-    /// later revision nor a different working directory can reclassify it.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub standalone_execution_ids: BTreeSet<String>,
-    #[serde(default)]
-    pub mergers: Vec<Execution>,
-    #[serde(default)]
-    pub publication: Option<Publication>,
     pub events: Vec<Event>,
     /// Reconstructed from event evidence at every full or checkpoint replay.
     #[serde(skip)]
@@ -1387,19 +1337,6 @@ pub struct Snapshot {
     pub lifecycle: RunState,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub execution_stop_requests: Vec<String>,
-    pub base: String,
-    /// Most recent sealed source, independent of the approval-time base.
-    pub latest_source_base: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_branch: Option<String>,
-    #[serde(flatten)]
-    pub published: PublishedState,
-    #[serde(flatten)]
-    pub feedback: FeedbackState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment_baseline: Option<CompositeResult>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment_policy: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_metrics: Option<RunMetrics>,
     /// A separate ledger survives checkpoint replacement and never enters a fork.
@@ -1408,19 +1345,21 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
-    /// Only Direct opts out of dependency scheduling. A draft with no
-    /// nodes or no explicit workspace choices is still a graph.
-    pub(crate) fn planner_workspaces(&self) -> bool {
-        !self.is_direct()
+    pub fn attempts(&self) -> impl DoubleEndedIterator<Item = &Execution> {
+        self.executions.iter().chain(self.mode.compile().into_iter().flat_map(|graph| graph.mergers.iter()))
+    }
+
+    pub fn is_compile(&self) -> bool {
+        matches!(self.entry, RunEntry::Compile { .. })
     }
 
     /// A handoff can finish while unrelated workers still owe results.
     /// Only the heads on its frozen receipt can count towards final delivery.
     pub(crate) fn results_covered_by(&self, receipt: &[String]) -> bool {
-        self.feedback.pending.is_empty() && self.nodes.values().all(|node| {
-            node.status == "completed"
+        self.mode.compile_view().feedback.pending.is_empty() && self.nodes.values().all(|node| {
+            node.status == NodePhase::Completed
                 && node.head.as_ref().is_none_or(|head| {
-                    !self.published.needs_writeback(head) || receipt.contains(head)
+                    !self.mode.compile_view().published.needs_writeback(head) || receipt.contains(head)
                 })
         })
     }
@@ -1428,8 +1367,8 @@ impl Snapshot {
     /// The batch flag is not an execution's binding in a mixed group. Use
     /// the workspace recorded at admission, not a possibly revised graph.
     pub(crate) fn execution_in_source(&self, execution: &Execution) -> bool {
-        self.planner_workspaces()
-            && self.config.as_ref().is_some_and(|config| {
+        self.is_compile()
+            && self.mode.compile_view().config.as_ref().is_some_and(|config| {
                 crate::path_identity::same_path(
                     std::path::Path::new(&execution.worktree),
                     std::path::Path::new(&config.repository),
@@ -1438,7 +1377,7 @@ impl Snapshot {
     }
 
     pub(crate) fn is_standalone(&self, execution: &Execution) -> bool {
-        self.standalone_execution_ids.contains(&execution.id)
+        self.mode.compile_view().standalone_execution_ids.contains(&execution.id)
     }
 
     pub(crate) fn latest_attempt(&self, node: &str) -> Option<&Execution> {
@@ -1459,7 +1398,7 @@ impl Snapshot {
     /// Read the latest edit for this node, not the latest edit matching
     /// a particular execution: a newer binding must never be skipped.
     pub(crate) fn pending_node_edit(&self, node: &str) -> Option<&EventKind> {
-        self.nodes.get(node)?.edit_execution_id.as_ref()?;
+        self.nodes.get(node)?.turn.edit_execution_id()?;
         self.events.iter().rev().find_map(|event| match &event.kind {
             edit @ EventKind::ConversationEdited { target, .. } if target == node => Some(edit),
             _ => None,
@@ -1469,7 +1408,7 @@ impl Snapshot {
     /// A pending edit supersedes runnable attempts but retains permission to
     /// write exactly one session. A broken binding cannot authorize a fallback.
     pub(crate) fn node_edit_writer(&self, node: &str) -> Option<&Execution> {
-        let id = match self.nodes.get(node)?.edit_execution_id.as_deref() {
+        let id = match self.nodes.get(node)?.turn.edit_execution_id() {
             None => return self.latest_attempt(node),
             Some("") => return None,
             Some(id) => id,
@@ -1498,16 +1437,16 @@ impl Snapshot {
     /// Approval gates dispatch, not the validity of retained work.
     fn apply_graph_revision(&mut self, graph: Option<&Graph>, invalidated: &[String], source_head: Option<&str>) {
         if let Some(head) = source_head.filter(|head| !head.is_empty()) {
-            self.latest_source_base = head.into();
+            self.mode.compile_mut().latest_source_base = head.into();
         }
-        self.preview_graph = None;
-        let changed = graph.is_some_and(|next| self.graph != *next);
+        self.mode.compile_mut().preview_graph = None;
+        let changed = graph.is_some_and(|next| self.mode.compile_view().graph != *next);
         if let Some(graph) = graph {
             if changed {
-                self.graph = graph.clone();
+                self.mode.compile_mut().graph = graph.clone();
             }
-            if changed || self.plan.is_none() {
-                self.plan = crate::compiler::compile(graph, true).ok();
+            if changed || self.mode.compile_view().plan.is_none() {
+                self.refresh_compiled_graph();
             }
             let ids: BTreeSet<_> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
             let mut removed = Vec::new();
@@ -1530,10 +1469,10 @@ impl Snapshot {
             for node in &graph.nodes {
                 self.nodes.entry(node.id.clone()).or_default();
             }
-            if !self.feedback.counts.is_empty() {
+            if !self.mode.compile_view().feedback.counts.is_empty() {
                 let keys: BTreeSet<_> = graph.edges.iter().filter(|e| e.feedback)
                     .map(|e| feedback_key(&e.from, &e.to)).collect();
-                self.feedback.counts.retain(|key, _| keys.contains(key));
+                self.mode.compile_mut().feedback.counts.retain(|key, _| keys.contains(key));
             }
         }
         for name in invalidated {
@@ -1545,29 +1484,30 @@ impl Snapshot {
             let Some(node) = self.nodes.get_mut(name) else {
                 continue;
             };
-            let was_failed_or_blocked = matches!(node.status.as_str(), "failed" | "blocked");
-            node.status = node.invalidated_status().into();
+            let was_failed_or_blocked = node.status.failed_or_blocked();
+            node.status = node.invalidated_status();
             node.head = None;
             node.result = None;
             node.error = None;
-            node.invalidate_turn(name, &self.executions, &mut self.feedback.counts);
+            node.invalidate_turn(name, &self.executions, &mut self.mode.compile_mut().feedback.counts);
             node.baseline_head = None;
-            if node.status == "dirty" || was_failed_or_blocked { node.revision += 1; }
+            if node.status == NodePhase::Dirty || was_failed_or_blocked { node.revision += 1; }
         }
         if changed {
             self.reconcile_feedback_inputs();
         }
         if !self.approved() {
-            self.lifecycle.advance(Transition::Draft { empty: self.graph.nodes.is_empty() });
+            self.lifecycle.advance(Transition::Draft { empty: self.mode.compile_view().graph.nodes.is_empty() });
         } else if changed {
-            self.publication = None;
+            self.mode.compile_mut().publication = None;
             self.lifecycle.advance(Transition::Schedule { standalone: false });
         }
     }
 
     /// A worker's input may be a private dependency, not the source.
     pub fn publication_base(&self) -> &str {
-        if self.base.is_empty() { &self.latest_source_base } else { &self.base }
+        let compile = self.mode.compile_view();
+        if compile.base.is_empty() { &compile.latest_source_base } else { &compile.base }
     }
 
     /// Passive additions do not change the recovery mode of their node. Use
@@ -1621,11 +1561,11 @@ impl Snapshot {
                 continue;
             }
             let Some(node) = self.nodes.get(name) else { continue };
-            if node.status != "completed" && !feedback_senders.contains(execution.id.as_str()) {
+            if node.status != NodePhase::Completed && !feedback_senders.contains(execution.id.as_str()) {
                 continue;
             }
             let Some(head) = execution.after.as_ref().filter(|head| {
-                self.published.needs_writeback(head)
+                self.mode.compile_view().published.needs_writeback(head)
             }) else { continue };
             if !repository.is_some_and(|repo| {
                 crate::path_identity::same_path(std::path::Path::new(&execution.worktree), repo)
@@ -1640,13 +1580,13 @@ impl Snapshot {
         if self.is_direct() {
             return self.execution_config().map(|config| Config::default().with_direct_selection(&config));
         }
-        self.config.clone()
+        self.mode.compile_view().config.clone()
     }
 
     /// Compile and Planner callers alone can request graph settings.
     pub fn effective_config(&self) -> Option<CompileConfig> {
         if self.is_direct() { return None; }
-        let mut config = self.config.clone()?;
+        let mut config = self.mode.compile_view().config.clone()?;
         if let Some(models) = &self.model_config {
             config.model.clone_from(&models.model);
             config.thinking_level.clone_from(&models.thinking_level);
@@ -1659,15 +1599,15 @@ impl Snapshot {
         self.execution_admitted()
             // Between DAG dispatch and delivery there may be no live writer.
             // An unrelated failure must not turn Pause into a run-wide retry.
-            && !(self.planner_workspaces() && self.scheduling_in_progress() && !self.paused)
+            && !(self.is_compile() && self.scheduling_in_progress() && !self.paused)
             && self.phase != RunPhase::Completed
             && !self.phase.owns_publication()
             && !self
                 .executions
                 .iter()
-                .chain(self.mergers.iter())
+                .chain(self.mode.compile_view().mergers.iter())
                 .any(|execution| execution.status == "running")
-            && !self.nodes.values().any(|node| node.status == "running")
+            && !self.nodes.values().any(|node| node.status == NodePhase::Running)
     }
 
     pub fn can_resume_interrupted(&self) -> bool {
@@ -1702,7 +1642,7 @@ impl Snapshot {
             && self.phase == RunPhase::Paused
             && self.nodes.len() == 1
             && self.nodes.get("task").is_some_and(|node| {
-                matches!(node.status.as_str(), "waiting" | "dirty")
+                node.status.ready()
             })
             && !self.activity_facts().has_active_executions()
     }
@@ -1716,9 +1656,9 @@ impl Snapshot {
         RunActivityFacts {
             planner_running: self.current_planning().is_some_and(|p| p.status.as_deref() == Some("running")),
             execution_running: self.executions.iter().rev().any(|e| e.status == "running"),
-            node_running: self.nodes.values().any(|n| n.status == "running"),
-            merger_running: self.mergers.iter().rev().any(|m| m.status == "running"),
-            result_running: self.published.execution.as_ref().is_some_and(|e| e.status == "running"),
+            node_running: self.nodes.values().any(|n| n.status == NodePhase::Running),
+            merger_running: self.mode.compile().is_some_and(|graph| graph.mergers.iter().rev().any(|m| m.status == "running")),
+            result_running: self.mode.compile().and_then(|graph| graph.published.execution.as_ref()).is_some_and(|e| e.status == "running"),
             publishing: self.phase.publishing(),
         }
     }
@@ -1733,11 +1673,11 @@ impl Snapshot {
                 .executions
                 .iter()
                 .any(|execution| execution.status == "running")
-            || self.mergers.iter().any(|merger| merger.status == "running")
+            || self.mode.compile_view().mergers.iter().any(|merger| merger.status == "running")
             || self
                 .nodes
                 .values()
-                .any(|node| node.status == "running" || (self.execution_admitted() && node.status == "dirty"))
+                .any(|node| node.status == NodePhase::Running || (self.execution_admitted() && node.status == NodePhase::Dirty))
     }
 
     pub fn is_node_user_paused(&self, node: &str) -> bool {

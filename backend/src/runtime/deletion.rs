@@ -23,7 +23,10 @@ impl Runtime {
         self.cleanup_worktrees()?;
         self.store.select_run(None)?;
         self.replace_state(Snapshot {
-            config: self.state.settings_seed(),
+            mode: crate::model::CompileState {
+                config: self.state.settings_seed(),
+                ..Default::default()
+            }.into(),
             ..Snapshot::default()
         })?;
         self.touch();
@@ -74,7 +77,10 @@ impl Runtime {
         // the cleanup queue with deletion. Filesystem failure cannot orphan it.
         self.store.clear_with_cleanup_deferred(&cleanups)?;
         self.replace_state(Snapshot {
-            config: self.state.settings_seed(),
+            mode: crate::model::CompileState {
+                config: self.state.settings_seed(),
+                ..Default::default()
+            }.into(),
             ..Snapshot::default()
         })?;
         self.touch();
@@ -128,7 +134,10 @@ impl Runtime {
     pub(crate) fn forget_deleted_runs(&mut self, run_ids: &[String]) -> Result<(), String> {
         if run_ids.contains(&self.state.run_id) {
             self.replace_state(Snapshot {
-                config: self.state.settings_seed(),
+                mode: crate::model::CompileState {
+                    config: self.state.settings_seed(),
+                    ..Default::default()
+                }.into(),
                 ..Snapshot::default()
             })?;
             self.touch();

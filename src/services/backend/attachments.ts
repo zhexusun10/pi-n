@@ -1,13 +1,22 @@
 import { t } from "../../i18n";
 import { isManagedAttachmentPath } from "../../utils/attachmentPath";
 import { ApiRequestError } from "../apiErrors";
+import type { AttachmentContext } from "../composerDrafts";
 import { metadata } from "./metadata";
+
+function attachmentOwner(context?: AttachmentContext) {
+  return {
+    runId: context?.runId || undefined,
+    node: context?.node || undefined,
+    mergerId: context?.mergerId,
+  };
+}
 
 export const attachmentApi = {
   writeWorkspaceFile: async (
     file: File,
     repository?: string,
-    context?: { runId?: string; node?: string; attachmentId?: string }
+    context?: AttachmentContext & { attachmentId?: string }
   ): Promise<{ name: string; path: string }> => {
     const base64Data = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
@@ -21,8 +30,7 @@ export const attachmentApi = {
         repository,
         filename: file.name,
         content: base64Data,
-        runId: context?.runId || undefined,
-        node: context?.node || undefined,
+        ...attachmentOwner(context),
         attachmentId: context?.attachmentId,
       });
     } catch (error) {
@@ -39,13 +47,12 @@ export const attachmentApi = {
   deleteWorkspaceFile: async (
     filename: string,
     repository?: string,
-    context?: { runId?: string; node?: string }
+    context?: AttachmentContext
   ): Promise<void> => {
     await metadata("delete_workspace_attachment", {
       repository,
       filename,
-      runId: context?.runId || undefined,
-      node: context?.node || undefined,
+      ...attachmentOwner(context),
     });
   },
 };

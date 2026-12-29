@@ -136,7 +136,7 @@ fn workspace_attachment_dispatch_preserves_originals() {
     {
         let mut runtime = service.runtime.lock().unwrap();
         runtime.state.run_id = run_id.clone();
-        runtime.state.config = Some(
+        runtime.state.mode.compile_mut().config = Some(
             serde_json::from_value(serde_json::json!({
                 "repository": repo, "model": "test/model", "maxParallel": 1,
             }))
@@ -150,6 +150,7 @@ fn workspace_attachment_dispatch_preserves_originals() {
             },
         );
         runtime.state.executions.push(Execution {
+            merger_target: None,
             id: "exec-1".to_string(),
             node: "node-a".to_string(),
             revision: 1,

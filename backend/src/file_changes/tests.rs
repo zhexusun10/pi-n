@@ -1,6 +1,36 @@
 use super::*;
 
 #[test]
+fn file_change_ownership_is_typed_across_merge_and_persistence() {
+    use crate::model::MergerTarget;
+    let owners = [
+        Actor::Task("planner".into()),
+        Actor::Planner,
+        Actor::Task("merger".into()),
+        Actor::Merger(MergerTarget::Publication),
+        Actor::Task("merge:build".into()),
+        Actor::Merger(MergerTarget::Node("build".into())),
+    ];
+    let mut files = BTreeMap::new();
+    for (index, owner) in owners.iter().chain(&owners).enumerate() {
+        let change = path_change_item("shared.rs".into(), None, "modified", Some(owner), &index.to_string());
+        merge_file_item_into(&mut files, change);
+    }
+    let merged = &files["shared.rs"];
+    assert_eq!(merged.owners, owners);
+    assert_eq!(merged.execution_ids.len(), owners.len() * 2);
+    let mut encoded = serde_json::to_value(merged).unwrap();
+    assert_eq!(encoded["owners"][0], serde_json::json!({"kind":"task","value":"planner"}));
+    assert_eq!(encoded["owners"][1], serde_json::json!({"kind":"planner"}));
+    assert_eq!(serde_json::from_value::<FileChangeItem>(encoded.clone()).unwrap(), *merged);
+    encoded["owners"][0]["value"] = serde_json::json!("");
+    assert!(serde_json::from_value::<FileChangeItem>(encoded.clone()).is_err());
+    encoded.as_object_mut().unwrap().remove("owners");
+    encoded["nodes"] = serde_json::json!(["planner"]);
+    assert!(serde_json::from_value::<FileChangeItem>(encoded).is_err());
+}
+
+#[test]
 fn direct_baselines_require_explicit_volume_and_dirty_evidence() {
     let head = "0123456789abcdef0123456789abcdef01234567";
     for invalid in [
@@ -81,14 +111,14 @@ fn literal_change_paths_from_tool_logs() {
         "{write}\n{}",
         r#"{"type":"tool_execution_end","toolCallId":"w","isError":false}"#
     );
-    let summary = parse_jsonl_file_changes(&log, "node", "exec", repo, repo, false);
+    let summary = parse_jsonl_file_changes(&log, Some(&Actor::Task("node".into())), "exec", repo, repo, false);
     assert_eq!(summary.files[0].path, name);
     for (command, expected) in [
         (r#"rm " 'a\b.txt' ""#, name),
         (r"rm a\\b.txt", r"a\b.txt"),
         (r"rm escaped\ space.txt", "escaped space.txt"),
     ] {
-        let items = parse_bash_command_changes(command, repo, repo, "node", "exec").items;
+        let items = parse_bash_command_changes(command, repo, repo, Some(&Actor::Task("node".into())), "exec").items;
         assert_eq!(items[0].path, expected);
     }
 }
@@ -145,7 +175,7 @@ fn windows_tool_drive_aliases_keep_one_history_row_and_preview() {
             "args": { "path": path, "content": format!("version {index}\n") },
         });
         log.push_str(&format!("{end}\n"));
-        let summary = parse_jsonl_file_changes(&log, "worker", "exec", root, root, false);
+        let summary = parse_jsonl_file_changes(&log, Some(&Actor::Task("worker".into())), "exec", root, root, false);
         assert_eq!(summary.total_files, 1, "{path}");
         assert_eq!(summary.files[0].path, "doc.md");
         let diff =
@@ -261,7 +291,7 @@ fn tool_changes_only_report_paths_inside_the_workspace() {
         );
         log.push('\n');
     }
-    let summary = parse_jsonl_file_changes(&log, "worker", "exec", "/repo", "/repo", false);
+    let summary = parse_jsonl_file_changes(&log, Some(&Actor::Task("worker".into())), "exec", "/repo", "/repo", false);
     assert_eq!(
         summary
             .files
@@ -279,7 +309,7 @@ fn tool_changes_only_report_paths_inside_the_workspace() {
     assert!(summary
         .files
         .iter()
-        .all(|file| file.nodes == ["worker"] && file.execution_ids == ["exec"]));
+        .all(|file| file.owners == [Actor::Task("worker".into())] && file.execution_ids == ["exec"]));
 }
 
 #[test]
@@ -296,7 +326,7 @@ fn parses_write_edit_and_bash_tool_calls_from_jsonl() {
         ]
         .join("\n");
 
-    let summary = parse_jsonl_file_changes(&jsonl, "frontend", "exec-1", "/repo", "/repo", false);
+    let summary = parse_jsonl_file_changes(&jsonl, Some(&Actor::Task("frontend".into())), "exec-1", "/repo", "/repo", false);
     assert_eq!(summary.total_files, 3);
     assert_eq!(summary.added_count, 1);
     assert_eq!(summary.modified_count, 1);
@@ -344,7 +374,7 @@ fn live_bash_counts_only_the_delta_inside_each_command() {
         update_from_log_chunk(
             run,
             execution,
-            "task",
+            Some(&Actor::Task("task".into())),
             &worktree,
             &worktree,
             &(event.to_string() + "\n"),
@@ -444,7 +474,7 @@ fn bash_deletions_outside_the_workspace_are_not_reported() {
         ]
         .join("\n");
 
-    let summary = parse_jsonl_file_changes(&jsonl, "foundation", "exec-1", "/repo", "/repo", false);
+    let summary = parse_jsonl_file_changes(&jsonl, Some(&Actor::Task("foundation".into())), "exec-1", "/repo", "/repo", false);
     assert!(
         summary.files.is_empty(),
         "rm targets outside the workspace must not be reported: {:?}",
@@ -464,7 +494,7 @@ fn bash_deletions_resolve_relative_to_the_command_directory() {
         ]
         .join("\n");
 
-    let summary = parse_jsonl_file_changes(&jsonl, "foundation", "exec-1", "/repo", "/repo", false);
+    let summary = parse_jsonl_file_changes(&jsonl, Some(&Actor::Task("foundation".into())), "exec-1", "/repo", "/repo", false);
     let paths: Vec<&str> = summary
         .files
         .iter()
@@ -479,12 +509,12 @@ fn bash_deletions_resolve_relative_to_the_command_directory() {
 #[test]
 fn tracks_in_flight_tool_calls_while_running() {
     let jsonl = r#"{"type":"tool_execution_start","toolCallId":"t1","toolName":"edit","args":{"path":"src/live.ts","edits":[{"oldText":"a","newText":"b"}]}}"#;
-    let running = parse_jsonl_file_changes(jsonl, "task", "exec-1", "/repo", "/repo", true);
+    let running = parse_jsonl_file_changes(jsonl, Some(&Actor::Task("task".into())), "exec-1", "/repo", "/repo", true);
     assert!(running.is_running);
     assert_eq!(running.active_file_path.as_deref(), Some("src/live.ts"));
     assert!(running.files[0].is_running);
 
-    let settled = parse_jsonl_file_changes(jsonl, "task", "exec-1", "/repo", "/repo", false);
+    let settled = parse_jsonl_file_changes(jsonl, Some(&Actor::Task("task".into())), "exec-1", "/repo", "/repo", false);
     assert!(!settled.is_running);
     assert_eq!(settled.active_file_path, None);
 }
@@ -498,12 +528,12 @@ fn chunked_stream_keeps_pending_calls_and_settles_on_the_next_chunk() {
         process_alive: true,
         ..Default::default()
     };
-    apply_jsonl(&mut acc, start, "worker", "exec-1", "/repo", "/repo", true);
+    apply_jsonl(&mut acc, start, Some(&Actor::Task("worker".into())), "exec-1", "/repo", "/repo", true);
     let live = accumulator_summary(&acc);
     assert!(live.is_running, "a started tool is in flight");
     assert_eq!(live.active_file_path.as_deref(), Some("src/a.ts"));
 
-    apply_jsonl(&mut acc, end, "worker", "exec-1", "/repo", "/repo", true);
+    apply_jsonl(&mut acc, end, Some(&Actor::Task("worker".into())), "exec-1", "/repo", "/repo", true);
     let settled = accumulator_summary(&acc);
     assert!(!settled.is_running, "the completion chunk settles the call");
     assert_eq!(settled.active_file_path, None);
@@ -528,7 +558,7 @@ fn file_activity_ignores_streamed_calls_removed_before_dispatch() {
         ..Default::default()
     };
     for (i, line) in events.iter().enumerate() {
-        apply_jsonl(&mut acc, line, "worker", "exec", "/repo", "/repo", true);
+        apply_jsonl(&mut acc, line, Some(&Actor::Task("worker".into())), "exec", "/repo", "/repo", true);
         if i == 2 {
             let pending = accumulator_summary(&acc);
             assert_eq!(pending.total_files, 1);
@@ -552,7 +582,7 @@ fn bash_reuses_pending_scan_across_chunks_and_invalidates_on_command_change() {
 
     let mut acc = ChangeAccumulator { process_alive: true, ..Default::default() };
     let feed = |acc: &mut ChangeAccumulator, event: serde_json::Value| {
-        apply_jsonl(acc, &event.to_string(), "worker", "exec", "/repo", "/repo", true);
+        apply_jsonl(acc, &event.to_string(), Some(&Actor::Task("worker".into())), "exec", "/repo", "/repo", true);
     };
     let call = json!({"type":"toolCall","id":"b","name":"bash","arguments":{"command":"rm old"}});
     feed(&mut acc, json!({"type":"message_update","assistantMessageEvent":{
@@ -592,7 +622,7 @@ fn bash_reuses_pending_snapshot_only_for_the_same_command() {
     let path = dir.path().join("notes");
     let mut acc = ChangeAccumulator { track_operation_snapshots: true, ..Default::default() };
     let feed = |acc: &mut ChangeAccumulator, event: &str| {
-        apply_jsonl(acc, event, "worker", "exec", root, root, true);
+        apply_jsonl(acc, event, Some(&Actor::Task("worker".into())), "exec", root, root, true);
     };
     feed(&mut acc, r#"{"type":"tool_execution_start","toolName":"bash","toolCallId":"a","args":{"command":"echo proposed >> notes"}}"#);
     fs::write(&path, "intervening edit\n").unwrap();
@@ -608,7 +638,7 @@ fn bash_reuses_pending_leads_without_counting_overlapping_writers_twice() {
     let root = dir.path().to_str().unwrap();
     let mut acc = ChangeAccumulator { track_operation_snapshots: true, ..Default::default() };
     let feed = |acc: &mut ChangeAccumulator, event: &str| {
-        apply_jsonl(acc, event, "worker", "exec", root, root, true);
+        apply_jsonl(acc, event, Some(&Actor::Task("worker".into())), "exec", root, root, true);
     };
     feed(&mut acc, r#"{"type":"tool_execution_start","toolName":"bash","toolCallId":"bg","args":{"command":"echo bg >> notes","background":true}}
 {"type":"tool_execution_start","toolName":"bash","toolCallId":"fg","args":{"command":"echo fg >> notes"}}"#);
@@ -625,7 +655,7 @@ fn bash_reuses_pending_leads_without_counting_overlapping_writers_twice() {
 fn background_bash_releases_pending_paths_on_process_restart() {
     let mut acc = ChangeAccumulator::default();
     let feed = |acc: &mut ChangeAccumulator, events: &str| {
-        apply_jsonl(acc, events, "worker", "exec", "/repo", "/repo", true);
+        apply_jsonl(acc, events, Some(&Actor::Task("worker".into())), "exec", "/repo", "/repo", true);
     };
     feed(&mut acc, r#"{"type":"pi_n_process_started"}
 {"type":"tool_execution_start","toolName":"bash","toolCallId":"bg","args":{"command":"echo bg >> notes","background":true}}
@@ -643,7 +673,7 @@ fn finishing_an_execution_drops_an_unfinished_tool_call() {
         process_alive: true,
         ..Default::default()
     };
-    apply_jsonl(&mut acc, start, "worker", "exec-1", "/repo", "/repo", true);
+    apply_jsonl(&mut acc, start, Some(&Actor::Task("worker".into())), "exec-1", "/repo", "/repo", true);
     assert!(accumulator_summary(&acc).files[0].is_running);
     let done = acc.into_settled_summary();
     assert!(!done.is_running);
@@ -663,8 +693,11 @@ fn planning_chunks_reach_the_run_summary() {
     fs::write(temp.path().join("docs/plan.md"), "# Plan").unwrap();
     update_planning_from_log_chunk("planning-run", "planning-1", root, root, start);
     let state = Snapshot {
+        mode: crate::model::CompileState {
+            planning_id: Some("planning-1".into()),
+            ..Default::default()
+        }.into(),
         run_id: "planning-run".into(),
-        planning_id: Some("planning-1".into()),
         events: vec![crate::model::Event {
             sequence: 1, timestamp: 1,
             kind: crate::model::EventKind::PlannerWorkspaceSelected {
@@ -682,7 +715,7 @@ fn planning_chunks_reach_the_run_summary() {
     assert!(!summary.is_running && !summary.files[0].is_running);
     assert_eq!(summary.active_file_path, None);
     assert_eq!(summary.files[0].path, "docs/plan.md");
-    assert_eq!(summary.files[0].nodes, vec!["planner".to_string()]);
+    assert_eq!(summary.files[0].owners, vec![Actor::Planner]);
     invalidate_run("planning-run");
 }
 
@@ -697,7 +730,7 @@ fn persisted_summary_survives_a_cache_reset() {
             r#"{"type":"tool_execution_end","toolCallId":"t","toolName":"edit","isError":false}"#,
         ].join("
 ");
-    update_from_log_text(run, "exec", "worker", "/repo", "/repo", &jsonl, false, true);
+    update_from_log_text(run, "exec", Some(&Actor::Task("worker".into())), "/repo", "/repo", &jsonl, false, true);
     persist_run(root, run).unwrap();
 
     let path = root.join("file-changes").join(run).join("changes.json");
@@ -714,6 +747,7 @@ fn persisted_summary_survives_a_cache_reset() {
         ..Default::default()
     };
     let execution = Execution {
+        merger_target: None,
         id: "exec".into(),
         node: "worker".into(),
         revision: 1,
@@ -781,7 +815,7 @@ fn persisting_over_a_sidecar_keeps_untouched_executions() {
                 additions: 1,
                 deletions: 0,
                 is_running: false,
-                nodes: vec!["worker".into()],
+                owners: vec![Actor::Task("worker".into())],
                 execution_ids: vec![],
                 source: Some("git".into()),
                 content_version: None,
@@ -830,7 +864,7 @@ fn computes_git_commit_and_working_tree_file_changes_and_diffs() {
     fs::write(repo.join("added.txt"), "new1\nnew2\n").unwrap();
 
     // Working tree changes (before commit)
-    let live_summary = compute_git_changes(&repo, &before, None, "worker", "exec-live").unwrap();
+    let live_summary = compute_git_changes(&repo, &before, None, Some(&Actor::Task("worker".into())), "exec-live").unwrap();
     assert_eq!(live_summary.total_files, 3);
     assert_eq!(live_summary.added_count, 1);
     assert_eq!(live_summary.modified_count, 1);
@@ -842,7 +876,7 @@ fn computes_git_commit_and_working_tree_file_changes_and_diffs() {
     let after = crate::workspace::git(&repo, &["rev-parse", "HEAD"]).unwrap();
 
     let committed_summary =
-        compute_git_changes(&repo, &before, Some(&after), "worker", "exec-1").unwrap();
+        compute_git_changes(&repo, &before, Some(&after), Some(&Actor::Task("worker".into())), "exec-1").unwrap();
     assert_eq!(committed_summary.total_files, 3);
     assert_eq!(committed_summary.added_count, 1);
     assert_eq!(committed_summary.modified_count, 1);
@@ -885,7 +919,7 @@ fn live_changes_keep_dependencies_and_runnable_artifacts_but_drop_rebuildable_ca
     fs::write(repo.join("build.tsbuildinfo"), "incremental\n").unwrap();
     fs::write(repo.join("src.ts"), "export const value = 1;\n").unwrap();
 
-    let live = compute_git_changes(&repo, &before, None, "worker", "exec-live").unwrap();
+    let live = compute_git_changes(&repo, &before, None, Some(&Actor::Task("worker".into())), "exec-live").unwrap();
     let paths: Vec<&str> = live.files.iter().map(|file| file.path.as_str()).collect();
     assert_eq!(
         paths,
@@ -962,7 +996,7 @@ fn committed_git_changes_drop_cargo_intermediates_and_display_filter_hides_gitig
     let after = crate::workspace::git(&repo, &["rev-parse", "HEAD"]).unwrap();
     crate::workspace::git(&repo, &["reset", "-q", "--mixed", &before]).unwrap();
 
-    let committed = compute_git_changes(&repo, &before, Some(&after), "worker", "exec-1").unwrap();
+    let committed = compute_git_changes(&repo, &before, Some(&after), Some(&Actor::Task("worker".into())), "exec-1").unwrap();
     let committed_paths: Vec<&str> = committed.files.iter().map(|f| f.path.as_str()).collect();
     for kept in [
         ".env.local",
@@ -990,7 +1024,7 @@ fn committed_git_changes_drop_cargo_intermediates_and_display_filter_hides_gitig
     // Display layer additionally hides untracked `.gitignore`d artifacts
     // while keeping tracked files and negated ignore entries.
     let mut state = Snapshot::default();
-    state.config = Some(
+    state.mode.compile_mut().config = Some(
         serde_json::from_value(serde_json::json!({
             "repository": repo, "model": "test", "maxParallel": 1
         }))
@@ -1015,19 +1049,19 @@ fn parse_bash_interpreter_leads_use_active_cwd_before_subsequent_cd() {
 
     // 1. Heredoc write followed by `cd /tmp` must still resolve against workspace root.
     let cmd1 = "python3 - <<'EOF'\np = 'src/a.ts'\nopen(p, 'w').write('x')\nEOF\ncd /tmp && ls";
-    let items1 = parse_bash_command_changes(cmd1, &repo_str, &repo_str, "n", "e1").items;
+    let items1 = parse_bash_command_changes(cmd1, &repo_str, &repo_str, Some(&Actor::Task("n".into())), "e1").items;
     let paths1: Vec<&str> = items1.iter().map(|i| i.path.as_str()).collect();
     assert_eq!(paths1, vec!["src/a.ts"]);
 
     // 2. Inline write inside `cd sub && ... && cd ..` must resolve under `sub/`.
     let cmd2 = "cd sub && python3 -c \"open('b.ts','w').write('x')\" && cd ..";
-    let items2 = parse_bash_command_changes(cmd2, &repo_str, &repo_str, "n", "e2").items;
+    let items2 = parse_bash_command_changes(cmd2, &repo_str, &repo_str, Some(&Actor::Task("n".into())), "e2").items;
     let paths2: Vec<&str> = items2.iter().map(|i| i.path.as_str()).collect();
     assert_eq!(paths2, vec!["sub/b.ts"]);
 
     // 3. Multi-line inline script inside `cd sub` before `cd /tmp` keeps `sub/` cwd.
     let cmd3 = "cd sub && node -e \"\nconst f = 'c.ts';\nfs.writeFileSync(f, 'x');\n\"\ncd /tmp";
-    let items3 = parse_bash_command_changes(cmd3, &repo_str, &repo_str, "n", "e3").items;
+    let items3 = parse_bash_command_changes(cmd3, &repo_str, &repo_str, Some(&Actor::Task("n".into())), "e3").items;
     let paths3: Vec<&str> = items3.iter().map(|i| i.path.as_str()).collect();
     assert_eq!(paths3, vec!["sub/c.ts"]);
 }

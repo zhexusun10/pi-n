@@ -92,7 +92,7 @@ fn intervention_unpause_control_does_not_retry_unknown_failure() {
     )
     .unwrap();
     assert_eq!(snapshot.nodes["task"].status, "waiting");
-    assert!(snapshot.nodes["task"].continuation);
+    assert!(snapshot.nodes["task"].turn.continuation());
     assert_eq!(snapshot.executions[0].status, "failed");
 }
 
@@ -200,6 +200,7 @@ fn publication_merger_continuation_control_validates_phase_and_workspace() {
     let workspace = temp.path().join("source");
     fs::create_dir_all(&workspace).unwrap();
     let execution = |id: &str, node: &str, status: &str| Execution {
+        merger_target: None,
         id: id.into(),
         node: node.into(),
         revision: 1,
@@ -219,7 +220,12 @@ fn publication_merger_continuation_control_validates_phase_and_workspace() {
         completed_at: None,
         metrics: None,
     };
-    let merger = execution("publication-merger", "merger", "completed");
+    let repair_attempt = |id: &str, target: crate::model::MergerTarget, status: &str| {
+        let mut writer = execution(id, &target.display_name(), status);
+        writer.merger_target = Some(target);
+        writer
+    };
+    let merger = repair_attempt("publication-merger", crate::model::MergerTarget::Publication, "completed");
     runtime
         .emit(EventKind::MergerStarted {
             execution: merger.clone(),
@@ -260,7 +266,7 @@ fn publication_merger_continuation_control_validates_phase_and_workspace() {
     assert!(attempt("merge:task", &merger.id).is_err());
     assert!(attempt("merger", "missing").is_err());
 
-    let completed_node_merger = execution("node-merger-1", "merge:task", "completed");
+    let completed_node_merger = repair_attempt("node-merger-1", crate::model::MergerTarget::Node("task".into()), "completed");
     service
         .runtime
         .lock()
@@ -282,7 +288,7 @@ fn publication_merger_continuation_control_validates_phase_and_workspace() {
         .unwrap();
     assert!(attempt("merge:task", &completed_node_merger.id).is_err());
 
-    let failed_node_merger = execution("node-merger-2", "merge:task", "failed");
+    let failed_node_merger = repair_attempt("node-merger-2", crate::model::MergerTarget::Node("task".into()), "failed");
     service
         .runtime
         .lock()
@@ -315,7 +321,7 @@ fn publication_merger_continuation_control_validates_phase_and_workspace() {
         .unwrap();
     // A later unrelated block isn't evidence that this Merger still owns it.
     assert!(attempt("merge:task", &failed_node_merger.id).is_err());
-    let repair = execution("node-merger-3", "merge:task", "running");
+    let repair = repair_attempt("node-merger-3", crate::model::MergerTarget::Node("task".into()), "running");
     service.runtime.lock().unwrap().emit_outputs(vec![
         EventKind::MergerStarted { execution: repair.clone() },
         EventKind::MergerFailed {
@@ -491,7 +497,7 @@ fn topology_pause_and_node_stop_recover_unlaunched_workers_without_a_phantom_ses
                         .finish(&job.execution, Err(ExecutionFailure::new(FailureKind::UserPaused, "Pi exited with exit code: 1")))
                         .unwrap();
                 } else {
-                    let head = runtime.state.base.clone();
+                    let head = runtime.state.mode.compile_view().base.clone();
                     runtime
                         .finish(&job.execution, Ok((head, "completed".into())))
                         .unwrap();
@@ -600,7 +606,7 @@ fn planner_conversation_stop_does_not_pause_running_nodes_and_restart_offers_con
         "node agents keep running"
     );
     assert_eq!(stopped.nodes.len(), 2);
-    assert!(stopped.nodes.values().all(|node| node.status == "running"));
+    assert!(stopped.nodes.values().all(|node| node.status == crate::model::NodePhase::Running));
     assert!(
         service.planning.load(Ordering::SeqCst),
         "the owning Planner turn observes cancellation and clears its own flag"
@@ -615,7 +621,7 @@ fn planner_conversation_stop_does_not_pause_running_nodes_and_restart_offers_con
     // being stranded without a failed or paused recovery root.
     let mut reopened = Runtime::open(&root).unwrap();
     assert_eq!(reopened.state.run_id, run_id);
-    assert!(reopened.state.nodes.values().all(|node| node.status == "running"));
+    assert!(reopened.state.nodes.values().all(|node| node.status == crate::model::NodePhase::Running));
     assert!(!reopened.state.paused);
     reopened.recover_on_startup().unwrap();
     assert!(reopened.state.paused);
@@ -628,7 +634,7 @@ fn planner_conversation_stop_does_not_pause_running_nodes_and_restart_offers_con
         .state
         .nodes
         .values()
-        .all(|node| node.status == "failed"));
+        .all(|node| node.status == crate::model::NodePhase::Failed));
 }
 
 #[cfg(feature = "fixture")]
@@ -1402,7 +1408,7 @@ fn edit_node_api_branches_the_pi_session_before_driving_a_new_turn() {
     runtime
         .finish(
             &job.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
         )
         .unwrap();
     runtime.jobs().unwrap();
@@ -1514,16 +1520,19 @@ fn stale_conversation_cannot_stop_active_run() {
 #[test]
 fn user_stopped_node_is_recognized_as_interrupted_and_recoverable() {
     let mut snapshot = Snapshot {
+        mode: crate::model::CompileState {
+            graph: Graph {
+                nodes: vec![Node {
+                    isolated_workspace: None,
+                    id: "stopped_worker".into(),
+                    task: "do work".into(),
+                }],
+                edges: vec![],
+            },
+            ..Default::default()
+        }.into(),
         lifecycle: crate::model::RunState::fixture("needs_attention", true),
         original_goal: "test goal".into(),
-        graph: Graph {
-            nodes: vec![Node {
-                isolated_workspace: None,
-                id: "stopped_worker".into(),
-                task: "do work".into(),
-            }],
-            edges: vec![],
-        },
         ..Snapshot::default()
     };
 
@@ -1535,6 +1544,7 @@ fn user_stopped_node_is_recognized_as_interrupted_and_recoverable() {
     snapshot.nodes.insert("stopped_worker".into(), node_state);
 
     snapshot.executions.push(Execution {
+        merger_target: None,
         id: "exec-stop".into(),
         node: "stopped_worker".into(),
         revision: 1,

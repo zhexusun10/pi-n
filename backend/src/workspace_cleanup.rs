@@ -17,10 +17,10 @@ pub(crate) fn planning_ids(root: &Path, state: &Snapshot) -> Result<BTreeSet<Str
     if state.is_direct() {
         return Ok(ids);
     }
-    if let Some(id) = &state.planning_id {
+    if let Some(id) = &state.mode.compile_view().planning_id {
         ids.insert(id.clone());
     }
-    if let Some(summary) = &state.planning {
+    if let Some(summary) = &state.mode.compile_view().planning {
         ids.insert(summary.planning_id.clone());
     }
     for event in &state.events {

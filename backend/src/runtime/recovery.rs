@@ -65,7 +65,7 @@ impl Runtime {
         let Some(cursor) = self.replay_cursor else { return false };
         if !self.metadata_since(cursor) { return false; }
         let facts = self.state.activity_facts();
-        facts.has_active_executions() || facts.publishing || self.state.review_graph.is_some()
+        facts.has_active_executions() || facts.publishing || self.state.mode.compile_view().review_graph.is_some()
             || self.state.phase == RunPhase::LaunchingResult
             || (self.state.execution_admitted() && matches!(self.state.phase, RunPhase::Running | RunPhase::Followup))
     }
@@ -90,7 +90,7 @@ impl Runtime {
         if !self.replayed_interruption() { return Ok(None); }
         let state = &self.state;
         let facts = state.activity_facts();
-        if !state.execution_admitted() || state.review_graph.is_some() || facts.planner_running
+        if !state.execution_admitted() || state.mode.compile_view().review_graph.is_some() || facts.planner_running
             || state.phase.owns_publication() || facts.result_running || facts.merger_running
             || state.phase == RunPhase::LaunchingResult
         {
@@ -192,7 +192,7 @@ impl Runtime {
                 .state
                 .nodes
                 .get("task")
-                .is_some_and(|node| node.status == "completed")
+                .is_some_and(|node| node.status == crate::model::NodePhase::Completed)
     }
 
     fn scheduling_interruption(&self) -> EventKind {

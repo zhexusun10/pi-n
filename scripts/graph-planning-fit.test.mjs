@@ -1,3 +1,4 @@
+import { fixtureGraphView } from "./fixtures/graph-view.ts";
 import { homeFixture, runFixture } from "./fixtures/run-snapshot.ts";
 import { completeFrame, fixtureEpoch, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import assert from "node:assert/strict";
@@ -75,7 +76,16 @@ test("actual App: node results render before Planner completion; edges rearrange
   const send = (type, data) => planningResponse.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
   const planner = event => send("planner", { event, raw: JSON.stringify(event) + "\n" });
   const startTool = (id, args) => planner({ type: "tool_execution_start", toolCallId: id, toolName: "edit_graph", args });
-  // Pi's end event has neither args nor a compiler plan. Pair it with its start.
+  // Tool results drive transcript cards. Only a sidecar preview supplies the
+  // candidate graph and its layout, even when hooks complete out of order.
+  let previewCursor = 0;
+  const preview = (nodes, edges, layers) => {
+    const graph = { nodes, edges };
+    previewCursor = Math.max(previewCursor, snapshot.eventCursor) + 1;
+    const projection = { graph, graphView: fixtureGraphView(graph, { layers }), eventCursor: previewCursor };
+    send("graph_preview", projection);
+    return projection;
+  };
   const endTool = (id, isError = false) => planner({
     type: "tool_execution_end", toolCallId: id, toolName: "edit_graph", isError,
     result: {
@@ -111,14 +121,20 @@ test("actual App: node results render before Planner completion; edges rearrange
     // otherwise show an empty topology that may still fail validation.
     await page.waitForTimeout(150);
     assert.equal(await page.locator(".graph-pane").count(), 0, "a pending node call does not open the pane");
-    // A plain-text acknowledgement opens the preview without returning graph state.
     endTool("node-a");
+    await page.locator(".tool-call-card.success").first().waitFor();
+    // A successful edit can open the pane. Its raw arguments cannot create
+    // a card until the authoritative preview arrives.
     await page.waitForFunction(() => {
       const pane = document.querySelector(".graph-pane");
       return pane && +getComputedStyle(pane).opacity > 0.99;
     });
+    assert.equal(await page.locator(".react-flow__node").count(), 0, "an acknowledgement cannot supply the first graph");
+    preview(nodes.slice(0, 1), [], [["a"]]);
     await assertFitted(page, [["a"]]);
     tool("node-bc", { nodes: nodes.slice(1) });
+    await assertFitted(page, [["a"]]);
+    preview(nodes, [], [["a", "b", "c"]]);
     await assertFitted(page, [["a", "b", "c"]]);
     assert.equal(planningResponse.writableEnded, false, "cards appear while the response is still open");
     assert.equal(await page.getByRole("button", { name: "Approve", exact: true }).count(), 0, "preview is not approval");
@@ -146,6 +162,7 @@ test("actual App: node results render before Planner completion; edges rearrange
       requestAnimationFrame(sample);
     });
     tool("edges", { nodes: [{ id: "c", task: "Task c" }], edges });
+    preview(nodes, edges, [["a"], ["b"], ["c"]]);
     await assertFitted(page, [["a"], ["b"], ["c"]]);
     assert.equal(await page.locator(".react-flow__edge-path").count(), 2, "accepted edges render during planning");
     const frames = await page.evaluate(() => { window.sampleGraph = false; return window.graphFrames; });
@@ -160,6 +177,7 @@ test("actual App: node results render before Planner completion; edges rearrange
     planner({ type: "tool_execution_end", toolCallId: "auto-pruned-redundant-edge", toolName: "edit_graph", isError: false,
       result: { content: [{ type: "text", text: "Edit succeeded; redundant direct dependency was automatically removed.\nAuto-removed 1 redundant direct dependency (already provided by indirect path):\na → c (via a → b → c)" }],
         details: { notes: ["Auto-removed 1 redundant direct dependency (already provided by indirect path):", "a → c (via a → b → c)"] } } });
+    preview(nodes, edges, [["a"], ["b"], ["c"]]);
     await page.waitForFunction(count => document.querySelectorAll(".tool-call-card.success").length > count, successesBeforeRedundant);
     await assertFitted(page, [["a"], ["b"], ["c"]]);
     assert.equal(await page.locator(".react-flow__edge-path").count(), 2, "Auto-removed redundant edges never enter the live preview");
@@ -183,8 +201,11 @@ test("actual App: node results render before Planner completion; edges rearrange
     startTool("failed-before-updates", { nodes: [{ id: "rejected-in-batch" }] });
     startTool("older-task", { nodes: [{ id: "a", task: "ORDERED_OLD_TASK" }] });
     startTool("newer-task", { nodes: [{ id: "a", task: "ORDERED_NEW_TASK" }] });
+    const older = preview([{ id: "a", task: "ORDERED_OLD_TASK" }, ...nodes.slice(1)], edges, [["a"], ["b"], ["c"]]);
+    preview([{ id: "a", task: "ORDERED_NEW_TASK" }, ...nodes.slice(1)], edges, [["a"], ["b"], ["c"]]);
     endTool("newer-task");
     endTool("older-task");
+    send("graph_preview", older);
     endTool("failed-before-updates", true);
     await page.waitForFunction(([successes, errors, body]) =>
       document.querySelectorAll(".tool-call-card.success").length >= successes + 2
@@ -195,18 +216,24 @@ test("actual App: node results render before Planner completion; edges rearrange
       "Late results (including a failed predecessor) must not hide or overwrite newer successful graph changes");
     assert.equal(await page.locator('.react-flow__node[data-id="rejected-in-batch"]').count(), 0);
     tool("restore-task", { nodes: [{ id: "a", task: "Task a" }] });
+    preview(nodes, edges, [["a"], ["b"], ["c"]]);
 
     // Pi's validator coerces these raw arguments before execute, but SSE keeps
     // their original values. The live preview must match the accepted graph.
     tool("coerced-delete", { nodes: [{ id: "b", delete: "TRUE" }] });
+    preview([nodes[0], nodes[2]], [], [["a", "c"]]);
     await assertFitted(page, [["a", "c"]]);
     assert.equal(await page.locator('.react-flow__node[data-id="b"]').count(), 0);
     assert.equal(await page.locator(".react-flow__edge-path").count(), 0);
     tool("restore-b", { nodes: [{ id: "b", task: "Task b" }], edges });
+    preview(nodes, edges, [["a"], ["b"], ["c"]]);
     await assertFitted(page, [["a"], ["b"], ["c"]]);
     tool("coerced-id", { nodes: [{ id: null, task: "Literal null identity" }], edges: [{ from: "c", to: null }] });
+    preview([...nodes, { id: "null", task: "Literal null identity" }],
+      [...edges, { from: "c", to: "null", feedback: false }], [["a"], ["b"], ["c"], ["null"]]);
     await assertFitted(page, [["a"], ["b"], ["c"], ["null"]]);
     tool("remove-coerced-id", { nodes: [{ id: null, delete: "1" }] });
+    preview(nodes, edges, [["a"], ["b"], ["c"]]);
     await assertFitted(page, [["a"], ["b"], ["c"]]);
 
     tool("rejected", { nodes: [{ id: "phantom", task: "Invalid edit" }], edges: [{ from: "phantom", to: "missing" }] }, true);
@@ -214,8 +241,9 @@ test("actual App: node results render before Planner completion; edges rearrange
     await assertFitted(page, [["a"], ["b"], ["c"]]);
     assert.equal(await page.locator('.react-flow__node[data-id="phantom"]').count(), 0);
     clearInterval(textTimer);
-    snapshot = { ...snapshot, ...runFixture(runId, 2, { allow: ["approve"], approvalSequence: 2, turnOutcome: { status: "awaiting_approval", sequence: 2 } }), phase: "awaiting_approval", originalGoal: goal, graph: { nodes, edges },
-      events: [...snapshot.events, { type: "created", sequence: 2, timestamp: 2 }],
+    // Leave room for preview events omitted from this compact snapshot.
+    snapshot = { ...snapshot, ...runFixture(runId, 20, { allow: ["approve"], approvalSequence: 20, turnOutcome: { status: "awaiting_approval", sequence: 20 } }), phase: "awaiting_approval", originalGoal: goal, graph: { nodes, edges },
+      events: [...snapshot.events, { type: "created", sequence: 20, timestamp: 2 }],
       nodes: Object.fromEntries(nodes.map(node => [node.id, { status: "waiting" }])),
       plan: { executionBatches: [["a"], ["b"], ["c"]], rootNodes: ["a"], terminals: ["c"], warnings: [] } };
     planningResponse.end(`event: complete\ndata: ${completeFrame(snapshot)}\n\n`);
@@ -231,13 +259,15 @@ test("actual App: node results render before Planner completion; edges rearrange
     assert.ok(planningResponse, "revision stream started");
     send("run_started", { runId });
     tool("remove-edges", { edges: edges.map(edge => ({ ...edge, delete: true })) });
+    await assertFitted(page, [["a"], ["b"], ["c"]]);
+    preview(nodes, [], [["a", "b", "c"]]);
     await assertFitted(page, [["a", "b", "c"]]);
     await page.waitForTimeout(850);
     await assertFitted(page, [["a", "b", "c"]]);
     assert.equal(await page.locator(".react-flow__edge-path").count(), 0);
-    snapshot = { ...snapshot, ...runFixture(runId, 3, { allow: ["approve"], approvalSequence: 3,
-      turnOutcome: { status: "awaiting_approval", sequence: 3 } }),
-      events: [...snapshot.events, { type: "graph_revised", sequence: 3, timestamp: 3 }],
+    snapshot = { ...snapshot, ...runFixture(runId, 30, { allow: ["approve"], approvalSequence: 30,
+      turnOutcome: { status: "awaiting_approval", sequence: 30 } }),
+      events: [...snapshot.events, { type: "graph_revised", sequence: 30, timestamp: 3 }],
       graph: { ...snapshot.graph, edges: [] },
       plan: { executionBatches: [["a", "b", "c"]], rootNodes: ["a", "b", "c"], terminals: ["a", "b", "c"], warnings: [] } };
     planningResponse.end(`event: complete\ndata: ${completeFrame(snapshot)}\n\n`);
@@ -246,8 +276,8 @@ test("actual App: node results render before Planner completion; edges rearrange
     // A revision of an approved graph that is not executing must preview its
     // cards while the Planner stream is still open. Holding the whole approved
     // graph until completion hides accepted node edits for the entire turn.
-    snapshot = { ...snapshot, ...runFixture(runId, 4, { turnOutcome: { status: "completed", sequence: 4 } }),
-      events: [...snapshot.events, { type: "settled", sequence: 4, timestamp: 4 }], approved: true, phase: "completed" };
+    snapshot = { ...snapshot, ...runFixture(runId, 40, { turnOutcome: { status: "completed", sequence: 40 } }),
+      events: [...snapshot.events, { type: "settled", sequence: 40, timestamp: 4 }], approved: true, phase: "completed" };
     await page.waitForFunction(() => {
       const labels = [...document.querySelectorAll("button")].map(button => button.textContent?.trim());
       return labels.includes("Pause") && !labels.includes("Approve");
@@ -261,11 +291,13 @@ test("actual App: node results render before Planner completion; edges rearrange
     assert.ok(planningResponse, "approved revision stream started");
     send("run_started", { runId });
     tool("add-d", { nodes: { id: "d", task: "Task d" } });
+    const revised = [...nodes, { id: "d", task: "Task d" }];
+    preview(revised, [], [["a", "b", "c", "d"]]);
     await assertFitted(page, [["a", "b", "c", "d"]]);
     assert.equal(planningResponse.writableEnded, false, "approved revision previews before Planner completion");
     // Work can start after the turn's snapshot: once the run is live, further
     // tool results must not replace the committed topology.
-    snapshot = { ...snapshot, ...runFixture(runId, 5, { active: true, live: true, activity: ["nodeRunning"] }), phase: "running",
+    snapshot = { ...snapshot, ...runFixture(runId, 50, { active: true, live: true, activity: ["nodeRunning"] }), phase: "running",
       nodes: { ...snapshot.nodes, a: { ...snapshot.nodes.a, status: "running" } } };
     const livePoll = page.waitForResponse(async response => {
       if (!response.url().endsWith("/snapshot_if_changed")) return false;
@@ -276,6 +308,7 @@ test("actual App: node results render before Planner completion; edges rearrange
     await page.waitForTimeout(100);
     allowSnapshotPoll = false;
     tool("add-e", { nodes: { id: "e", task: "Task e" } });
+    preview([...revised, { id: "e", task: "Task e" }], [], [["a", "b", "c", "d", "e"]]);
     await page.waitForTimeout(300);
     assert.equal(await page.locator('.react-flow__node[data-id="e"]').count(), 0,
       "a revision must not preview over work that started after it began");
@@ -538,8 +571,9 @@ for (const language of ["en", "zh"]) {
     const graph = { nodes: ["a", "b", "join", "tail"].map(id => ({ id, task: `Task ${id}` })),
       edges: [{ from: "a", to: "join", feedback: false }, { from: "b", to: "join", feedback: false },
         { from: "join", to: "tail", feedback: false }] };
-    const mergers = [["publish", "merger", "completed"], ["join-helper", "merge:join", "running"]]
-      .map(([id, node, status]) => ({ id, node, status, revision: 1, attempt: 1, sessionId: id,
+    const mergers = [["publish", "merger", "completed", { kind: "publication" }],
+      ["join-helper", "merge:join", "running", { kind: "node", value: "join" }]]
+      .map(([id, node, status, mergerTarget]) => ({ id, node, status, mergerTarget, revision: 1, attempt: 1, sessionId: id,
         worktree: "/mock", before: "base", after: null, output: "", outputBytes: 0, startedAt: 1, completedAt: status === "completed" ? 2 : null }));
     try {
       await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
@@ -549,6 +583,7 @@ for (const language of ["en", "zh"]) {
         nodes: Object.fromEntries(graph.nodes.map(({ id }) => [id, { status: ["a", "b"].includes(id) ? "completed" : "waiting",
           revision: 1, head: id === "a" ? "ha" : id === "b" ? "hb" : null, instruction: "", error: null }])),
         batchHandoff: { recoveryExecutionIds: [], consumers: ["join"] },
+        publicationView: { producers: ["a", "b"], consumers: ["join"], handoff: true },
         publication: { repository: "/mock", heads: ["ha", "hb"], status: "completed", head: "hc", error: null, startedAt: 1, completedAt: 2 },
       });
       await waitForSettledGraph(page, 6);
@@ -605,7 +640,8 @@ test("publication Merger waits for its recorded objective instead of showing the
         edges: [{ from: "producer", to: "qa", feedback: false }] },
       nodes: { producer: { status: "completed", revision: 1, head: "parent", instruction: "", error: null },
         qa: { status: "waiting", revision: 1, head: null, instruction: "", error: null } },
-      mergers: [{ id: "historical-handoff", node: "merger", revision: 1, attempt: 1, sessionId: "historical-handoff",
+      publicationView: { producers: ["producer"], consumers: ["qa"], handoff: true },
+      mergers: [{ id: "historical-handoff", node: "merger", mergerTarget: { kind: "publication" }, revision: 1, attempt: 1, sessionId: "historical-handoff",
         status: "completed", worktree: "/mock", before: "parent", after: "merged", output: "", outputBytes: 0, startedAt: 1, completedAt: 2 }],
     }, false));
     await waitForSettledGraph(page, 3);
@@ -639,14 +675,17 @@ test("literal task IDs and colliding Merger cards open separate conversations", 
   const taskIds = ["join", "publication", "merger:join", "merger:publication", "merger"];
   const graph = { nodes: taskIds.map(id => ({ id, task: `TASK_${id}` })),
     edges: [{ from: "join", to: "publication", feedback: false }] };
-  const mergers = [["join-helper", "merge:join"], ["publication-helper", "merge:publication"], ["publish-helper", "merger"]]
-    .map(([id, node]) => ({ id, node, status: "failed", revision: 1, attempt: 1, sessionId: id,
+  const mergers = [["join-helper", "merge:join", { kind: "node", value: "join" }],
+    ["publication-helper", "merge:publication", { kind: "node", value: "publication" }],
+    ["publish-helper", "merger", { kind: "publication" }]]
+    .map(([id, node, mergerTarget]) => ({ id, node, mergerTarget, status: "failed", revision: 1, attempt: 1, sessionId: id,
       worktree: "/mock", before: "", after: null, output: "", outputBytes: Buffer.byteLength(output), startedAt: 1, completedAt: 2 }));
   try {
     await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
     await page.waitForFunction(() => !!window.graphFixture);
     await page.evaluate(patch => window.graphFixture.update(patch, false), { runId: "literal-identities", phase: "completed", approved: true,
-      originalGoal: "Literal identities", graph, mergers, nodes: Object.fromEntries(taskIds.map(id => [id, { status: "waiting", revision: 1, head: null, instruction: "", error: null }])) });
+      originalGoal: "Literal identities", graph, mergers,
+      publicationView: { producers: ["publication"], consumers: [], handoff: false }, nodes: Object.fromEntries(taskIds.map(id => [id, { status: "waiting", revision: 1, head: null, instruction: "", error: null }])) });
     await waitForSettledGraph(page, 8);
     await page.getByRole("button", { name: "Fit View", exact: true }).click();
     const renderedIds = await page.locator(".react-flow__node").evaluateAll(nodes => nodes.map(node => node.dataset.id));
@@ -745,8 +784,11 @@ test("prototype-like and Unicode task IDs remain literal in the graph UI", { tim
 });
 
 for (const collision of [
-  { label: "publication", taskId: "merger", mergerNode: "merger", helperCard: "merger:publication" },
-  { label: "node-composition", taskId: "merge:join", mergerNode: "merge:join", helperCard: "merger:join" },
+  { label: "publication", taskId: "merger", mergerTarget: { kind: "publication" }, mergerNode: "merger", helperCard: "merger:publication" },
+  { label: "node-composition", taskId: "merge:join", mergerTarget: { kind: "node", value: "join" }, mergerNode: "merge:join", helperCard: "merger:join" },
+  // Neither the display label nor the card spells the target. Only the
+  // typed backend mapping can connect these two while isolating the task.
+  { label: "opaque", taskId: "planner", mergerTarget: { kind: "node", value: "join" }, mergerNode: "planner", helperCard: "card-12" },
 ]) {
   test(`${collision.label} Merger history stays separate from task ${collision.taskId}`, { timeout: 30_000 }, async () => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
@@ -756,12 +798,19 @@ for (const collision of [
     const executions = [
       { id: "task-execution", node: collision.taskId, status: "completed", revision: 1, attempt: 1, sessionId: "task-session",
         worktree: "/mock", before: "", after: "", startedAt: 1, completedAt: 2, output: "" },
-      { id: "merger-execution", node: collision.mergerNode, status: "completed", revision: 1, attempt: 1, sessionId: "merger-session",
+      { id: "merger-execution", node: collision.mergerNode, mergerTarget: collision.mergerTarget, status: "completed", revision: 1, attempt: 1, sessionId: "merger-session",
         worktree: "/mock", before: "", after: "", startedAt: 3, completedAt: 4, output: "" },
     ];
     const graphNodes = [{ id: collision.taskId, task: `TASK_${collision.taskId}` },
-      ...(collision.label === "node-composition" ? [{ id: "join", task: "TARGET_join" }] : [])];
+      ...(collision.mergerTarget.kind === "node" ? [{ id: "join", task: "TARGET_join" }] : [])];
     const graph = { nodes: graphNodes, edges: [] };
+    const workbench = { ...homeFixture().workbench, graphView: {
+      layers: [graphNodes.map(node => node.id)],
+      mergerCards: [{ id: collision.helperCard, target: collision.mergerTarget }],
+      ...(collision.mergerTarget.kind === "publication" && {
+        publication: { producers: [collision.taskId], consumers: [], handoff: false },
+      }),
+    } };
     const taskExecution = executions[0], mergerExecution = executions[1];
     const events = [
       { type: "started", sequence: 1, timestamp: 1, execution: taskExecution, message_sequences: [] },
@@ -784,12 +833,12 @@ for (const collision of [
     try {
       await page.goto(`${origin}/__graph-planning`, { waitUntil: "networkidle" });
       await page.waitForFunction(() => !!window.graphFixture);
-      await page.evaluate(({ graph, executions, mergers, events, taskId }) => window.graphFixture.update({
+      await page.evaluate(({ graph, executions, mergers, events, taskId, workbench }) => window.graphFixture.update({
         runId: "conversation-identity", originalGoal: "Conversation identity", phase: "completed", approved: true, graph,
         nodes: { [taskId]: { status: "completed", revision: 1, head: "", instruction: "", error: null },
           ...(graph.nodes.some(node => node.id === "join") ? { join: { status: "completed", revision: 1, head: "", instruction: "", error: null } } : {}) },
-        executions: [executions[0]], mergers: [mergers[0]], events,
-      }, false), { graph, executions, mergers: [mergerExecution], events, taskId: collision.taskId });
+        executions: [executions[0]], mergers: [mergers[0]], events, workbench,
+      }, false), { graph, executions, mergers: [mergerExecution], events, taskId: collision.taskId, workbench });
       await waitForSettledGraph(page, graphNodes.length + 1);
       await page.locator(`.react-flow__node[data-id="${collision.taskId}"]`).click();
       const taskPane = page.locator(".chat-messages-stream");
@@ -1004,7 +1053,8 @@ test("Fit View prioritizes current running cards only when the graph cannot fit"
     await fit(); await assertFocused(page, ["n23"]);
     await page.setViewportSize({ width: 1280, height: 800 });
     await waitForSettledGraph(page, 24);
-    await update({ nodes: {}, mergers: [{ id: "publish", node: "merger", revision: 1, attempt: 1, sessionId: "publish",
+    await update({ nodes: {}, publicationView: { producers: ["n23"], consumers: [], handoff: false },
+      mergers: [{ id: "publish", node: "merger", mergerTarget: { kind: "publication" }, revision: 1, attempt: 1, sessionId: "publish",
       worktree: "/mock", before: "", after: null, status: "running", output: "", startedAt: 1, completedAt: null }] });
     await waitForSettledGraph(page, 25);
     await fit(); await assertFocused(page, ["merger:publication"]);

@@ -42,7 +42,7 @@ fn queued_child_input_keeps_its_completed_parent_and_running_writer_protected() 
     runtime
         .finish(
             &parent.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
         )
         .unwrap();
     let child = runtime.jobs().unwrap().remove(0);
@@ -85,7 +85,7 @@ fn completed_run_cannot_accept_an_input_into_a_waiting_queue() {
     runtime
         .finish(
             &job.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
         )
         .unwrap();
     runtime.emit(EventKind::Settled).unwrap();
@@ -144,7 +144,7 @@ fn serial_followup_resumes_completed_pi_session_with_images_after_settlement() {
     runtime
         .finish(
             &first.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
         )
         .unwrap();
     runtime.jobs().unwrap(); // settle the run
@@ -251,7 +251,7 @@ fn messaging_a_failed_node_resumes_its_session_without_a_successful_result() {
             runtime
                 .finish(
                     &next.execution,
-                    Ok((runtime.state.base.clone(), "recovered".into())),
+                    Ok((runtime.state.mode.compile_view().base.clone(), "recovered".into())),
                 )
                 .unwrap();
             assert_eq!(runtime.state.nodes["task"].status, "completed");
@@ -308,7 +308,7 @@ fn editing_a_failed_start_opening_turn_replaces_the_task_without_branching() {
             None,
         )
         .unwrap();
-    assert_eq!(runtime.state.graph.nodes[0].task, "edited task");
+    assert_eq!(runtime.state.mode.compile_view().graph.nodes[0].task, "edited task");
     let next = runtime.jobs().unwrap().remove(0);
     assert!(next.recovers_initial());
     assert_eq!(next.session_origin(), Some(failed.execution.id.as_str()));
@@ -394,7 +394,7 @@ fn failed_followup_cannot_claim_a_deleted_completed_session_as_preflight() {
     let (_temp, _source, mut runtime) = setup_direct(true);
     let first = runtime.jobs().unwrap().remove(0);
     let file = feedback_workspace::history(&runtime, &first, &first.task);
-    runtime.finish(&first.execution, Ok((runtime.state.base.clone(), "done".into()))).unwrap();
+    runtime.finish(&first.execution, Ok((runtime.state.mode.compile_view().base.clone(), "done".into()))).unwrap();
     runtime.intervene("task", "followup").unwrap();
     let next = runtime.jobs().unwrap().remove(0);
     assert_eq!(next.execution.session_id, first.execution.session_id);
@@ -570,6 +570,7 @@ fn failed_node_intervention_resumes_running_phase_and_clears_needs_attention() {
 
     runtime.state.phase = "needs_attention".into();
     let merger_exec = Execution {
+        merger_target: Some(crate::model::MergerTarget::Node("task".into())),
         id: "merger-1".into(),
         node: "merge:task".into(),
         revision: 1,

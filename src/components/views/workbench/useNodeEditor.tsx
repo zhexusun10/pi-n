@@ -4,7 +4,7 @@ import { createPortal } from "react-dom";
 import { Plus } from "lucide-react";
 import { t } from "../../../i18n";
 import type { ManualNodeRequest, Snapshot } from "../../../types";
-import { type graphCardIds, selectedMergerNode } from "../../../lib/graphNodeIdentity";
+import { type graphCardIds, mergerAttemptsFor, selectedMergerTarget } from "../../../lib/graphNodeIdentity";
 import { useStableCallback } from "../../../hooks/useStableCallback";
 import { getDesktopTitlebarInset } from "../../../services/desktopPlatform";
 
@@ -66,8 +66,8 @@ export function useNodeEditor({ state, selected, setSelected, setSelectedMergerI
     if (!id) { setSelected(""); setSelectedMergerId(""); return; }
     cancel();
     showConversation(true);
-    const merger = selectedMergerNode(state.graph, state.mergers, id, "", cards);
-    const attempts = merger ? (state.mergers ?? []).filter(item => item.node === merger) : [];
+    const merger = selectedMergerTarget(state, id, "", cards);
+    const attempts = mergerAttemptsFor(state.mergers, merger);
     const attempt = attempts.find(item => item.status === "running") ?? attempts.at(-1);
     setSelected(id);
     setSelectedMergerId(attempt?.id ?? "");

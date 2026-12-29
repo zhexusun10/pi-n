@@ -289,6 +289,9 @@
 }
 
 .prompt-status-action svg { grid-area: 1 / 1; }
+/* Optically center the top-heavy pin without shifting the button or the X. */
+.prompt-status-action .lucide-pin { translate: 0 0.5px; }
+
 /* Keep both icons out of the hidden state. Fading out X must not reveal a pin. */
 .prompt-status-entry:not([data-state="preview"]) .lucide-pin,
 .prompt-status-entry[data-state] .lucide-x {

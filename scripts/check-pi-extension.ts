@@ -16,9 +16,10 @@ import { convertResponsesTools } from "../pi/packages/ai/src/api/openai-response
 import { validateToolArguments, type JsonObject, type TextContent } from "../pi/packages/ai/src/index.ts";
 import { runToolCall, type AgentToolResult } from "../pi/packages/agent/src/index.ts";
 import { SESSION } from "../engine/contracts/execution.generated.ts";
-import { emptySnapshot } from "../src/types.ts";
-import { plannerNodeEdits, plannerEdgeEdits } from "../src/lib/plannerGraphEdits.ts";
-import { applyPlannerNodeEditsToState, applyPlannerEdgeEditsToState, applyPlannerGraphEditsToState } from "../src/services/plannerStream.ts";
+import { emptySnapshot, type Graph, type Snapshot } from "../src/types.ts";
+import { createPlannerTurn } from "../src/features/planner/domain/plannerTurn.ts";
+import { decodeGraphPreview } from "../src/services/snapshotDelta.ts";
+import { fixtureGraphView } from "./fixtures/graph-view.ts";
 
 const source = process.cwd();
 const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-n-extension-")));
@@ -990,8 +991,34 @@ try {
   assert.deepEqual(readGraph().nodes, []);
   assert.deepEqual(readGraph().edges, []);
 
-  // Compare raw-event previews with the actual Pi validator and compiler, not
-  // with a hand-maintained copy of the provider schema.
+  // Feed Pi's validated patch to the actual Rust editor independently of
+  // the extension's file queue. Only a complete backend preview can replace
+  // the displayed graph. The fixture supplies presentation IDs, not topology.
+  const authority = process.env.PI_N_COMPILER_PATH!;
+  function acceptedEdit(graph: Graph, patch: unknown) {
+    const edited = JSON.parse(execFileSync(authority, ["--edit-graph"], {
+      input: JSON.stringify({ graph, patch, feedbackEnabled: true, isolatedWorkspacesEnabled: true, unremovableNodes: [] }),
+      encoding: "utf8",
+    }));
+    assert.equal(edited.ok, true, JSON.stringify(edited.diagnostics));
+    const candidate: Graph = edited.graph;
+    const compiled = JSON.parse(execFileSync(authority, ["--compile"], {
+      input: JSON.stringify({ graph: candidate, finalCheck: true }), encoding: "utf8",
+    }));
+    assert.deepEqual(compiled.diagnostics, []);
+    return { graph: candidate, graphView: fixtureGraphView(candidate, { layers: compiled.plan.executionBatches }), eventCursor: 1 };
+  }
+  function showPreview(base: Snapshot, payload: ReturnType<typeof acceptedEdit>) {
+    const turn = createPlannerTurn();
+    const event = decodeGraphPreview(payload);
+    const { preview } = turn(event, true);
+    assert.ok(preview);
+    const updated = preview(base);
+    assert.ok("previewGraphView" in updated);
+    assert.deepEqual(updated.previewGraphView, payload.graphView);
+    assert.equal(turn(event, true).preview, undefined, "A duplicate preview cannot replay the same edit");
+    return updated;
+  }
   const coercionBase = { nodes: [
     { id: "build", task: "Build" }, { id: "check", task: "Check" }, { id: "remove", task: "Remove" },
   ], edges: [{ from: "build", to: "check", feedback: false }] };
@@ -1019,9 +1046,8 @@ try {
   ]) {
     writeFileSync(process.env.PI_N_GRAPH_PATH!, JSON.stringify(coercionBase));
     assert.equal(graphResult(await preparedCall("edit_graph", raw)).applied, true);
-    const preview = applyPlannerEdgeEditsToState(applyPlannerNodeEditsToState(
-      { ...emptySnapshot, graph: coercionBase }, plannerNodeEdits(raw)), plannerEdgeEdits(raw));
-    assert.deepEqual(preview.graph, readGraph(), `Raw preview diverged from Pi's accepted edit: ${JSON.stringify(raw)}`);
+    const preview = showPreview({ ...emptySnapshot, graph: coercionBase }, acceptedEdit(coercionBase, validated(raw)));
+    assert.deepEqual(preview.graph, readGraph(), `Backend preview diverged from Pi's accepted edit: ${JSON.stringify(raw)}`);
   }
   writeFileSync(process.env.PI_N_GRAPH_PATH!, emptyCandidate);
 
@@ -1234,7 +1260,7 @@ try {
   assert.ok(publishedWithError.details.diagnosticCodes.includes("E203"));
   assert.ok(publishedWithError.details.diagnosticCodes.includes("E210"));
   assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH, "utf8"), publishedBefore);
-  // Single-step preview reducer matches planner.ts order (edge deletes -> node edits -> edge upserts -> prune).
+  // One accepted batch replaces the graph and invalidates the previous execution plan.
   const basePreview = {
     ...emptySnapshot,
     graph: {
@@ -1242,15 +1268,14 @@ try {
       edges: [{ from: "a", to: "b", feedback: false }],
     },
     plan: { executionBatches: [["a"], ["b"]], rootNodes: ["a"], terminals: ["b"], warnings: [] },
-  } as any;
-  const combinedPreview = applyPlannerGraphEditsToState(
-    basePreview,
-    [{ id: "c", task: "C", delete: false }],
-    [
+  };
+  const combinedPreview = showPreview(basePreview, acceptedEdit(basePreview.graph, {
+    nodes: [{ id: "c", task: "C", delete: false }],
+    edges: [
       { from: "a", to: "c", feedback: false, delete: false },
       { from: "c", to: "b", feedback: false, delete: false },
     ],
-  );
+  }));
   assert.deepEqual(combinedPreview.graph.edges, [
     { from: "a", to: "c", feedback: false },
     { from: "c", to: "b", feedback: false },
@@ -1265,13 +1290,22 @@ try {
   // Each whole batch compiles once, irrespective of the number of edits.
   const compilerPath = process.env.PI_N_COMPILER_PATH!;
   const countedCompiler = join(root, process.platform === "win32" ? "counted-compiler.exe" : "counted-compiler.mjs");
+  // Both semantic stages now run in Rust. Keep separate counters so a
+  // pre-compilation refusal cannot disappear into a failed compile.
   const compilerCalls = join(root, "compiler-calls.txt");
+  const refusedPatches = join(root, "patch-refusals.txt");
+  writeFileSync(refusedPatches, "");
   if (process.platform === "win32") {
     // Windows CreateProcess cannot execute a shebang script. Keep the Planner
     // unchanged and use a test-owned native executable for compile counting.
     const wrapper = join(root, "counted_compiler.rs");
     writeFileSync(wrapper, `use std::io::{Read, Write};
 fn main() {
+  if let Ok(reply) = std::env::var("PI_N_TEST_EDIT_REPLY") {
+    std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).unwrap();
+    print!("{}", reply);
+    return;
+  }
   if let Ok(fault) = std::env::var("PI_N_TEST_COMPILE_FAULT") {
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input).unwrap();
@@ -1297,9 +1331,11 @@ fn main() {
       std::thread::sleep(std::time::Duration::from_millis(5));
     }
   }
-  let mut count = std::fs::OpenOptions::new().create(true).append(true).open(${JSON.stringify(compilerCalls)}).unwrap();
-  count.write_all(b"compile\\n").unwrap();
   let result = std::process::Command::new(${JSON.stringify(compilerPath)}).args(std::env::args().skip(1)).stdin(std::process::Stdio::inherit()).output().unwrap();
+  let patch = std::str::from_utf8(&result.stdout).unwrap().contains(r#""stage":"patch""#);
+  let counter = if patch { ${JSON.stringify(refusedPatches)} } else { ${JSON.stringify(compilerCalls)} };
+  let mut count = std::fs::OpenOptions::new().create(true).append(true).open(counter).unwrap();
+  writeln!(count, "{}", if patch { "patch" } else { "compile" }).unwrap();
   std::io::stdout().write_all(&result.stdout).unwrap();
   std::io::stderr().write_all(&result.stderr).unwrap();
   std::process::exit(result.status.code().unwrap_or(1));
@@ -1307,7 +1343,7 @@ fn main() {
 `);
     execFileSync("rustc", ["--crate-name", "counted_compiler", wrapper, "-o", countedCompiler], { stdio: "pipe" });
   } else {
-    writeFileSync(countedCompiler, `#!${process.execPath}\nimport { appendFileSync, readFileSync, writeFileSync, existsSync } from 'node:fs';\nimport { spawnSync } from 'node:child_process';\nif (process.env.PI_N_TEST_COMPILE_FAULT) { readFileSync(0); switch (process.env.PI_N_TEST_COMPILE_FAULT) { case 'invalid-json': process.stdout.write('{'); break; case 'null-json': process.stdout.write('null'); break; case 'bad-plan': process.stdout.write('{"plan":true,"diagnostics":[]}'); break; case 'retired-plan': process.stdout.write('{"plan":{"executionBatches":[],"roots":[],"terminals":[],"warnings":[]},"diagnostics":[],"mutationWarnings":[]}'); break; case 'bad-diagnostics': process.stdout.write('{"plan":{},"diagnostics":{}}'); break; case 'missing-warnings': process.stdout.write('{"plan":{"executionBatches":[],"rootNodes":[],"terminals":[],"warnings":[]},"diagnostics":[]}'); break; case 'missing-impact': process.stdout.write('{"plan":{"executionBatches":[],"rootNodes":[],"terminals":[],"warnings":[]},"diagnostics":[],"mutationWarnings":[{"code":"W304","message":"Completed work is affected."}]}'); break; case 'bad-impact': process.stdout.write('{"plan":{"executionBatches":[],"rootNodes":[],"terminals":[],"warnings":[]},"diagnostics":[],"mutationWarnings":[{"code":"W304","message":"Completed work is affected."}],"revisionImpact":{"rerunCount":-1}}'); break; case 'orphan-impact': process.stdout.write('{"plan":{"executionBatches":[],"rootNodes":[],"terminals":[],"warnings":[]},"diagnostics":[],"mutationWarnings":[],"revisionImpact":{"rerunCount":2}}'); break; case 'early-exit': process.exit(7); break; case 'overflow': process.stdout.write('x'.repeat(2 * 1024 * 1024)); break; } } else {\nif (process.env.PI_N_TEST_COMPILE_MARKER) { const marker = process.env.PI_N_TEST_COMPILE_MARKER; writeFileSync(marker, 'started'); while (!existsSync(marker + '.release')) await new Promise(resolve => setTimeout(resolve, 5)); }\nappendFileSync(${JSON.stringify(compilerCalls)}, 'compile\\n');\nconst result = spawnSync(${JSON.stringify(compilerPath)}, process.argv.slice(2), { input: readFileSync(0), encoding: 'utf8' });\nprocess.stdout.write(result.stdout || '');\nprocess.stderr.write(result.stderr || '');\nprocess.exit(result.status ?? 1);\n}\n`);
+    writeFileSync(countedCompiler, `#!${process.execPath}\nimport { appendFileSync, readFileSync, writeFileSync, existsSync } from 'node:fs';\nimport { spawnSync } from 'node:child_process';\nif (process.env.PI_N_TEST_EDIT_REPLY) { readFileSync(0); process.stdout.write(process.env.PI_N_TEST_EDIT_REPLY); } else if (process.env.PI_N_TEST_COMPILE_FAULT) { readFileSync(0); switch (process.env.PI_N_TEST_COMPILE_FAULT) { case 'invalid-json': process.stdout.write('{'); break; case 'null-json': process.stdout.write('null'); break; case 'bad-plan': process.stdout.write('{"plan":true,"diagnostics":[]}'); break; case 'retired-plan': process.stdout.write('{"plan":{"executionBatches":[],"roots":[],"terminals":[],"warnings":[]},"diagnostics":[],"mutationWarnings":[]}'); break; case 'bad-diagnostics': process.stdout.write('{"plan":{},"diagnostics":{}}'); break; case 'missing-warnings': process.stdout.write('{"plan":{"executionBatches":[],"rootNodes":[],"terminals":[],"warnings":[]},"diagnostics":[]}'); break; case 'missing-impact': process.stdout.write('{"plan":{"executionBatches":[],"rootNodes":[],"terminals":[],"warnings":[]},"diagnostics":[],"mutationWarnings":[{"code":"W304","message":"Completed work is affected."}]}'); break; case 'bad-impact': process.stdout.write('{"plan":{"executionBatches":[],"rootNodes":[],"terminals":[],"warnings":[]},"diagnostics":[],"mutationWarnings":[{"code":"W304","message":"Completed work is affected."}],"revisionImpact":{"rerunCount":-1}}'); break; case 'orphan-impact': process.stdout.write('{"plan":{"executionBatches":[],"rootNodes":[],"terminals":[],"warnings":[]},"diagnostics":[],"mutationWarnings":[],"revisionImpact":{"rerunCount":2}}'); break; case 'early-exit': process.exit(7); break; case 'overflow': process.stdout.write('x'.repeat(2 * 1024 * 1024)); break; } } else {\nif (process.env.PI_N_TEST_COMPILE_MARKER) { const marker = process.env.PI_N_TEST_COMPILE_MARKER; writeFileSync(marker, 'started'); while (!existsSync(marker + '.release')) await new Promise(resolve => setTimeout(resolve, 5)); }\nconst result = spawnSync(${JSON.stringify(compilerPath)}, process.argv.slice(2), { input: readFileSync(0), encoding: 'utf8' });\nif (JSON.parse(result.stdout).stage === 'patch') appendFileSync(${JSON.stringify(refusedPatches)}, 'patch\\n');\nelse appendFileSync(${JSON.stringify(compilerCalls)}, 'compile\\n');\nprocess.stdout.write(result.stdout || '');\nprocess.stderr.write(result.stderr || '');\nprocess.exit(result.status ?? 1);\n}\n`);
     chmodSync(countedCompiler, 0o755);
   }
   process.env.PI_N_COMPILER_PATH = countedCompiler;
@@ -1389,9 +1425,31 @@ fn main() {
   } finally {
     delete process.env.PI_N_TEST_COMPILE_FAULT;
   }
+  // A plausible acknowledgement still cannot authorize a malformed
+  // replacement, extra transport data or invalid rerun evidence.
+  const plausible = { ok: true, summary: "Done", warnings: [], notes: [], graph: { nodes: [], edges: [] } };
+  try {
+    for (const change of [
+      { graph: undefined },
+      { graph: { nodes: [["id", "text"]], edges: [] } },
+      { graph: { nodes: [], edges: [{ from: "a", to: "b" }] } },
+      { graph: { nodes: [{ id: "a", task: "test", isolatedWorkspace: null }], edges: [] } },
+      { warnings: [false] }, { notes: null }, { summary: null }, { rerunRisk: -1 }, { plan: {} },
+    ]) {
+      process.env.PI_N_TEST_EDIT_REPLY = JSON.stringify({ ...plausible, ...change });
+      const invalid = await call("edit_graph", { nodes: [{ id: "invalid-candidate", task: "Must not be saved" }] });
+      assert.equal(invalid.isError, true);
+      assert.deepEqual(objectFields(invalid.details).diagnosticCodes, ["compiler-response"]);
+      assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8"), batchSaved);
+    }
+  } finally {
+    delete process.env.PI_N_TEST_EDIT_REPLY;
+  }
   const beforeMissingDeletes = readFileSync(compilerCalls, "utf8");
+  const beforeMissingPatches = readFileSync(refusedPatches, "utf8");
   assert.equal((await node({ id: "missing", delete: true })).isError, true);
   assert.equal((await edge({ from: "contract", to: "missing", delete: true })).isError, true);
+  assert.equal(readFileSync(refusedPatches, "utf8"), beforeMissingPatches + "patch\npatch\n");
   assert.equal(readFileSync(compilerCalls, "utf8"), beforeMissingDeletes, "Missing deletions are rejected before compilation");
   assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH, "utf8"), batchSaved);
   assert.deepEqual(Object.keys(JSON.parse(batchSaved)).sort(), ["edges", "nodes"]);
@@ -1463,7 +1521,7 @@ fn main() {
   ));
   assert.ok(warnAndPrune.text.indexOf("Warning:") < warnAndPrune.text.indexOf("Auto-removed 1 redundant direct dependency"));
   writeFileSync(process.env.PI_N_GRAPH_PATH, batchSaved);
-  // Fanout DAG pruning stays fast (O(V*(V+E))) in both tool and preview.
+  // Rust prunes the fanout DAG. The browser only validates and displays the accepted projection.
   const fanoutLeaves = leaves.slice(0, 150);
   const fanoutGraph = {
     nodes: [{ id: "hub", task: "Hub" }, ...fanoutLeaves],
@@ -1478,21 +1536,19 @@ fn main() {
     "hub → n1 (via hub → n0 → n1)",
   ]);
   assert.ok(Date.now() - pruneStart < 5000, "Fanout redundant-edge pruning stays fast");
-  const fanoutPreview = applyPlannerEdgeEditsToState(
-    { ...emptySnapshot, graph: fanoutGraph },
-    [{ from: "n0", to: "n1", feedback: false, delete: false }],
-  );
+  const fanoutPatch = { edges: [{ from: "n0", to: "n1", feedback: false, delete: false }] };
+  const fanoutPreview = showPreview({ ...emptySnapshot, graph: fanoutGraph }, acceptedEdit(fanoutGraph, fanoutPatch));
   assert.deepEqual(fanoutPreview.graph, readGraph());
   const hugeFanout = {
     nodes: [{ id: "hub", task: "Hub" }, ...leaves],
     edges: leaves.map(leaf => ({ from: "hub", to: leaf.id, feedback: false })),
   };
+  const hugeStart = Date.now();
+  const hugePayload = acceptedEdit(hugeFanout, fanoutPatch);
+  assert.ok(Date.now() - hugeStart < 5000, "Large fanout pruning and compile verification stay fast");
   const previewStart = Date.now();
-  const hugePreview = applyPlannerEdgeEditsToState(
-    { ...emptySnapshot, graph: hugeFanout },
-    [{ from: "n0", to: "n1", feedback: false, delete: false }],
-  );
-  assert.ok(Date.now() - previewStart < 500, "Large fanout preview pruning stays fast");
+  const hugePreview = showPreview({ ...emptySnapshot, graph: hugeFanout }, hugePayload);
+  assert.ok(Date.now() - previewStart < 500, "Large fanout preview validation and publication stay fast");
   assert.ok(!hugePreview.graph.edges.some(item => item.from === "hub" && item.to === "n1"));
   assert.ok(hugePreview.graph.edges.some(item => item.from === "n0" && item.to === "n1"));
   writeFileSync(process.env.PI_N_GRAPH_PATH, batchSaved);
@@ -1531,7 +1587,9 @@ fn main() {
     { nodes: [{ id: "contract", task: "Changed" }, { id: "contract", delete: true }] },
     { edges: [{ from: "contract", to: "parser", delete: true }, { from: "contract", to: "parser" }] },
   ]) {
+    const refusals = readFileSync(refusedPatches, "utf8");
     const duplicate = await call("edit_graph", raw);
+    assert.equal(readFileSync(refusedPatches, "utf8"), refusals + "patch\n");
     assert.deepEqual(objectFields(duplicate.details).diagnosticCodes, ["duplicate-target"]);
     assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH, "utf8"), batchSaved);
     assert.equal(readFileSync(compilerCalls, "utf8"), beforeDuplicates);

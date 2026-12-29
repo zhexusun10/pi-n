@@ -15,7 +15,7 @@ fn wait(service: &Arc<Service>, predicate: impl Fn(&Snapshot) -> bool) -> Snapsh
             Instant::now() < deadline,
             "timed out: {} {:?}",
             state.phase,
-            state.planning
+            state.mode.compile_view().planning
         );
         thread::sleep(Duration::from_millis(20));
     }
@@ -143,7 +143,7 @@ fn after_review_graph_edits_preserve_results_until_inputs_change() {
         let mut rt = service.runtime.lock().unwrap();
         let first = rt.jobs().unwrap().remove(0);
         rt.finish(&first.execution, Ok((String::new(), "done".into()))).unwrap();
-        let mut next = rt.state.graph.clone();
+        let mut next = rt.state.mode.compile_view().graph.clone();
         next.nodes.push(Node { isolated_workspace: None, id: "next".into(), task: "next".into() });
         next.edges.push(Edge { from: "first".into(), to: "next".into(), feedback: false });
         rt.revise_graph(next.clone(), Default::default()).unwrap();
@@ -152,7 +152,7 @@ fn after_review_graph_edits_preserve_results_until_inputs_change() {
             planning: PlanningSummary { review, ..Default::default() },
             approval_required: true,
         }).unwrap();
-        let config = rt.state.config.clone().unwrap();
+        let config = rt.state.mode.compile_view().config.clone().unwrap();
         rt.edit_draft_graph(next.clone(), config.clone()).unwrap();
         assert_eq!(rt.state.nodes["first"].status, "completed");
         next.nodes[0].task = "updated input".into();
@@ -167,10 +167,10 @@ fn after_review_graph_edits_preserve_results_until_inputs_change() {
         assert!(!replay.approved());
         assert_eq!(replay.nodes["first"].status, "dirty");
         assert!(replay.superseded_execution_ids.contains(&first.execution.id));
-        assert_eq!(replay.graph.nodes[0].task, "adjusted input");
-        let mut preview = replay.graph.clone();
+        assert_eq!(replay.mode.compile_view().graph.nodes[0].task, "adjusted input");
+        let mut preview = replay.mode.compile_view().graph.clone();
         preview.nodes[0].task = "live draft".into();
-        replay.preview_graph = Some(preview);
+        replay.mode.compile_mut().preview_graph = Some(preview);
         assert_eq!(snapshot_metadata(&replay).unwrap()["graph"]["nodes"][0]["task"], "live draft");
         rt.approve().unwrap();
         let jobs = rt.jobs().unwrap();
@@ -185,7 +185,7 @@ fn partial_graph_dispatch_drains_the_committed_worker_before_pausing() {
     let (_temp, repo, service) = setup(false, false);
     {
         let mut rt = service.runtime.lock().unwrap();
-        let mut next = rt.state.graph.clone();
+        let mut next = rt.state.mode.compile_view().graph.clone();
         next.nodes.push(Node { isolated_workspace: None, id: "sibling".into(), task: "sibling".into() });
         rt.revise_graph(next, Default::default()).unwrap();
         rusqlite::Connection::open(rt.root.join("events.sqlite")).unwrap().execute_batch(
@@ -209,8 +209,8 @@ fn planner_review_freezes_run_feedback_setting_when_global_settings_change() {
         let (temp, repo, service) = setup(true, true);
         {
             let mut runtime = service.runtime.lock().unwrap();
-            runtime.state.config.as_mut().unwrap().feedback_enabled = frozen_enabled;
-            let mut saved = runtime.state.config.clone().unwrap();
+            runtime.state.mode.compile_mut().config.as_mut().unwrap().feedback_enabled = frozen_enabled;
+            let mut saved = runtime.state.mode.compile_view().config.clone().unwrap();
             saved.feedback_enabled = !frozen_enabled;
             runtime.save_default_config(&saved).unwrap();
         }
@@ -259,7 +259,7 @@ fn shared_review_promotes_new_parallel_nodes_only_when_isolation_is_enabled() {
             Path::new(&completed.executions[0].worktree),
             &repo
         ));
-        assert!(completed.graph.nodes[1..].iter().all(|n| n.isolated_workspace == Some(isolate)));
+        assert!(completed.mode.compile_view().graph.nodes[1..].iter().all(|n| n.isolated_workspace == Some(isolate)));
         for execution in &completed.executions[1..] {
             assert_eq!(
                 crate::path_identity::same_path(Path::new(&execution.worktree), &repo),
@@ -279,7 +279,7 @@ fn shared_review_promotes_new_parallel_nodes_only_when_isolation_is_enabled() {
             "continued"
         );
         let runtime = service.runtime.lock().unwrap();
-        assert_eq!(runtime.store.load(&completed.run_id).unwrap().graph, completed.graph);
+        assert_eq!(runtime.store.load(&completed.run_id).unwrap().mode.compile_view().graph, completed.mode.compile_view().graph);
     }
 }
 
@@ -304,7 +304,7 @@ fn manual_node_after_publication_reuses_the_run_and_drives_with_fresh_source() {
     assert_eq!(revised["runId"], before.run_id);
     assert_eq!(
         revised["planningId"].as_str(),
-        before.planning_id.as_deref()
+        before.mode.compile_view().planning_id.as_deref()
     );
     let completed = wait(&service, |state| {
         state.phase == "completed"
@@ -341,7 +341,7 @@ fn manual_node_after_publication_reuses_the_run_and_drives_with_fresh_source() {
         .load(&completed.run_id)
         .unwrap();
     assert_eq!(replay.nodes["second"].status, "completed");
-    assert_eq!(replay.planning_id, before.planning_id);
+    assert_eq!(replay.mode.compile_view().planning_id, before.mode.compile_view().planning_id);
     wait_for_driver_exit(&service);
 }
 
@@ -353,19 +353,26 @@ fn manual_node_to_completed_target_reruns_that_target_after_confirmation() {
         state.phase == "completed" && state.nodes["first"].status == "completed"
     });
     let result = &before.nodes["first"];
-    let revised = dispatch(
-        &service,
-        "add_manual_node",
-        serde_json::json!({
-            "runId": before.run_id,
-            "request": { "node": { "id": "prerequisite", "task": "prerequisite" }, "from": null,
-                "to": "first", "feedback": false, "confirmedCompleted": [{
-                    "id": "first", "revision": result.revision, "head": result.head,
-                    "executionId": before.executions.iter().rev().find(|e| e.node == "first").unwrap().id,
-                }] }
-        }),
-    )
-    .unwrap();
+    let cursor = before.event_cursor();
+    let mut body = serde_json::json!({
+        "runId": before.run_id, "eventCursor": cursor,
+        "request": { "node": { "id": "prerequisite", "task": "prerequisite" },
+            "from": null, "to": "first", "feedback": false, "confirmedCompleted": [] }
+    });
+    let preview = dispatch(&service, "preview_manual_node", body.clone()).unwrap();
+    assert_eq!(preview["runId"], before.run_id);
+    assert_eq!(preview["eventCursor"], cursor);
+    assert_eq!(preview["invalidFeedback"], false);
+    assert_eq!(preview["completed"], serde_json::json!([{
+        "id": "first", "revision": result.revision, "head": result.head,
+        "executionId": before.executions.iter().rev().find(|e| e.node == "first").unwrap().id,
+    }]));
+    body["eventCursor"] = serde_json::json!(cursor - 1);
+    assert!(dispatch(&service, "preview_manual_node", body.clone()).is_err());
+    assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), cursor);
+    body.as_object_mut().unwrap().remove("eventCursor");
+    body["request"]["confirmedCompleted"] = preview["completed"].clone();
+    let revised = dispatch(&service, "add_manual_node", body).unwrap();
     assert_eq!(revised["nodes"]["first"]["status"], "dirty");
     let completed = wait(&service, |state| {
         state.phase == "completed"
@@ -428,10 +435,10 @@ fn continuation(auto: bool, followup_first: bool) {
     }
     drive(service.clone());
     let live = wait(&service, |s| {
-        s.review_graph.as_ref().is_some_and(|g| g.nodes.len() == 2)
+        s.mode.compile_view().review_graph.as_ref().is_some_and(|g| g.nodes.len() == 2)
     });
     assert_eq!(
-        live.graph.nodes.len(),
+        live.mode.compile_view().graph.nodes.len(),
         1,
         "candidate must not execute during the Planner turn"
     );
@@ -469,14 +476,14 @@ fn continuation(auto: bool, followup_first: bool) {
             .load(&pending.run_id)
             .unwrap();
         assert_eq!(replay.phase, "awaiting_approval");
-        assert_eq!(replay.graph, pending.graph);
+        assert_eq!(replay.mode.compile_view().graph, pending.mode.compile_view().graph);
         service.runtime.lock().unwrap().approve().unwrap();
         drive(service.clone());
     }
     let completed = wait(&service, |s| {
         s.phase == "completed"
             && s.nodes.len() == 2
-            && s.planning
+            && s.mode.compile_view().planning
                 .as_ref()
                 .is_some_and(|p| p.status.as_deref() == Some("success"))
             && s.events
@@ -497,8 +504,8 @@ fn continuation(auto: bool, followup_first: bool) {
         timestamp: 10,
         kind: EventKind::Started { execution, message_sequences: None, fresh_restart: false },
     });
-    assert!(!changed.planner_projection().allows_commit(changed.planning.as_ref().unwrap()));
-    assert_eq!(changed.planning, completed.planning);
+    assert!(!changed.planner_projection().allows_commit(changed.mode.compile_view().planning.as_ref().unwrap()));
+    assert_eq!(changed.mode.compile_view().planning, completed.mode.compile_view().planning);
     assert_eq!(
         fs::read_to_string(repo.join("second.txt")).unwrap(),
         "continued"
@@ -528,7 +535,7 @@ fn continuation(auto: bool, followup_first: bool) {
     }
     let runtime = service.runtime.lock().unwrap();
     let replay = runtime.store.load(&completed.run_id).unwrap();
-    assert_eq!(replay.planning, completed.planning);
+    assert_eq!(replay.mode.compile_view().planning, completed.mode.compile_view().planning);
     assert_eq!(
         replay
             .events
@@ -571,8 +578,8 @@ fn post_task_review_manual_approval_preserves_completed_nodes() {
 fn post_task_review_notifies_for_the_gate_committed_after_an_approval_change() {
     let (_temp, repo, service) = setup(true, true);
     drive(service.clone());
-    let live = wait(&service, |s| s.review_graph.as_ref().is_some_and(|g| g.nodes.len() == 2));
-    let mut config = live.config.clone().unwrap();
+    let live = wait(&service, |s| s.mode.compile_view().review_graph.as_ref().is_some_and(|g| g.nodes.len() == 2));
+    let mut config = live.mode.compile_view().config.clone().unwrap();
     config.auto_approve = false;
     save_config_projection(config, Some(live.run_id.clone()), &service, true).unwrap();
     fs::write(repo.join("release-review"), "go").unwrap();
@@ -581,14 +588,14 @@ fn post_task_review_notifies_for_the_gate_committed_after_an_approval_change() {
     let runtime = service.runtime.lock().unwrap();
     let replay = runtime.store.load(&live.run_id).unwrap();
     for state in [&runtime.state, &replay] {
-        assert!(state.config.as_ref().unwrap().auto_approve);
+        assert!(state.mode.compile_view().config.as_ref().unwrap().auto_approve);
         assert!(!state.approved());
         assert_eq!(state.executions.len(), 1);
         let view = snapshot_metadata(state).unwrap();
         let outcome = &view["turnOutcome"];
         assert_eq!(outcome["status"], "awaiting_approval");
         assert_eq!(outcome["notification"]["sequence"], view["approvalSequence"]);
-        assert_eq!(outcome["notification"]["source"]["planningId"], live.planning_id.as_deref().unwrap());
+        assert_eq!(outcome["notification"]["source"]["planningId"], live.mode.compile_view().planning_id.as_deref().unwrap());
     }
 }
 
@@ -636,7 +643,7 @@ console.log(JSON.stringify({type:'message_end', message:{role:'assistant',conten
                 .lock()
                 .unwrap()
                 .state
-                .config
+                .mode.compile_view().config
                 .clone()
                 .unwrap();
             let revised = fixture_graph("Check".into(), config)
@@ -774,7 +781,7 @@ fn post_task_review_interruption_keeps_the_delivery_and_never_auto_retries() {
     *runtime = runtime.open_run(&run).unwrap();
     assert_eq!(runtime.state.event_cursor(), before);
     assert_eq!(runtime.store.load(&run).unwrap().event_cursor(), before);
-    assert_eq!(runtime.state.planning.as_ref().unwrap().status.as_deref(), Some("running"));
+    assert_eq!(runtime.state.mode.compile_view().planning.as_ref().unwrap().status.as_deref(), Some("running"));
     runtime.recover_on_startup().unwrap();
     assert!(runtime.pending_review().is_none());
     let stored = runtime.store.load(&run).unwrap();
@@ -833,7 +840,7 @@ fn aborted_follow_up_revision_is_recorded_in_the_run_conversation() {
     drive(service.clone());
     let completed = wait(&service, |s| s.phase == "completed");
     let run_id = completed.run_id.clone();
-    let (phase, graph_nodes) = (completed.phase.clone(), completed.graph.nodes.len());
+    let (phase, graph_nodes) = (completed.phase.clone(), completed.mode.compile_view().graph.nodes.len());
     fs::write(repo.join("fail-review"), "fail").unwrap();
     let config: Config = serde_json::from_value(serde_json::json!({
         "repository": repo, "engine": "pi", "piCommand": "node", "piArgs": [temp.path().join("agent.mjs")],
@@ -850,7 +857,7 @@ fn aborted_follow_up_revision_is_recorded_in_the_run_conversation() {
         "an aborted revision keeps the Run phase"
     );
     assert_eq!(
-        state.graph.nodes.len(),
+        state.mode.compile_view().graph.nodes.len(),
         graph_nodes,
         "an aborted revision keeps the compiled graph"
     );
@@ -894,7 +901,7 @@ fn post_task_review_can_finish_with_a_plain_reply_and_the_normal_planner_prompt(
     wait_for_driver_exit(&service);
     let runtime = service.runtime.lock().unwrap();
     let stored = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert_eq!(stored.planning.as_ref().unwrap().status.as_deref(), Some("success"));
+    assert_eq!(stored.mode.compile_view().planning.as_ref().unwrap().status.as_deref(), Some("success"));
     assert_eq!(stored.executions.len(), 1);
     assert_eq!(planner_tasks(&temp).len(), 1);
     let prompt = runtime.root.join("planner-sessions").join(&stored.run_id).join("system-prompt.md");
@@ -918,13 +925,13 @@ fn post_task_review_failure_preserves_published_graph_and_source_writes() {
     drive(service.clone());
     let completed = wait(&service, |s| {
         s.phase == "completed"
-            && s.planning
+            && s.mode.compile_view().planning
                 .as_ref()
                 .is_some_and(|p| p.status.as_deref() == Some("failed"))
     });
-    assert_eq!(completed.graph.nodes.len(), 1);
+    assert_eq!(completed.mode.compile_view().graph.nodes.len(), 1);
     assert_eq!(completed.nodes["first"].status, "completed");
-    assert!(completed.review_graph.is_none());
+    assert!(completed.mode.compile_view().review_graph.is_none());
     assert_eq!(
         fs::read_to_string(repo.join("review.txt")).unwrap(),
         "fresh source"
@@ -933,7 +940,7 @@ fn post_task_review_failure_preserves_published_graph_and_source_writes() {
         .events
         .iter()
         .any(|e| matches!(e.kind, EventKind::SourceSnapshotted { .. })));
-    assert_eq!(completed.isolated_workspaces, Some(false));
+    assert_eq!(completed.mode.compile_view().isolated_workspaces, Some(false));
     assert!(planner_tasks(&temp)[0].contains(PLANNER_REWORK_NOTE));
     wait(&service, |_| !service.driving.load(Ordering::SeqCst));
     let reopened = service
@@ -961,7 +968,7 @@ fn seed_committed_planner_session(repo: &Path, service: &Service) -> (String, Co
     let mut runtime = service.runtime.lock().unwrap();
     let run = runtime.state.run_id.clone();
     let id = Uuid::new_v4();
-    let graph = runtime.state.graph.clone();
+    let graph = runtime.state.mode.compile_view().graph.clone();
     runtime.revise_graph(graph, PlanningSummary {
         planning_id: id.to_string(), status: Some("success".into()), plan_type: Some("graph".into()),
         dispatch: Some(crate::model::PlannerDispatch {
@@ -995,7 +1002,7 @@ fn post_task_review_survives_a_delivered_but_aborted_revision() {
     let runtime = service.runtime.lock().unwrap();
     let replay = runtime.store.load(&run).unwrap();
     assert_eq!(replay.phase, "completed");
-    let review = replay.planning.as_ref().unwrap();
+    let review = replay.mode.compile_view().planning.as_ref().unwrap();
     assert_eq!(review.status.as_deref(), Some("success"), "{:?}", review.error);
     assert!(review.review.is_some());
     assert_eq!(planner_tasks(&temp).len(), 2);
@@ -1021,7 +1028,7 @@ fn post_task_review_approval_survives_repeated_continuation() {
             .lock()
             .unwrap()
             .state
-            .planning
+            .mode.compile_view().planning
             .clone()
             .unwrap();
         assert_eq!(failed.status.as_deref(), Some("failed"));
@@ -1033,7 +1040,7 @@ fn post_task_review_approval_survives_repeated_continuation() {
     // Losing a real draft after dispatch is not proof of a failed launch.
     let (path, attempts) = {
         let runtime = service.runtime.lock().unwrap();
-        let failed = runtime.state.planning.as_ref().unwrap();
+        let failed = runtime.state.mode.compile_view().planning.as_ref().unwrap();
         assert!(!failed.review_unstarted);
         let path = runtime.root.join("planner-sessions").join(&run)
             .join(format!("graph-{}.json", failed.planning_id));
@@ -1057,7 +1064,7 @@ fn post_task_review_approval_survives_repeated_continuation() {
     assert!(retry().unwrap_err().1.is_none());
     db.execute_batch("DROP TRIGGER fail_start").unwrap();
     recover_plannings(&service).unwrap();
-    assert_eq!(service.runtime.lock().unwrap().state.planning_id.as_ref(), Some(&failed_id));
+    assert_eq!(service.runtime.lock().unwrap().state.mode.compile_view().planning_id.as_ref(), Some(&failed_id));
     fs::remove_file(repo.join("fail-review")).unwrap();
     fs::write(repo.join("release-review"), "go").unwrap();
     let result = retry().unwrap();
@@ -1102,10 +1109,10 @@ fn post_task_review_approval_write_failure_cannot_dispatch_the_draft() {
     wait_for_driver_exit(&service);
     let runtime = service.runtime.lock().unwrap();
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert_eq!(replay.graph.nodes.len(), 1);
+    assert_eq!(replay.mode.compile_view().graph.nodes.len(), 1);
     assert_eq!(replay.executions.len(), 1);
     assert_eq!(replay.phase, "completed");
-    assert_eq!(replay.planning.unwrap().status.as_deref(), Some("failed"));
+    assert_eq!(replay.mode.compile_view().planning.clone().unwrap().status.as_deref(), Some("failed"));
     assert!(!repo.join("second.txt").exists());
 }
 
@@ -1118,7 +1125,7 @@ fn post_task_review_rejects_header_only_history_and_preserves_failure_after_rest
     let planning_id = Uuid::new_v4().to_string();
     let (root, run_id, graph, config) = {
         let mut runtime = service.runtime.lock().unwrap();
-        let graph = runtime.state.graph.clone();
+        let graph = runtime.state.mode.compile_view().graph.clone();
         runtime
             .revise_graph(
                 graph.clone(),
@@ -1176,7 +1183,7 @@ fn post_task_review_rejects_header_only_history_and_preserves_failure_after_rest
             .any(|event| matches!(event.kind, EventKind::PlannerReviewFinished { .. }))
     });
     wait_for_driver_exit(&service);
-    let planning = failed.planning.as_ref().unwrap();
+    let planning = failed.mode.compile_view().planning.as_ref().unwrap();
     assert_eq!(planning.status.as_deref(), Some("failed"));
     assert!(planning
         .error
@@ -1184,10 +1191,10 @@ fn post_task_review_rejects_header_only_history_and_preserves_failure_after_rest
         .unwrap()
         .contains("original user turn"));
     assert_eq!(failed.phase, "completed");
-    assert_eq!(failed.graph, graph);
+    assert_eq!(failed.mode.compile_view().graph, graph);
     assert_eq!(failed.nodes["first"].status, "completed");
     assert_eq!(failed.executions.len(), 1);
-    assert!(failed.review_graph.is_none());
+    assert!(failed.mode.compile_view().review_graph.is_none());
     assert_eq!(
         fs::read_to_string(repo.join("first.txt")).unwrap(),
         "published"
@@ -1215,11 +1222,11 @@ fn post_task_review_rejects_header_only_history_and_preserves_failure_after_rest
         let runtime = service.runtime.lock().unwrap();
         let replay = &runtime.state;
         assert_eq!(replay.phase, "completed");
-        assert_eq!(replay.graph, graph);
+        assert_eq!(replay.mode.compile_view().graph, graph);
         assert_eq!(replay.executions.len(), 1);
-        assert_eq!(replay.planning.as_ref().unwrap().planning_id, failed_id);
+        assert_eq!(replay.mode.compile_view().planning.as_ref().unwrap().planning_id, failed_id);
         assert_eq!(
-            replay.planning.as_ref().unwrap().status.as_deref(),
+            replay.mode.compile_view().planning.as_ref().unwrap().status.as_deref(),
             Some("failed")
         );
         assert_eq!(
@@ -1244,7 +1251,7 @@ fn post_task_review_rejects_header_only_history_and_preserves_failure_after_rest
         .run(&service)
         .unwrap_err();
     assert!(invalid.1.is_none() && invalid.0.message.contains("original user turn"));
-    assert_eq!(service.runtime.lock().unwrap().state.planning_id.as_ref(), Some(&failed_id));
+    assert_eq!(service.runtime.lock().unwrap().state.mode.compile_view().planning_id.as_ref(), Some(&failed_id));
     fs::write(&session_file, &history).unwrap();
     let reviewed = fixture_graph(String::new(), config)
         .revision(Some(run_id))
@@ -1253,10 +1260,10 @@ fn post_task_review_rejects_header_only_history_and_preserves_failure_after_rest
         .unwrap();
     wait_for_driver_exit(&service);
     assert_eq!(
-        reviewed.planning.as_ref().unwrap().status.as_deref(),
+        reviewed.mode.compile_view().planning.as_ref().unwrap().status.as_deref(),
         Some("success")
     );
-    assert_eq!(reviewed.graph, graph);
+    assert_eq!(reviewed.mode.compile_view().graph, graph);
     assert_eq!(reviewed.executions.len(), 1);
     assert_eq!(
         planner_tasks(&temp),
@@ -1283,7 +1290,7 @@ fn post_task_review_stop_discards_live_candidate_without_dispatch() {
     let (_temp, _repo, service) = setup(true, true);
     drive(service.clone());
     let live = wait(&service, |s| {
-        s.review_graph.as_ref().is_some_and(|g| g.nodes.len() == 2)
+        s.mode.compile_view().review_graph.as_ref().is_some_and(|g| g.nodes.len() == 2)
     });
     control(
         "stop".into(),
@@ -1296,13 +1303,13 @@ fn post_task_review_stop_discards_live_candidate_without_dispatch() {
     )
     .unwrap();
     let stopped = wait(&service, |s| {
-        s.review_graph.is_none()
-            && s.planning
+        s.mode.compile_view().review_graph.is_none()
+            && s.mode.compile_view().planning
                 .as_ref()
                 .is_some_and(|p| p.status.as_deref() == Some("failed"))
     });
     assert!(stopped.stop_requested);
-    assert_eq!(stopped.graph.nodes.len(), 1);
+    assert_eq!(stopped.mode.compile_view().graph.nodes.len(), 1);
     assert_eq!(stopped.executions.len(), 1);
     assert_eq!(stopped.phase, "paused");
     assert_eq!(snapshot_metadata(&stopped).unwrap()["turnOutcome"]["status"], "stopped");
@@ -1312,9 +1319,9 @@ fn post_task_review_stop_discards_live_candidate_without_dispatch() {
 fn post_task_review_planner_only_stop_survives_replay_without_pausing_the_run() {
     let (_temp, _repo, service) = setup(true, true);
     drive(service.clone());
-    let live = wait(&service, |s| s.review_graph.as_ref().is_some_and(|g| g.nodes.len() == 2));
+    let live = wait(&service, |s| s.mode.compile_view().review_graph.as_ref().is_some_and(|g| g.nodes.len() == 2));
     dispatch(&service, "control", serde_json::json!({
-        "action":"stop_planner", "runId":live.run_id, "planningId":live.planning_id,
+        "action":"stop_planner", "runId":live.run_id, "planningId":live.mode.compile_view().planning_id,
     })).unwrap();
     wait_for_driver_exit(&service);
     let runtime = service.runtime.lock().unwrap();
@@ -1322,7 +1329,7 @@ fn post_task_review_planner_only_stop_survives_replay_without_pausing_the_run() 
     for state in [&runtime.state, &replay] {
         assert_eq!(state.phase, "completed");
         assert!(!state.stop_requested && !state.paused);
-        assert!(state.planning.as_ref().unwrap().stopped_by_user);
+        assert!(state.mode.compile_view().planning.as_ref().unwrap().stopped_by_user);
         let view = snapshot_metadata(state).unwrap();
         assert_eq!(view["turnOutcome"]["status"], "completed");
         assert_eq!(view["turnOutcome"]["notification"]["source"]["executionId"], live.executions[0].id);
@@ -1343,7 +1350,7 @@ fn post_task_review_interruption_discards_candidate_and_never_retries_model() {
         .emit(EventKind::PlannerReviewStarted { planning })
         .unwrap();
     runtime.emit(EventKind::PlannerReworkNoteInjected).unwrap();
-    let mut candidate = runtime.state.graph.clone();
+    let mut candidate = runtime.state.mode.compile_view().graph.clone();
     candidate.nodes.push(Node {
         isolated_workspace: None,
         id: "uncommitted".into(),
@@ -1357,13 +1364,13 @@ fn post_task_review_interruption_discards_candidate_and_never_retries_model() {
     drop(runtime);
     drop(service);
     let mut reopened = Runtime::open(&root).unwrap().open_run(&id).unwrap();
-    assert_eq!(reopened.state.review_graph.as_ref().unwrap().nodes.len(), 2);
-    assert_eq!(reopened.state.planning.as_ref().unwrap().status.as_deref(), Some("running"));
+    assert_eq!(reopened.state.mode.compile_view().review_graph.as_ref().unwrap().nodes.len(), 2);
+    assert_eq!(reopened.state.mode.compile_view().planning.as_ref().unwrap().status.as_deref(), Some("running"));
     reopened.recover_on_startup().unwrap();
-    assert!(reopened.state.review_graph.is_none());
-    assert_eq!(reopened.state.graph.nodes.len(), 1);
+    assert!(reopened.state.mode.compile_view().review_graph.is_none());
+    assert_eq!(reopened.state.mode.compile_view().graph.nodes.len(), 1);
     assert_eq!(
-        reopened.state.planning.as_ref().unwrap().status.as_deref(),
+        reopened.state.mode.compile_view().planning.as_ref().unwrap().status.as_deref(),
         Some("failed")
     );
     assert!(!planner_rework_note_pending(&reopened.state, Some(&id)));
@@ -1429,7 +1436,7 @@ emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'tex
     // The accepted node edit previews while the Planner is still writing.
     let live = wait(&service, |state| {
         state
-            .preview_graph
+            .mode.compile_view().preview_graph
             .as_ref()
             .is_some_and(|graph| graph.nodes.len() == 1)
     });
@@ -1437,7 +1444,7 @@ emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'tex
     assert!(!live.approved());
     assert!(!live.has_live_work());
     assert!(
-        live.graph.nodes.is_empty(),
+        live.mode.compile_view().graph.nodes.is_empty(),
         "the committed graph is unchanged during the turn"
     );
     let projected = snapshot_metadata(&live).unwrap();
@@ -1449,7 +1456,7 @@ emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'tex
     let reloaded = service.runtime.lock().unwrap().store.load(&run_id).unwrap();
     assert_eq!(
         reloaded
-            .preview_graph
+            .mode.compile_view().preview_graph
             .as_ref()
             .map(|graph| graph.nodes.len()),
         Some(1)
@@ -1463,22 +1470,22 @@ emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'tex
     let committed = worker.join().unwrap().unwrap();
     assert_eq!(committed.phase, "awaiting_approval");
     assert_eq!(
-        committed.preview_graph, None,
+        committed.mode.compile_view().preview_graph, None,
         "the commit replaces the provisional preview"
     );
     assert_eq!(
         committed
-            .graph
+            .mode.compile_view().graph
             .nodes
             .iter()
             .map(|node| node.id.as_str())
             .collect::<Vec<_>>(),
         ["one", "two"]
     );
-    assert_eq!(committed.graph.edges.len(), 1);
+    assert_eq!(committed.mode.compile_view().graph.edges.len(), 1);
     assert_eq!(
         snapshot_metadata(&committed).unwrap()["graph"],
-        serde_json::to_value(&committed.graph).unwrap()
+        serde_json::to_value(&committed.mode.compile_view().graph).unwrap()
     );
 }
 
@@ -1530,7 +1537,7 @@ emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'tex
     thread::sleep(Duration::from_millis(120));
     let during = service.runtime.lock().unwrap().state.clone();
     assert_eq!(
-        during.preview_graph, None,
+        during.mode.compile_view().preview_graph, None,
         "a failed edit_graph must not persist PlannerPreviewProgress"
     );
     assert!(
@@ -1543,7 +1550,7 @@ emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'tex
     );
     fs::write(temp.path().join("release-failed-preview"), "go").unwrap();
     let committed = worker.join().unwrap().unwrap();
-    assert_eq!(committed.graph.nodes.len(), 1);
+    assert_eq!(committed.mode.compile_view().graph.nodes.len(), 1);
 }
 
 #[test]
@@ -1556,7 +1563,7 @@ fn an_interrupted_review_does_not_change_a_followup_or_create_a_resume_action() 
     let (run, config, first) = {
         let rt = service.runtime.lock().unwrap();
         assert_eq!(
-            rt.state.planning.as_ref().unwrap().status.as_deref(),
+            rt.state.mode.compile_view().planning.as_ref().unwrap().status.as_deref(),
             Some("failed")
         );
         (
@@ -1640,7 +1647,7 @@ fn post_task_review_rejected_input_and_rename_preserve_delivery_and_draft_across
         assert!(matches!(&after.events.last().unwrap().kind,
             EventKind::ConversationRenamed { title } if title == "reviewed task"));
         assert_eq!(after.approved(), before.approved());
-        assert_eq!(after.planning_id, before.planning_id);
+        assert_eq!(after.mode.compile_view().planning_id, before.mode.compile_view().planning_id);
         assert_eq!(after.nodes["first"].head, before.nodes["first"].head);
         for view in [
             response,

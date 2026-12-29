@@ -34,8 +34,8 @@ impl PublicationTask {
         let attempt = PublicationAttempt::capture(runtime, run)?;
         let state = &runtime.state;
         let latest = runtime.latest_source_head().to_owned();
-        let base = if !state.base.is_empty() {
-            state.base.clone()
+        let base = if !state.mode.compile_view().base.is_empty() {
+            state.mode.compile_view().base.clone()
         } else if !latest.is_empty() {
             latest.clone()
         } else {
@@ -108,7 +108,7 @@ impl PublicationTask {
     fn summary(&self, head: &str) -> Result<crate::file_changes::FileChangeSummary, String> {
         let repository = Path::new(&self.attempt.publication.repository);
         let diff = |base: &str| {
-            crate::file_changes::compute_git_changes(repository, base, Some(head), "", "")
+            crate::file_changes::compute_git_changes(repository, base, Some(head), None, "")
         };
         // A plain folder may have reclaimed the original base. Never use a
         // source snapshot observed after this publication was dispatched.
@@ -173,14 +173,15 @@ impl<'a> Prepared<'a> {
             attempt.check(&runtime)?;
             runtime
                 .state
-                .mergers
+                .mode.compile_view().mergers
                 .iter()
-                .filter(|m| m.node == "merger")
+                .filter(|m| m.is_publication_merger())
                 .count()
                 + 1
         };
         crate::graph_merge::MergerRequest {
-            target: crate::graph_merge::MergerTarget::Publication,
+            target: crate::model::MergerTarget::Publication,
+            revision: 1,
             repository: workspace,
             query: &self.task.query,
             config: &self.task.config,

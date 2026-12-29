@@ -462,6 +462,7 @@ fn execution_steer_offsets_survive_chunk_boundaries_and_partial_tail_reads() {
     let mut runtime = Runtime::open_lazy(temp.path()).unwrap();
     runtime.state.run_id = "steer-offset-run".into();
     let execution = Execution {
+        merger_target: None,
         id: "exec-1".into(),
         node: "task".into(),
         revision: 1,
@@ -670,6 +671,7 @@ fn steer_offsets_handle_multibyte_utf8_split_oversized_images_and_quoted_tool_pa
     let mut runtime = Runtime::open_lazy(temp.path()).unwrap();
     runtime.state.run_id = "steer-utf8-img-run".into();
     let execution = crate::model::Execution {
+        merger_target: None,
         id: "exec-1".into(),
         node: "task".into(),
         revision: 1,
@@ -792,6 +794,7 @@ fn card_shell_projection_and_range_hydration_serve_settled_execution_and_plannin
     let mut runtime = Runtime::open_lazy(temp.path()).unwrap();
     runtime.state.run_id = "cards-hydrate-run".into();
     let execution = Execution {
+        merger_target: None,
         id: "exec-cards".into(),
         node: "worker".into(),
         revision: 1,
@@ -1025,6 +1028,7 @@ fn forward_and_tail_projections_skip_over_4mb_jsonl_lines_cleanly() {
     let exec_id = "exec-oversized";
     runtime.state.run_id = run_id.into();
     let execution = Execution {
+        merger_target: None,
         id: exec_id.into(),
         node: "worker".into(),
         revision: 1,

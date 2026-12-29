@@ -747,7 +747,18 @@ fn same_live_session_reaches_direct_and_planner_first_requests() {
         });
         let mut current_execution = execution.clone();
         let mut state = crate::model::Snapshot {
-            run_id: session.clone(), config: Some(config.clone()), ..Default::default()
+            run_id: session.clone(),
+            mode: if planner {
+                crate::model::CompileState { config: Some(config.clone()), ..Default::default() }.into()
+            } else {
+                crate::model::RunData::Direct(crate::model::DirectState { config: (&config).into() })
+            },
+            lifecycle: if planner {
+                crate::model::RunState::fixture("planning", false)
+            } else {
+                crate::model::RunState::direct_fixture("running")
+            },
+            ..Default::default()
         };
         if !planner {
             // As in production, admission records the owner before the

@@ -50,21 +50,21 @@ impl CompileProgress {
             Some(Ok(())) => CompilePhase::Completed,
             Some(Err(CompileError::Stopped)) => CompilePhase::Cancelled,
             Some(Err(_)) => CompilePhase::Failed,
-            None if state.review_graph.is_some() => CompilePhase::Review,
+            None if state.mode.compile_view().review_graph.is_some() => CompilePhase::Review,
             None if activity.publishing || activity.merger_running => CompilePhase::Delivery,
             None => CompilePhase::Execution,
         };
-        let nodes = state.nodes.iter().map(|(id, node)| (id, &node.status));
+        let nodes = state.nodes.iter().map(|(id, node)| (id, node.status.as_str()));
         if previous.as_ref().is_some_and(|last| {
             last.phase == phase
                 && nodes
                     .clone()
-                    .eq(last.nodes.iter().map(|(id, status)| (id, status)))
+                    .eq(last.nodes.iter().map(|(id, status)| (id, status.as_str())))
         }) {
             return false;
         }
         let nodes = nodes
-            .map(|(id, status)| (id.clone(), status.clone()))
+            .map(|(id, status)| (id.clone(), status.to_owned()))
             .collect();
         *previous = Some(Self { phase, nodes });
         true

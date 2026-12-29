@@ -59,7 +59,7 @@ fn dag_removing_last_explicit_workspace_preserves_shared_peer_as_previewed() {
         metrics: None,
     };
     let state = commit::commit(&mut lifecycle, &turn, candidate).unwrap();
-    assert_eq!(state.graph.nodes[0].isolated_workspace, Some(false));
+    assert_eq!(state.mode.compile_view().graph.nodes[0].isolated_workspace, Some(false));
     assert_eq!(state.nodes["manual"].status, "completed");
     let peer = state
         .executions
@@ -169,11 +169,11 @@ fn planner_workspace_option_is_frozen_and_wide_graphs_default_to_source() {
         let candidate = execution::Candidate { graph: graph.clone(), metrics: None };
         let result = commit::commit(&mut lifecycle, &turn, candidate).unwrap();
         let state = lifecycle.finish(Ok(result)).unwrap();
-        assert_eq!(state.config.as_ref().unwrap().isolated_workspaces_enabled, enabled);
-        assert_eq!(state.graph.nodes[0].isolated_workspace, Some(enabled));
+        assert_eq!(state.mode.compile_view().config.as_ref().unwrap().isolated_workspaces_enabled, enabled);
+        assert_eq!(state.mode.compile_view().graph.nodes[0].isolated_workspace, Some(enabled));
         let mut rt = service.runtime.lock().unwrap();
         rt.edit_draft_graph(graph, cfg.clone()).unwrap();
-        assert_eq!(rt.state.graph.nodes[0].isolated_workspace, Some(enabled));
+        assert_eq!(rt.state.mode.compile_view().graph.nodes[0].isolated_workspace, Some(enabled));
         rt.approve().unwrap();
         let jobs = rt.jobs().unwrap();
         assert_eq!(jobs.len(), 4);
@@ -246,7 +246,7 @@ fn workspace_deletion_admission_marker_preserves_recovery_after_planning_started
     recover_plannings(&restarted).unwrap();
     let state = restarted.runtime.lock().unwrap().store.load(&id).unwrap();
     assert_eq!(state.phase, "planning_failed");
-    assert_eq!(state.planning_id, Some(planning));
+    assert_eq!(state.mode.compile_view().planning_id, Some(planning));
     assert_eq!(state.events.len(), 2, "recover the same attempt only once");
 }
 

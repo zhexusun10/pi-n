@@ -554,7 +554,7 @@ test("Markdown chronology scopes consumption, pending inputs and reviews to each
 test("Markdown chronology keeps merged openings, repeated messages and Merger continuations out of internal prompts", async t => {
   const render = await exportFixture(t);
   const execution = { id: "e", node: "merger", startedAt: 10 };
-  const merger = { ...execution, id: "m" };
+  const merger = { ...execution, mergerTarget: { kind: "publication" }, id: "m" };
   const events = [
     { type: "node_messaged", queued: true, node: "merger", instruction: 'Ambient Hook · First\n\n---\n\nhook.json: /ambient-hooks/run/note/hook.json' },
     { type: "node_messaged", queued: true, node: "merger", instruction: "Repeat" },
@@ -583,7 +583,7 @@ test("Markdown chronology keeps merged openings, repeated messages and Merger co
 test("Markdown chronology shares scoped task and Merger visibility across a fresh restart and a foreign edit", async t => {
   const render = await exportFixture(t);
   const old = { node: "merger", id: "old", startedAt: 10 };
-  const task = { ...old, id: "task" }, merge = { ...old, id: "publish" };
+  const task = { ...old, id: "task" }, merge = { ...old, mergerTarget: { kind: "publication" }, id: "publish" };
   const other = { node: "planner", id: "literal", startedAt: 10 };
   const events = [
     { type: "started", execution: old },
@@ -1797,7 +1797,7 @@ test("sidebar menus and submenus survive unrelated streaming auto-scroll", { tim
     assert.equal(await page.getByRole("menu").count(), 2);
     assert.equal(await submenu.evaluate(menu => menu.contains(document.activeElement)), true);
     await submenu.getByRole("menuitem", { name: "Coral", exact: true }).click();
-    await page.locator('.run-item[data-run-id="a"] .run-pin-dot[data-pin-color="coral"]').waitFor();
+    await page.locator('.run-item[data-run-id="a"] .run-pin-icon[data-pin-color="coral"]').waitFor();
     assert.equal(await page.getByRole("menu").count(), 0);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
@@ -3285,7 +3285,7 @@ test("unknown pin colors are ignored and quick-pin uses the default", async () =
       localStorage.setItem("pi_n_last_pin_color_v1", "royal-blue");
     });
     await page.reload({ waitUntil: "domcontentloaded" });
-    const pin = id => page.locator(`.run-item[data-run-id="${id}"] .run-pin-dot`);
+    const pin = id => page.locator(`.run-item[data-run-id="${id}"] .run-pin-icon`);
     await expect(pin("a")).toHaveCount(0);
     await page.locator('.run-item[data-run-id="b"]').click({ button: "right" });
     await page.getByRole("menuitem", { name: "Pin conversation", exact: true }).click();
@@ -3440,18 +3440,18 @@ test("pinning the top running conversation keeps its title steady and remembers 
     const idleWidth = await titleWidth();
     await second.click({ button: "right" });
     await page.getByRole("menuitem", { name: "Pin conversation", exact: true }).click();
-    const rememberedDot = second.locator('.run-pin-dot[data-pin-color="blue"]');
-    await expect(rememberedDot).toHaveCSS("background-color", swatchColor);
-    assert.ok(await titleWidth() < idleWidth, "the visible dot takes space from the title");
+    const rememberedPin = second.locator('.run-pin-icon[data-pin-color="blue"]');
+    await expect(rememberedPin).toHaveCSS("color", swatchColor);
+    assert.ok(await titleWidth() < idleWidth, "the visible pin takes space from the title");
     await second.click({ button: "right" });
     await page.getByRole("menuitem", { name: "Unpin conversation", exact: true }).click();
-    await rememberedDot.waitFor({ state: "detached" });
-    assert.ok(Math.abs(await titleWidth() - idleWidth) < 0.01, "the title reclaims the dot's space");
+    await rememberedPin.waitFor({ state: "detached" });
+    assert.ok(Math.abs(await titleWidth() - idleWidth) < 0.01, "the title reclaims the pin's space");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
 
-test("conversations can be pinned with customizable dot colors, stay above new conversations, animate dot enter/exit without breathing, and persist across reload", { timeout: 30_000 }, async () => {
+test("pinned conversations keep their colors through working, unread and read states and stay above new conversations across reload", { timeout: 30_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 720 }, locale: "en-US", reducedMotion: "no-preference" });
   const errors = [];
   const ws = "/mock/pin-repo";
@@ -3510,7 +3510,7 @@ test("conversations can be pinned with customizable dot colors, stay above new c
         save_config: { config: body?.config ?? wsConfig, snapshot: snapshots[body.runId] ?? empty, runs: summaries.map(s => s.runId), dataPath: "/mock", repositoryInfo: null },
         snapshot: body?.runId ? snapshots[body.runId] ?? empty : empty,
         history: body?.runId ? snapshots[body.runId] ?? empty : empty,
-        snapshot_if_changed: fixturePoll(body, snapshots[body.runId] ?? empty),
+        snapshot_if_changed: fixturePoll(body, snapshots[body.runId] ?? empty, String(snapshots[body.runId]?.eventCursor)),
         repository_status: { repository: body?.repository ?? ws, valid: true, error: null },
         detect_repository: { path: ws, name: "Pin Repo", branch: "main", head: "", clean: true },
         list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
@@ -3533,28 +3533,19 @@ test("conversations can be pinned with customizable dot colors, stay above new c
     const cardOrder = () => page.locator(".runs-list .run-item").evaluateAll(items => items.map(item => item.dataset.runId));
     assert.deepEqual(await cardOrder(), ["c3", "c2", "c1"]);
 
-    // 1. Direct click on "Pin conversation" pins with default accent dot (animated entrance, no infinite breathing) and moves card to top.
+    // 1. Direct click on "Pin conversation" pins with default accent pin (animated entrance, no infinite breathing) and moves card to top.
     await page.locator('.run-item[data-run-id="c1"]').click({ button: "right" });
     await page.getByRole("menuitem", { name: "Pin conversation", exact: true }).click();
     await page.waitForFunction(() => [...document.querySelectorAll(".runs-list .run-item")].map(el => el.dataset.runId).join(",") === "c1,c3,c2");
-    const c1Dot = page.locator('.run-item[data-run-id="c1"] .run-pin-dot');
-    await c1Dot.waitFor();
-    assert.equal(await c1Dot.getAttribute("data-pin-color"), "accent");
+    const c1Pin = page.locator('.run-item[data-run-id="c1"] .run-pin-icon');
+    await c1Pin.waitFor();
+    assert.equal(await c1Pin.getAttribute("data-pin-color"), "accent");
     await page.waitForTimeout(260);
-    const dotMotion = await c1Dot.evaluate(el => ({
-      animationName: getComputedStyle(el).animationName,
-      infiniteCount: el.getAnimations().filter(a => a.effect?.getTiming().iterations === Infinity).length,
-      bg: getComputedStyle(el).backgroundColor,
-      width: getComputedStyle(el).width,
-      height: getComputedStyle(el).height,
-    }));
-    assert.equal(dotMotion.animationName, "none", "idle pin dot must not use breathing CSS animation");
-    assert.equal(dotMotion.infiniteCount, 0, "idle pin dot must not run an infinite breathing animation");
-    assert.equal(dotMotion.bg, "rgb(43, 102, 229)");
-    assert.equal(dotMotion.width, "7px");
-    assert.equal(dotMotion.height, "7px");
+    await expect(c1Pin).toHaveCSS("animation-name", "none");
+    await expect(c1Pin).toHaveCSS("color", "rgb(43, 102, 229)");
+    await expect(page.locator('.run-item[data-run-id="c1"] .run-dot')).toHaveCount(0);
 
-    // 2. Hovering "Pin conversation" reveals the color submenu; selecting Coral pins c2 at index 0 with coral dot.
+    // 2. Hovering "Pin conversation" reveals the color submenu; selecting Coral pins c2 at index 0 with a coral pin.
     await page.locator('.run-item[data-run-id="c2"]').click({ button: "right" });
     const pinTrigger = page.getByRole("menuitem", { name: "Pin conversation", exact: true });
     await pinTrigger.hover();
@@ -3564,7 +3555,9 @@ test("conversations can be pinned with customizable dot colors, stay above new c
     assert.deepEqual(colorLabels, ["Royal blue", "Black", "Coral", "Blue", "Yellow"]);
     await submenu.getByRole("menuitem", { name: "Coral", exact: true }).click();
     await page.waitForFunction(() => [...document.querySelectorAll(".runs-list .run-item")].map(el => el.dataset.runId).join(",") === "c2,c1,c3");
-    assert.equal(await page.locator('.run-item[data-run-id="c2"] .run-pin-dot').getAttribute("data-pin-color"), "coral");
+    const c2 = page.locator('.run-item[data-run-id="c2"]');
+    const c2Pin = c2.locator(".run-pin-icon");
+    await expect(c2Pin).toHaveAttribute("data-pin-color", "coral");
 
     // 3. Changing color of an already-pinned card via "Pin color" submenu (including keyboard navigation) updates color in place.
     await page.locator('.run-item[data-run-id="c1"]').click({ button: "right" });
@@ -3580,8 +3573,8 @@ test("conversations can be pinned with customizable dot colors, stay above new c
     await colorMenu.waitFor();
     assert.deepEqual(await colorMenu.getByRole("menuitem").allTextContents(), colorLabels);
     await colorMenu.getByRole("menuitem", { name: "Blue", exact: true }).click();
-    assert.equal(await c1Dot.getAttribute("data-pin-color"), "blue");
-    await expect(c1Dot).toHaveCSS("background-color", "rgb(77, 154, 191)");
+    assert.equal(await c1Pin.getAttribute("data-pin-color"), "blue");
+    await expect(c1Pin).toHaveCSS("color", "rgb(77, 154, 191)");
     assert.deepEqual(await cardOrder(), ["c2", "c1", "c3"], "changing color must not reorder pinned cards");
 
     // 3b. When a pinned conversation is actively running, the pin dot itself breathes and no extra blue dot is added.
@@ -3600,9 +3593,15 @@ test("conversations can be pinned with customizable dot colors, stay above new c
     );
     snapshots.c2 = { ...completedC2, ...settledFixture("c2", 3) };
     Object.assign(c2Summary, fixtureSummary(snapshots.c2));
+    const unread = c2.locator(".run-pin-dot.is-unread");
+    await expect(unread).toHaveAttribute("data-pin-color", "coral");
+    await expect(unread).toHaveCSS("animation-name", "none");
+    await expect(unread).not.toHaveCSS("box-shadow", "none");
+    await expect(c2Pin).toHaveCount(0);
+    await unread.click();
+    await expect(c2Pin).toHaveAttribute("data-pin-color", "coral");
+    await expect(c2.locator(".run-dot")).toHaveCount(0);
     await page.reload({ waitUntil: "domcontentloaded" });
-    await page.locator('.run-item[data-run-id="c2"] .run-pin-dot').waitFor();
-    assert.equal(await page.locator('.run-item[data-run-id="c2"] .run-pin-dot.is-working').count(), 0);
 
     // 4. Starting a new conversation inserts below pinned cards (never pushes pinned cards down).
     await page.locator(".landing-screen textarea").fill("Brand new conversation");
@@ -3635,10 +3634,10 @@ test("conversations can be pinned with customizable dot colors, stay above new c
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.locator('.run-item[data-run-id="c2"]').waitFor();
     assert.deepEqual(await cardOrder(), ["c2", "c1", "c3", "fresh-1"]);
-    assert.equal(await page.locator('.run-item[data-run-id="c2"] .run-pin-dot').getAttribute("data-pin-color"), "coral");
-    assert.equal(await c1Dot.getAttribute("data-pin-color"), "blue");
+    await expect(c2Pin).toHaveAttribute("data-pin-color", "coral");
+    assert.equal(await c1Pin.getAttribute("data-pin-color"), "blue");
 
-    // 7. Unpinning c2 animates its dot away and places it below remaining pinned card c1.
+    // 7. Unpinning c2 animates its icon away and places it below remaining pinned card c1.
     await page.locator('.run-item[data-run-id="c2"]').click({ button: "right" });
     const overlap = await page.getByRole("menuitem", { name: "Unpin conversation", exact: true }).evaluate(async option => {
       option.click();
@@ -3651,7 +3650,7 @@ test("conversations can be pinned with customizable dot colors, stay above new c
     });
     assert.equal(overlap, false, "a moved heading must not flash over the remaining pinned title");
     await page.waitForFunction(() => [...document.querySelectorAll(".runs-list .run-item")].map(el => el.dataset.runId).join(",") === "c1,c2,c3,fresh-1");
-    await page.locator('.run-item[data-run-id="c2"] .run-pin-dot').waitFor({ state: "detached" });
+    await c2Pin.waitFor({ state: "detached" });
     assert.deepEqual(errors, []);
   } finally {
     await context.close();
@@ -3856,8 +3855,8 @@ test("ambienthook runs appear below pinned conversations exactly once", async ()
     await page.getByRole("heading", { name: "Pinned", exact: true }).waitFor();
     const status = page.locator('[data-run-id="a"] .run-hook-status');
     await expect(status).toHaveCSS("transition-duration", "0s");
-    const pin = await status.locator(".run-pin-dot").boundingBox();
-    const clock = await status.locator("svg").boundingBox();
+    const pin = await status.locator(".run-pin-icon").boundingBox();
+    const clock = await status.getByRole("img", { name: "Triggered by Ambient Hook" }).boundingBox();
     assert.ok(clock.x + clock.width < pin.x, "the clock leaves room for the pin even with reduced motion");
     assert.deepEqual((await page.locator(".run-group-heading").allTextContents()).slice(0, 2), ["Pinned", "Ambient Hook"]);
     assert.deepEqual(await page.locator(".runs-list .run-item").evaluateAll(items => items.map(item => item.dataset.runId)), ["a", "new-hook", "b"]);
@@ -3920,6 +3919,11 @@ test("ambienthook wakes join Today and the clock slides aside for the running pu
     assert.ok(frames.some(x => x > idle - 17 && x < idle - 1), `clock jumped: ${frames}`);
     finish.resolve();
     await expect(pulse).toHaveCount(0);
+    const unread = card.locator(".run-dot.is-unread");
+    await expect(unread).toBeVisible();
+    await expect.poll(() => center(clock)).toBeCloseTo(idle - 18, 1);
+    await card.click();
+    await expect(unread).toHaveCount(0);
     await expect.poll(() => center(clock)).toBeCloseTo(idle, 1);
     assert.deepEqual(errors, []);
   } finally {

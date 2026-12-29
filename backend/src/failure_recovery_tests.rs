@@ -160,7 +160,7 @@ fn targeted_continue_retries_only_the_selected_failure_even_with_another_writer(
         }],
     };
     let (_temp, source, mut runtime) = setup(true, graph);
-    runtime.state.config.as_mut().unwrap().max_parallel = 3;
+    runtime.state.mode.compile_mut().config.as_mut().unwrap().max_parallel = 3;
     runtime.approve().unwrap();
     let jobs = prepared_jobs(&mut runtime);
     assert_eq!(jobs.len(), 3);
@@ -212,7 +212,7 @@ fn targeted_continue_retries_only_the_selected_failure_even_with_another_writer(
     assert_eq!(runtime.state.nodes["child"].status, "waiting");
     assert_eq!(runtime.state.nodes["live"].status, "running");
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
-    assert!(replay.nodes["first"].continuation);
+    assert!(replay.nodes["first"].turn.continuation());
     assert_eq!(replay.nodes["other"].status, "failed");
     let retry = runtime.jobs().unwrap();
     assert_eq!(retry.len(), 1);
@@ -490,7 +490,7 @@ fn unknown_failure_continue_replays_and_retains_session_and_partial_work() {
         runtime.pause(false).unwrap();
         let replay = runtime.store.load(&runtime.state.run_id).unwrap();
         assert!(
-            replay.nodes["task"].continuation,
+            replay.nodes["task"].turn.continuation(),
             "the recovery decision replays without error classification"
         );
         assert_eq!(replay.executions[0].status, "failed");
@@ -501,7 +501,7 @@ fn unknown_failure_continue_replays_and_retains_session_and_partial_work() {
             runtime.state.paused,
             "restart never dispatches a queued retry automatically"
         );
-        assert!(runtime.state.nodes["task"].continuation);
+        assert!(runtime.state.nodes["task"].turn.continuation());
         runtime.pause(false).unwrap();
         let retry = runtime.jobs().unwrap().remove(0);
         assert!(retry.is_continuation());
@@ -526,7 +526,7 @@ fn unknown_failure_continue_replays_and_retains_session_and_partial_work() {
         runtime
             .finish(
                 &retry.execution,
-                Ok((runtime.state.base.clone(), "recovered".into())),
+                Ok((runtime.state.mode.compile_view().base.clone(), "recovered".into())),
             )
             .unwrap();
         assert_eq!(runtime.state.nodes["task"].status, "completed");
@@ -572,7 +572,7 @@ fn unknown_failure_unblocks_dependents_without_disturbing_completed_work() {
         "do not offer recovery while another writer runs"
     );
     runtime
-        .finish(other, Ok((runtime.state.base.clone(), "done".into())))
+        .finish(other, Ok((runtime.state.mode.compile_view().base.clone(), "done".into())))
         .unwrap();
     runtime.jobs().unwrap();
     assert_eq!(runtime.state.nodes["after"].status, "blocked");
@@ -587,7 +587,7 @@ fn unknown_failure_unblocks_dependents_without_disturbing_completed_work() {
     runtime
         .finish(
             &retry[0].execution,
-            Ok((runtime.state.base.clone(), "recovered".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "recovered".into())),
         )
         .unwrap();
     let after = runtime.jobs().unwrap();
@@ -773,7 +773,7 @@ fn unstarted_followup_in_an_existing_session_replays_only_its_original_instructi
         runtime
             .finish(
                 &first.execution,
-                Ok((runtime.state.base.clone(), "done".into())),
+                Ok((runtime.state.mode.compile_view().base.clone(), "done".into())),
             )
             .unwrap();
         runtime.intervene("task", "the original follow-up").unwrap();
@@ -830,12 +830,12 @@ fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
     fs::create_dir_all(&review.worktree).unwrap();
     record_session(&runtime, owner);
     runtime
-        .finish(owner, Ok((runtime.state.base.clone(), "owner done".into())))
+        .finish(owner, Ok((runtime.state.mode.compile_view().base.clone(), "owner done".into())))
         .unwrap();
     runtime
         .finish(
             review,
-            Ok((runtime.state.base.clone(), "review done".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "review done".into())),
         )
         .unwrap();
     // A reclaimed checkout cannot resume the old writer in place.
@@ -856,7 +856,7 @@ fn missing_feedback_fork_uses_the_target_session_and_original_instruction() {
                 source_execution_id: review.id.clone(),
                 target_execution_id: owner.id.clone(),
                 worktree: review.worktree.clone(),
-                head: runtime.state.base.clone(),
+                head: runtime.state.mode.compile_view().base.clone(),
                 additional_sources: vec![],
                 instruction_lengths: vec![],
             }),
@@ -1056,7 +1056,7 @@ fn unmanaged_composition_failure_can_retry_without_forking_a_missing_session() {
         .execution;
     workspace::prepare(&source, Path::new(&other.worktree), &other.before, &[]).unwrap();
     runtime
-        .finish(other, Ok((runtime.state.base.clone(), "done".into())))
+        .finish(other, Ok((runtime.state.mode.compile_view().base.clone(), "done".into())))
         .unwrap();
     runtime
         .finish(
@@ -1215,7 +1215,7 @@ fn upstream_block_does_not_turn_an_old_descendant_failure_into_a_recovery_root()
     runtime.pause(false).unwrap();
     assert_eq!(runtime.state.nodes["after"].status, "waiting");
     assert!(
-        !runtime.state.nodes["after"].continuation,
+        !runtime.state.nodes["after"].turn.continuation(),
         "the descendant must recompute, not resume its old failure"
     );
 }
@@ -1267,7 +1267,7 @@ fn check_implicit_unpause_after_intervention(error: &str) {
     runtime
         .finish(
             &retry[0].execution,
-            Ok((runtime.state.base.clone(), "recovered".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "recovered".into())),
         )
         .unwrap();
     runtime.jobs().unwrap();
@@ -1333,7 +1333,7 @@ fn a_workspace_alias_alone_does_not_authorize_source_direct_recovery() {
     // claim. A matching path must not grant source-direct execution.
     runtime.state.executions[0].worktree = source.to_string_lossy().into_owned();
     runtime.pause(false).unwrap();
-    assert!(!runtime.state.nodes["task"].source_direct_recovery);
+    assert!(!runtime.state.nodes["task"].turn.standalone());
 }
 
 #[test]
@@ -1355,10 +1355,10 @@ fn recovery_events_require_explicit_resume_semantics() {
     json.as_object_mut().unwrap().remove("resume_failed");
     assert!(serde_json::from_value::<EventKind>(json).is_err());
     runtime.emit(event).unwrap();
-    assert!(!runtime.state.nodes["task"].continuation);
+    assert!(!runtime.state.nodes["task"].turn.continuation());
     let replay = runtime.store.load(&runtime.state.run_id).unwrap();
     assert!(
-        !replay.nodes["task"].continuation,
+        !replay.nodes["task"].turn.continuation(),
         "an explicit false retains its current replay semantics"
     );
 }

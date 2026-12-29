@@ -1,12 +1,12 @@
 import { getTauriInvoke, isWindowsPlatform } from "./desktopPlatform";
 
-// Render the idle Royal Blue sidebar pin with the browser's own box-shadow
+// Render the Royal Blue sidebar unread light with the browser's own box-shadow
 // painter, including its spread. Windows displays the 2x overlay at 16px.
 async function taskbarOverlay() {
   const pin = document.createElement("span");
-  pin.className = "run-dot run-pin-dot is-color-accent";
+  pin.className = "run-dot run-pin-dot is-color-accent is-unread";
   pin.style.cssText = "position:fixed;visibility:hidden";
-  // Keep the idle pin's blur and spread, but use the full glow at taskbar scale.
+  // Keep the unread light's blur and spread, but use the full glow at taskbar scale.
   pin.style.boxShadow = "0 0 5px 1px var(--pin-glow)";
   document.body.append(pin);
   const { width, height, backgroundColor, borderRadius, boxShadow } = getComputedStyle(pin);

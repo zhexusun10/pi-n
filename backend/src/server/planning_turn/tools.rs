@@ -122,8 +122,8 @@ impl<'a> PlannerTools<'a> {
             return Err(ApiError::conflict("Run changed before Planner launch"));
         }
         if runtime.state.approved()
-            && runtime.state.planner_workspaces()
-            && (!continuing || runtime.state.preview_graph.is_some())
+            && runtime.state.is_compile()
+            && (!continuing || runtime.state.mode.compile_view().preview_graph.is_some())
         {
             runtime.planner_batch_gate = Arc::downgrade(self.batch_gate);
             drop(runtime);

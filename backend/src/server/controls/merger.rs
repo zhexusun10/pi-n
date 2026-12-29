@@ -15,7 +15,7 @@ enum Destination {
     DeliveredSource(Option<i64>),
 }
 
-struct MergerTarget {
+struct MergerReservation {
     previous: Execution,
     destination: Destination,
     worktree: String,
@@ -23,14 +23,12 @@ struct MergerTarget {
     directory: PathBuf,
 }
 
-impl MergerTarget {
+impl MergerReservation {
     fn check_node_repair(state: &Snapshot, previous: &Execution) -> ApiResult<()> {
-        if previous.node == "merger" {
+        if previous.is_publication_merger() {
             return Ok(());
         }
-        let name = previous
-            .node
-            .strip_prefix("merge:")
+        let name = previous.merger_node()
             .filter(|name| !name.is_empty())
             .ok_or("Invalid Merger target")?;
         let target = state
@@ -88,15 +86,15 @@ impl MergerTarget {
         if previous.status == "running" {
             return Err(ApiError::conflict("Steer the running merger instead"));
         }
-        if previous.node != "merger" && previous.status != "failed" {
+        if !previous.is_publication_merger() && previous.status != "failed" {
             return Err("Only failed node mergers can be re-run with a follow-up message".into());
         }
         if runtime
             .state
-            .mergers
+            .mode.compile_view().mergers
             .iter()
             .rev()
-            .find(|m| m.node == previous.node)
+            .find(|m| m.merger_target == previous.merger_target)
             .is_some_and(|latest| latest.id != previous.id)
         {
             return Err(ApiError::conflict(
@@ -106,18 +104,18 @@ impl MergerTarget {
         Self::check_node_repair(&runtime.state, previous)?;
         // The publication writer/materializer owns the source directory
         // while its phase is active; never start a second writer there.
-        if previous.node == "merger" && runtime.state.phase.publishing() {
+        if previous.is_publication_merger() && runtime.state.phase.publishing() {
             return Err(ApiError::conflict(
                 "Wait for publication to finish before messaging the merger",
             ));
         }
-        let destination = if previous.node != "merger" {
+        let destination = if !previous.is_publication_merger() {
             Destination::NodeRepair
         } else {
             let boundary = runtime.publication_transition().map(|event| event.sequence);
             if runtime
                 .state
-                .publication
+                .mode.compile_view().publication
                 .as_ref()
                 .is_some_and(|p| p.status == "completed")
             {
@@ -136,7 +134,7 @@ impl MergerTarget {
             Destination::DeliveredSource(_) => {
                 &runtime
                     .state
-                    .config
+                    .mode.compile_view().config
                     .as_ref()
                     .ok_or("Missing config")?
                     .repository
@@ -186,6 +184,7 @@ impl MergerTarget {
         Ok(Execution {
             id: Uuid::new_v4().to_string(),
             node: previous.node.clone(),
+            merger_target: previous.merger_target.clone(),
             revision: previous.revision,
             attempt: previous.attempt + 1,
             session_id: previous.session_id.clone(),
@@ -226,9 +225,9 @@ impl MergerTarget {
         let previous = &self.previous;
         let live = runtime
             .state
-            .mergers
+            .mode.compile_view().mergers
             .iter()
-            .find(|m| m.id == previous.id && m.node == previous.node)
+            .find(|m| m.id == previous.id && m.merger_target == previous.merger_target)
             .ok_or_else(|| ApiError::conflict("Merger execution no longer belongs to this Run"))?;
         let (destination, worktree) = Self::route(service, &runtime, live)?;
         if destination != self.destination
@@ -288,7 +287,7 @@ impl Input {
             let runtime = self.runtime(service)?;
             let previous = runtime
                 .state
-                .mergers
+                .mode.compile_view().mergers
                 .iter()
                 .find(|m| m.id == previous_id && m.node == node)
                 .ok_or_else(|| ApiError::missing("Merger execution not found in this Run"))?;
@@ -296,7 +295,7 @@ impl Input {
             if self.recorded(&runtime.state, &node)? {
                 return Ok(runtime.capture_snapshot());
             }
-            MergerTarget::select(service, &runtime, previous)?
+            MergerReservation::select(service, &runtime, previous)?
         };
         let (worker, snapshot) = target.reserve(service, self)?;
         worker.launch(service)?;

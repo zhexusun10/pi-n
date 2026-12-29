@@ -46,6 +46,7 @@ interface Refined {
   CompileGraph: { graph: App.Graph };
   SaveGraph: Wire.SaveGraph & ({ runId?: never; draftSequence?: never } | { runId: string; draftSequence: number });
   UpdateTask: Wire.UpdateTask;
+  PreviewNode: Run & { eventCursor: number; request: Wire.ManualNodeRequest };
   AddNode: Run & { request: Wire.ManualNodeRequest };
   SaveConfig: Wire.SaveConfig;
   ControlRequest: ControlInput;
@@ -114,6 +115,7 @@ export interface Results {
   SnapshotPoll: Wire.SnapshotPollResponse;
   HistorySnapshotOrPreviewOrSession: Wire.Snapshot | App.HistoryTrace | HistoryPreview | SessionExport;
   CompiledPlan: App.Plan;
+  ManualNodePreview: Wire.ManualNodePreview;
   DeletedRunIds: string[];
   PlannerStream: App.PlanStreamEvent;
   PlanningSummary: Wire.PlanningSummary;

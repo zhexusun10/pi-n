@@ -441,8 +441,8 @@ try {
     };
     const minimalFileChanges = {
       files: [
-        { path: migrationPath, status: 'added', additions: 3, deletions: 0, nodes: ['task'], executionIds: ['exec-min-1'], source: 'write' },
-        { path: routePath, status: 'modified', additions: 6, deletions: 1, nodes: ['task'], executionIds: ['exec-min-1'], source: 'edit' },
+        { path: migrationPath, status: 'added', additions: 3, deletions: 0, owners: [{ kind: 'task', value: 'task' }], executionIds: ['exec-min-1'], source: 'write' },
+        { path: routePath, status: 'modified', additions: 6, deletions: 1, owners: [{ kind: 'task', value: 'task' }], executionIds: ['exec-min-1'], source: 'edit' },
       ],
       totalFiles: 2,
       addedCount: 1,
@@ -577,7 +577,7 @@ try {
           status: 'modified',
           additions: 20,
           deletions: 4,
-          nodes: ['task'],
+          owners: [{ kind: 'task', value: 'task' }],
           executionIds: ['exec-direct-1'],
           source: 'edit',
         },
@@ -586,7 +586,7 @@ try {
           status: 'added',
           additions: 16,
           deletions: 0,
-          nodes: ['task'],
+          owners: [{ kind: 'task', value: 'task' }],
           executionIds: ['exec-direct-1'],
           source: 'write',
         },
@@ -595,7 +595,7 @@ try {
           status: 'modified',
           additions: refreshTest.length,
           deletions: 0,
-          nodes: ['task'],
+          owners: [{ kind: 'task', value: 'task' }],
           executionIds: ['exec-direct-1'],
           source: 'edit',
         },
@@ -803,8 +803,8 @@ try {
 
     const terminalFileChanges = {
       files: [
-        { path: 'src/webhooks/queue.ts', status: 'modified', additions: 24, deletions: 5, nodes: ['task'], executionIds: ['exec-term-1'], source: 'edit' },
-        { path: 'tests/webhooks/queue.test.ts', status: 'modified', additions: 18, deletions: 0, nodes: ['task'], executionIds: ['exec-term-1'], source: 'edit' },
+        { path: 'src/webhooks/queue.ts', status: 'modified', additions: 24, deletions: 5, owners: [{ kind: 'task', value: 'task' }], executionIds: ['exec-term-1'], source: 'edit' },
+        { path: 'tests/webhooks/queue.test.ts', status: 'modified', additions: 18, deletions: 0, owners: [{ kind: 'task', value: 'task' }], executionIds: ['exec-term-1'], source: 'edit' },
       ],
       totalFiles: 2,
       addedCount: 0,

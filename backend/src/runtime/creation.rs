@@ -69,7 +69,7 @@ impl Runtime {
         summary: &crate::model::PlanningSummary,
     ) -> Result<(), String> {
         if self.state.phase != RunPhase::Planning
-            || self.state.planning_id.as_ref() != Some(&summary.planning_id)
+            || self.state.mode.compile_view().planning_id.as_ref() != Some(&summary.planning_id)
             || self.state.plan_type() != summary.plan_type.as_deref()
         {
             return Err("Initial planning attempt changed before commit".into());
@@ -116,9 +116,9 @@ impl Runtime {
         let mut config = config;
         let completing_planning = self.state.phase == RunPhase::Planning
             && planning_id.is_some()
-            && self.state.planning_id == planning_id;
+            && self.state.mode.compile_view().planning_id == planning_id;
         if completing_planning {
-            if let Some(frozen) = &self.state.config {
+            if let Some(frozen) = &self.state.mode.compile_view().config {
                 config.apply_workspace_preferences(frozen);
             }
         } else {
@@ -129,7 +129,7 @@ impl Runtime {
         if planning.as_ref().and_then(|p| p.plan_type.as_deref()).is_some_and(|route| route != "graph") {
             return Err("Only Compile can create a draft".into());
         }
-        crate::compiler::compile(&graph, true)
+        let compiled = crate::compiler::CompiledGraph::compile(&graph)
             .map_err(|errors| serde_json::to_string(&errors).unwrap_or_default())?;
         #[cfg(feature = "fixture")]
         if !known_engine(&config.engine) {
@@ -209,6 +209,7 @@ impl Runtime {
             events,
             None,
             crate::store::CommitOptions {
+                compiled: Some(compiled),
                 receipt,
                 // PlanningStarted already selected the Run. Finishing a slow
                 // plan (including a retry) must not steal a newer selection.
@@ -221,13 +222,13 @@ impl Runtime {
     pub fn set_route(&mut self, plan_type: &str) -> Result<(), String> {
         if plan_type != "graph" || self.state.plan_type() != Some("graph")
             || !(self.state.awaiting_approval()
-                || (!self.state.approved() && self.state.graph.nodes.is_empty()
+                || (!self.state.approved() && self.state.mode.compile_view().graph.nodes.is_empty()
                     && self.state.phase == RunPhase::Completed))
         {
             return Err("Invalid execution route or routing phase".into());
         }
         #[cfg(not(feature = "fixture"))]
-        if self.state.isolated_workspaces.is_none() {
+        if self.state.mode.compile_view().isolated_workspaces.is_none() {
             crate::native::require_graph_execution()?;
         }
         if self.state.events.iter().any(|event| matches!(event.kind, EventKind::Routed { .. })) {

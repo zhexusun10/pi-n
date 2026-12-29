@@ -44,13 +44,13 @@ fn restart_cannot_turn_a_rejected_callback_into_an_acceptance() {
     let cursor = rt.state.event_cursor();
     assert_eq!(rt.drain_feedback().unwrap_err(), conflict);
     assert_eq!(rt.state.event_cursor(), cursor);
-    assert_eq!(rt.state.feedback.pending.len(), 1);
+    assert_eq!(rt.state.mode.compile_view().feedback.pending.len(), 1);
     invariants::check(&rt, &receipts, 0);
 
     replace_verdict(&rt, &review.execution.id, VERDICT, ACCEPT);
     rt.drain_feedback().unwrap();
-    assert!(rt.state.feedback.pending.is_empty());
-    assert!(rt.state.feedback.counts.is_empty());
+    assert!(rt.state.mode.compile_view().feedback.pending.is_empty());
+    assert!(rt.state.mode.compile_view().feedback.counts.is_empty());
     assert_eq!(rt.state.nodes["owner"].status, "completed");
     invariants::check(&rt, &receipts, 0);
 }
@@ -102,14 +102,14 @@ fn a_valid_callback_cannot_apply_a_batch_with_a_conflicting_peer_verdict() {
     let cursor = rt.state.event_cursor();
     assert!(rt.apply_feedback("review", VERDICT).is_err());
     assert_eq!(rt.state.event_cursor(), cursor);
-    assert_eq!(rt.state.feedback.pending.len(), 2);
-    assert!(rt.state.feedback.counts.is_empty());
+    assert_eq!(rt.state.mode.compile_view().feedback.pending.len(), 2);
+    assert!(rt.state.mode.compile_view().feedback.counts.is_empty());
     invariants::check(&rt, &receipts, 0);
 
     replace_verdict(&rt, &peer.execution.id, VERDICT, ACCEPT);
     rt.drain_feedback().unwrap();
-    assert!(rt.state.feedback.pending.is_empty());
-    assert_eq!(rt.state.feedback.counts["review->owner"], 1);
+    assert!(rt.state.mode.compile_view().feedback.pending.is_empty());
+    assert_eq!(rt.state.mode.compile_view().feedback.counts["review->owner"], 1);
     assert_eq!(rt.state.nodes["owner"].instruction, "Feedback:\nrepair");
     invariants::check(&rt, &receipts, 0);
 }
@@ -131,9 +131,9 @@ fn pending_rejection_must_be_verified_before_signalling_a_live_peer() {
     replace_verdict(&rt, &review.execution.id, ACCEPT, VERDICT);
     rt.drain_feedback().unwrap();
     assert!(stopped());
-    assert_eq!(rt.state.feedback.pending.len(), 1);
+    assert_eq!(rt.state.mode.compile_view().feedback.pending.len(), 1);
     rt.finish(&peer.execution, Err("stopped".into())).unwrap();
     rt.drain_feedback().unwrap();
-    assert_eq!(rt.state.feedback.counts["review->owner"], 1);
+    assert_eq!(rt.state.mode.compile_view().feedback.counts["review->owner"], 1);
     invariants::check(&rt, &receipts, 0);
 }

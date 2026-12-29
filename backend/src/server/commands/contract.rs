@@ -17,6 +17,7 @@ pub(in crate::server) enum Shape {
     WorkbenchSessionRef,
     CommandEvents,
     CompiledPlan,
+    ManualNodePreview,
     ComposerCommandResult,
     ConversationRevisions,
     ConversationSearch,

@@ -4,7 +4,7 @@ use super::validation::{output_failure, persist_output, run_validated_merger};
 use super::{process_control, workspace};
 use crate::{
     engine::{ExecutionInput, PiModelConfig, PiRequest, PiRole},
-    model::{now, Config, EventKind, Execution, ExecutionConfig, ExecutionFailure, FailureKind, ImageAttachment},
+    model::{now, Config, EventKind, Execution, ExecutionConfig, ExecutionFailure, FailureKind, ImageAttachment, MergerTarget},
     process_control::OperationControl,
 };
 use std::{
@@ -34,13 +34,9 @@ pub(crate) fn merger_prompt(query: &str, bound: bool) -> String {
     )
 }
 
-pub(crate) enum MergerTarget<'a> {
-    Publication,
-    Node { id: &'a str, revision: usize },
-}
-
 pub(crate) struct MergerRequest<'a> {
-    pub target: MergerTarget<'a>,
+    pub target: MergerTarget,
+    pub revision: usize,
     pub repository: &'a Path,
     pub query: &'a str,
     pub config: &'a ExecutionConfig,
@@ -88,6 +84,7 @@ pub fn resolve_with_merger(
 ) -> Result<(), String> {
     MergerRequest {
         target: MergerTarget::Publication,
+        revision: 1,
         repository,
         query,
         config: &ExecutionConfig::from(config),
@@ -113,14 +110,11 @@ impl MergerRequest<'_> {
             &id,
         )?;
         let checkout = Checkout::initial(self.repository, Path::new(&self.config.repository), self.exclusions)?;
-        let (node, revision) = match self.target {
-            MergerTarget::Publication => ("merger".to_owned(), 1),
-            MergerTarget::Node { id, revision } => (format!("merge:{id}"), revision),
-        };
         let execution = Execution {
             id: id.clone(),
-            node,
-            revision,
+            node: self.target.display_name(),
+            merger_target: Some(self.target),
+            revision: self.revision,
             attempt: self.attempt,
             session_id: id.clone(),
             worktree: checkout.path.to_string_lossy().into_owned(),
@@ -174,7 +168,8 @@ impl MergerRequest<'_> {
         drop(checkout);
         let outcome = report(id.clone(), result, emit);
         if let Ok(bytes) = serde_json::to_vec_pretty(&serde_json::json!({
-            "id": id, "name": "merger", "node": execution.node, "cwd": execution.worktree,
+            "id": id, "name": "merger", "node": execution.node, "mergerTarget": execution.merger_target,
+            "cwd": execution.worktree,
             "status": if outcome.is_ok() { "completed" } else { "failed" },
             "error": outcome.as_ref().err(),
         })) {
@@ -211,7 +206,8 @@ impl MergerContinuation<'_> {
         process_control::check_current_owner_stop_typed()?;
         let previous = self.previous;
         let execution = self.execution;
-        if execution.node != previous.node
+        if execution.merger_target.is_none()
+            || execution.merger_target != previous.merger_target
             || execution.session_id != previous.session_id
             || execution.revision != previous.revision
             || execution.id == previous.id

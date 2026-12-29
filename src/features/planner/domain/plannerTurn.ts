@@ -1,15 +1,14 @@
 import { TRANSCRIPT } from "../../../../engine/contracts/execution.generated";
 import { revokeDecisions } from "../../../lib/runCapabilities";
 import type { PlanStreamEvent, PlannerAgentEvent, Snapshot } from "../../../types";
-import { PlannerGraphEditQueue, plannerEdgeEdits, plannerNodeEdits } from "../../../lib/plannerGraphEdits";
 import { closeThinkingItems, finishThinkingTags, visitThinkingTagDelta, type ThinkingTagState } from "../../../services/thinkingTranscript";
 import { plannerMessageSteerId } from "../../../services/plannerText";
 import { toolNameUpdate } from "../../../services/toolCallUpdates";
 import { toolReadImage } from "../../../services/toolOutput";
-import { toolOutcome, type ToolEnd } from "../../../services/toolOutcome";
+import type { ToolEnd } from "../../../services/toolOutcome";
 import {
   applyPlannerAssistantMessageEnd, applyPlannerCompaction, applyPlannerEntryAppended, applyPlannerExtensionError,
-  applyPlannerGraphEditsToState, applyPlannerTextDelta, applyPlannerThinkingUpdate, applyPlannerToolCallUpdate,
+  applyPlannerTextDelta, applyPlannerThinkingUpdate, applyPlannerToolCallUpdate,
   applyPlannerToolExecutionEnd, applyPlannerToolExecutionStart, applyPlannerUserMessageStart, settlePlannerTurn,
   type PlannerStreamState,
 } from "../../../services/plannerStream";
@@ -34,9 +33,8 @@ function planning(previous: PlannerStreamState): PlannerStreamState {
  * be batched; they never read from the mutable cursor of a later event. */
 export function createPlannerTurn() {
   const pending = new Map<string, Record<string, unknown>>();
-  const edits = new PlannerGraphEditQueue();
   const tags: ThinkingTagState = { inTagThinking: false };
-  let authoritative = false;
+  let previewCursor = 0;
   let firstReply = true;
 
   function afterText(update: Update<PlannerStreamState>, terminalContent?: unknown): TurnEffects {
@@ -47,7 +45,7 @@ export function createPlannerTurn() {
     return { immediate: true, stream };
   }
 
-  function consume(event: PlannerAgentEvent | undefined, previewAllowed: boolean): TurnEffects {
+  function consume(event: PlannerAgentEvent | undefined): TurnEffects {
     switch (event?.type) {
       case RecordType.ExtensionError:
         return { immediate: true, stream: prev => applyPlannerExtensionError(prev, event) };
@@ -63,7 +61,6 @@ export function createPlannerTurn() {
         if (message?.role === "assistant") {
           firstReply = true;
           pending.clear();
-          edits.clear();
           return afterText(prev => ({ ...prev, items: closeThinkingItems(prev.items), plannerMessageStart: prev.items.length }));
         }
         break;
@@ -133,30 +130,16 @@ export function createPlannerTurn() {
         return { immediate: true, stream: prev => applyPlannerToolExecutionStart(prev, { ...event, toolName: "bash" }) };
       case RecordType.ToolStarted: {
         if (event.toolCallId && event.args) pending.set(event.toolCallId, event.args);
-        if (event.toolName === "edit_graph" && !authoritative) edits.start(event.toolCallId);
         return { immediate: true, stream: prev => applyPlannerToolExecutionStart(prev, event) };
       }
       case RecordType.ToolOutcome: {
-        const { toolName, toolCallId } = event;
+        const { toolCallId } = event;
         if (typeof toolCallId !== "string" || !toolCallId) break;
-        // Only edits need a verdict before the stream update can resolve
-        // a missing/generic tool name against the existing card.
-        const outcome = toolName === "edit_graph" ? toolOutcome(event) : undefined;
         const args = event.args ?? pending.get(toolCallId) ?? {};
         pending.delete(toolCallId);
-        const effects: TurnEffects = { immediate: true,
-          stream: prev => applyPlannerToolExecutionEnd(prev, event, args, outcome) };
-        // Tool cards settle immediately. Only topology changes wait for earlier
-        // writes; a server preview supersedes all local replay for this turn.
-        if (!outcome || authoritative) return effects;
-        const ready = edits.finish(toolCallId, { toolName, args, isError: !outcome.successful });
-        if (!previewAllowed) return effects;
-        const batches = ready.filter(result => !result.isError).map(result => ({
-          nodes: plannerNodeEdits(result.args), edges: plannerEdgeEdits(result.args),
-        }));
-        if (batches.length) effects.preview = prev => batches.reduce(
-          (state, batch) => applyPlannerGraphEditsToState(state, batch.nodes, batch.edges), prev);
-        return effects;
+        // A tool result settles its transcript card. The graph only moves
+        // when the owning Planner publishes a complete server projection.
+        return { immediate: true, stream: prev => applyPlannerToolExecutionEnd(prev, event, args) };
       }
       case RecordType.Compacting:
       case RecordType.Compacted:
@@ -171,12 +154,16 @@ export function createPlannerTurn() {
 
   return (event: PreviewEvent, previewAllowed: boolean): TurnEffects => {
     if (event.type === "graph_preview") {
-      if (!event.graph) return {};
-      authoritative = true;
-      edits.clear();
-      return previewAllowed ? { preview: prev => ({ ...revokeDecisions(prev), graph: event.graph, plan: null }) } : {};
+      // A repeated callback can arrive after the next committed edit or
+      // after work starts. The cursor is scoped to this stream's owner.
+      if (event.eventCursor <= previewCursor) return {};
+      previewCursor = event.eventCursor;
+      if (!previewAllowed) return {};
+      return { preview: prev => ({
+        ...revokeDecisions(prev), graph: event.graph, previewGraphView: event.graphView, plan: null,
+      }) };
     }
-    const { stream, ...effects } = consume(event.event, previewAllowed);
+    const { stream, ...effects } = consume(event.event);
     return { ...effects, stream: stream ? prev => stream(planning(prev)) : planning };
   };
 }

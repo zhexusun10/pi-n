@@ -119,7 +119,7 @@ fn event_and_receipt_survive_loss_before_http_finish_and_reopen() {
     assert_eq!(stored.phase, "rejected");
     assert_eq!(stored.title.as_deref(), Some("private title"));
     assert_eq!(stored.effective_config().unwrap().node_agent_settings().model, "private/model");
-    assert_eq!(stored.graph.nodes[0].task, "private task");
+    assert_eq!(stored.mode.compile_view().graph.nodes[0].task, "private task");
 }
 
 #[test]
@@ -135,7 +135,7 @@ fn settings_commit_is_atomic_for_home_run_and_preference_only_writes() {
             let (root, service, run) = draft();
             let (mut config, cursor, before) = {
                 let rt = service.runtime.lock().unwrap();
-                let mut config = rt.state.config.clone().unwrap();
+                let mut config = rt.state.mode.compile_view().config.clone().unwrap();
                 config.auto_approve = false;
                 rt.save_default_config(&config).unwrap();
                 (config, rt.state.event_cursor(), rt.store.settings_payload().unwrap())
@@ -168,7 +168,7 @@ fn settings_commit_survives_lost_reply_without_borrowing_the_selected_run() {
     let (root, service, run) = draft();
     let (mut config, cursor) = {
         let rt = service.runtime.lock().unwrap();
-        (rt.state.config.clone().unwrap(), rt.state.event_cursor())
+        (rt.state.mode.compile_view().config.clone().unwrap(), rt.state.event_cursor())
     };
     config.auto_approve = false;
     config.model = "private/default".into();
@@ -330,6 +330,7 @@ fn merger_cancellation_cannot_escape_a_rolled_back_decision() {
     service.runtime.lock().unwrap().emit(EventKind::MergerStarted {
         execution: serde_json::from_value(json!({
             "id":id, "node":"task", "sessionId":"session", "revision":1, "attempt":1,
+            "mergerTarget": crate::model::MergerTarget::Node("task".into()),
             "worktree":"", "before":"", "status":"running", "startedAt":1,
         })).unwrap(),
     }).unwrap();
@@ -540,7 +541,7 @@ fn creation_interrupted_in_first_observer_keeps_the_commit_and_never_reopens() {
     assert_eq!(rt.store.selected_run().unwrap().as_deref(), Some(previous.as_str()));
     let events = vec![
         EventKind::Created {
-            goal: "private".into(), graph: rt.state.graph.clone(), config: rt.state.config.clone().unwrap(),
+            goal: "private".into(), graph: rt.state.mode.compile_view().graph.clone(), config: rt.state.mode.compile_view().config.clone().unwrap(),
             planning_id: None, planning: None,
         },
         EventKind::WorkspaceIsolationSelected { isolated: false },
@@ -595,7 +596,7 @@ fn graph_creation_selects_a_routed_draft_only_on_commit_and_edits_share_the_rece
     let (old_graph, old_cursor, old_version) = {
         let runtime = service.runtime.lock().unwrap();
         (
-            runtime.state.graph.clone(),
+            runtime.state.mode.compile_view().graph.clone(),
             runtime.state.event_cursor(),
             runtime.snapshot_version(),
         )
@@ -640,7 +641,7 @@ fn graph_creation_selects_a_routed_draft_only_on_commit_and_edits_share_the_rece
         drop(runtime);
         let selected = service.runtime.lock().unwrap();
         assert_eq!(selected.state.run_id, previous);
-        assert_eq!(selected.state.graph, old_graph);
+        assert_eq!(selected.state.mode.compile_view().graph, old_graph);
         assert_eq!(selected.state.event_cursor(), old_cursor);
         assert_eq!(selected.snapshot_version(), old_version);
         assert_eq!(
@@ -674,9 +675,9 @@ fn graph_creation_selects_a_routed_draft_only_on_commit_and_edits_share_the_rece
         let stored = runtime.store.load(&run).unwrap();
         assert_eq!(stored.plan_type(), Some("graph"));
         assert_eq!(runtime.store.selected_run().unwrap(), Some(run.clone()));
-        assert_eq!(stored.graph.nodes.len(), if step == "add" { 2 } else { 1 });
+        assert_eq!(stored.mode.compile_view().graph.nodes.len(), if step == "add" { 2 } else { 1 });
         assert_eq!(
-            stored.graph.nodes[0].task,
+            stored.mode.compile_view().graph.nodes[0].task,
             if step == "create" { "work" } else { "revised" }
         );
         let payload = runtime

@@ -32,9 +32,9 @@ fn dag_admission_does_not_publish_an_unselected_consumers_inputs() {
     // not be in the critical consumer's publication.
     fs::write(source.join("left.txt"), "external").unwrap();
     assert!(rt.jobs().unwrap().is_empty());
-    let heads = &rt.state.publication.as_ref().unwrap().heads;
+    let heads = &rt.state.mode.compile_view().publication.as_ref().unwrap().heads;
     assert_eq!(heads, &[rt.state.nodes["right"].head.clone().unwrap()]);
-    let consumers = &rt.state.batch_handoff.as_ref().unwrap().consumers;
+    let consumers = &rt.state.mode.compile_view().batch_handoff.as_ref().unwrap().consumers;
     assert_eq!(consumers, &["critical"]);
     deliver_batch(&mut rt);
     assert_eq!(
@@ -67,9 +67,9 @@ fn dag_admission_records_each_selected_reader_even_for_one_shared_input() {
     finish_private(&mut rt, &producer, "input.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
     let replay = rt.store.load(&rt.state.run_id).unwrap();
-    assert_eq!(replay.publication.unwrap().heads.len(), 1);
+    assert_eq!(replay.mode.compile_view().publication.clone().unwrap().heads.len(), 1);
     assert_eq!(
-        replay.batch_handoff.unwrap().consumers,
+        replay.mode.compile_view().batch_handoff.clone().unwrap().consumers,
         ["first", "second"]
     );
 }
@@ -291,7 +291,7 @@ fn dag_admission_retry_publication_only_waits_for_overlapping_writers() {
     }
     finish_private(&mut rt, &jobs[0], "a.txt", "");
     assert!(rt.jobs().unwrap().is_empty());
-    let pinned = rt.state.publication.as_ref().unwrap().heads.clone();
+    let pinned = rt.state.mode.compile_view().publication.as_ref().unwrap().heads.clone();
     rt.emit(EventKind::PublicationFailed {
         error: "interrupted".into(),
     })
@@ -327,7 +327,7 @@ fn dag_admission_retry_publication_only_waits_for_overlapping_writers() {
         rt.retry_publication().is_err(),
         "cannot start a second worker"
     );
-    assert_eq!(rt.state.publication.as_ref().unwrap().heads, pinned);
+    assert_eq!(rt.state.mode.compile_view().publication.as_ref().unwrap().heads, pinned);
     deliver_batch(&mut rt);
     let reader = rt.jobs().unwrap().remove(0);
     assert_eq!(reader.execution.node, "reader");

@@ -3,7 +3,7 @@ import { ChevronRight, FileDiff, Loader2, X } from "lucide-react";
 import { t } from "../../i18n";
 import { fileApi } from "../../services/backend/files";
 import { imageApi } from "../../services/backend/images";
-import { compareFileChanges, FILE_CHANGES_PAGE_SIZE } from "../../services/fileChanges";
+import { compareFileChanges, FILE_CHANGES_PAGE_SIZE, fileChangeRequest } from "../../services/fileChanges";
 import type { FileChangeItem, FileChangeSummary, FileDiffResult } from "../../types";
 import { edgeScrollbarProps } from "../ui/edgeScrollbar";
 import { ChangeDiffStats } from "./ChangeDiffStats";
@@ -149,12 +149,9 @@ export const WorkspaceChangesPane = React.memo(function WorkspaceChangesPane({
     (item: FileChangeItem, signal: AbortSignal): Promise<FileDiffResult> =>
       fileApi.getFileDiff(
         {
-          runId,
-          path: item.path,
+          ...fileChangeRequest(runId, item, scopedExecutionIds),
           ...(item.oldPath ? { oldPath: item.oldPath } : {}),
           status: item.status,
-          ...(scopedExecutionIds?.length ? { executionIds: scopedExecutionIds } : {}),
-          ...(item.nodes?.length ? { nodes: item.nodes } : {}),
         },
         signal,
       ),

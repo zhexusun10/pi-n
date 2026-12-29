@@ -18,7 +18,7 @@ fn composer_node_override_survives_replay_profile_saves_and_dispatch() {
         edges: vec![],
     };
     let (_temp, _source, mut runtime) = setup(true, graph);
-    let original = runtime.state.config.clone().unwrap();
+    let original = runtime.state.mode.compile_view().config.clone().unwrap();
     let settings = crate::model::RoleModelConfig {
         model: "private/only-a".into(),
         thinking_level: Some("high".into()),
@@ -62,7 +62,7 @@ fn composer_node_override_survives_replay_profile_saves_and_dispatch() {
         b.config.node_agent_settings(),
         changed.node_agent_settings()
     );
-    assert_eq!(runtime.state.config.as_ref().unwrap().model, original.model);
+    assert_eq!(runtime.state.mode.compile_view().config.as_ref().unwrap().model, original.model);
     runtime.finish(&a.execution, Err("quota".into())).unwrap();
     runtime.update_node_models(&changed).unwrap();
     assert_eq!(

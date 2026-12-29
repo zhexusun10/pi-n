@@ -371,9 +371,9 @@ impl Store {
     fn run_metadata_fields(state: &Snapshot) -> Option<(i64, &str, Option<&str>, &str, i64)> {
         let last = state.events.last()?;
         let repository = state.repository().unwrap_or_default();
-        let undelivered = state.published.head.is_none()
+        let undelivered = state.mode.compile_view().published.head.is_none()
             && state.nodes.values().any(|node| {
-                node.status == "completed"
+                node.status == crate::model::NodePhase::Completed
                     && node.head.as_deref().is_some_and(|head| !head.is_empty())
             });
         Some((
@@ -654,9 +654,9 @@ impl Store {
             crate::model::project_event(&mut state, &event);
         }
         let repository = state.repository().unwrap_or_default().to_owned();
-        let undelivered_result = state.published.head.is_none()
+        let undelivered_result = state.mode.compile_view().published.head.is_none()
             && state.nodes.values().any(|node| {
-                node.status == "completed"
+                node.status == crate::model::NodePhase::Completed
                     && node.head.as_deref().is_some_and(|head| !head.is_empty())
             });
         Ok(RunMetadataRow {
@@ -874,7 +874,7 @@ impl Store {
             } else {
                 EntryCheck::from_state(&state)
             };
-            for execution in state.executions.iter_mut().chain(state.mergers.iter_mut()) {
+            for execution in state.executions.iter_mut().chain(state.mode.mergers_mut()) {
                 execution.output.clear();
             }
             // Only the suffix needs reducing. GC also needs heads from prior
@@ -1356,7 +1356,7 @@ mod load_snapshot_tests {
         let (retained, heads) = store.load_for_retention("turns").unwrap();
         assert!(heads.is_empty());
         assert!(retained.indexes.planning_turns.is_empty());
-        assert_eq!(retained.planning, loaded.planning);
+        assert_eq!(retained.mode.compile_view().planning, loaded.mode.compile_view().planning);
         assert_eq!(serde_json::to_value(&loaded.events).unwrap(), serde_json::to_value(&state.events).unwrap());
         assert!(retained.events.is_empty(), "GC should not retain Planner progress history");
     }
@@ -1383,7 +1383,7 @@ mod load_snapshot_tests {
         external.execute("UPDATE events SET payload=json_set(payload,'$.config.repository','after')
                           WHERE kind='created'", []).unwrap();
         let updated = store.load("repaired").unwrap();
-        assert_eq!(updated.config.as_ref().unwrap().repository, "after");
+        assert_eq!(updated.mode.compile_view().config.as_ref().unwrap().repository, "after");
         assert_eq!(store.run_metadata_entries().unwrap()[0].repository, "after");
 
         // Remove and then restore a non-tail event without changing the last sequence.
@@ -1450,7 +1450,12 @@ mod load_snapshot_tests {
             execution: execution("exec", 0), message_sequences: None, fresh_restart: false,
         }).unwrap();
         for (id, bytes) in [("merge", 0), ("missing", 42)] {
-            store.append(&mut state, EventKind::MergerStarted { execution: execution(id, bytes) }).unwrap();
+            store.append(&mut state, EventKind::MergerStarted {
+                execution: crate::model::Execution {
+                    merger_target: Some(crate::model::MergerTarget::Node("task".into())),
+                    ..execution(id, bytes)
+                }
+            }).unwrap();
         }
         store.save_checkpoint(&state, false);
         let text = "长日志".repeat(10_000);
@@ -1459,8 +1464,8 @@ mod load_snapshot_tests {
         logs::append_chunks(&store.connection, "other", "missing", 0, &text).unwrap();
         let loaded = store.load("run").unwrap();
         assert_eq!(loaded.executions[0].output_bytes, text.len());
-        assert_eq!(loaded.mergers[0].output_bytes, 3);
-        assert_eq!(loaded.mergers[1].output_bytes, 42);
+        assert_eq!(loaded.mode.compile_view().mergers[0].output_bytes, 3);
+        assert_eq!(loaded.mode.compile_view().mergers[1].output_bytes, 42);
         assert!(loaded.executions[0].output.is_empty());
         store.connection.execute("UPDATE execution_logs SET offset=?1 WHERE execution_id='merge'", [i64::MAX]).unwrap();
         assert!(store.load("run").unwrap_err().contains("Corrupt execution log byte range"));

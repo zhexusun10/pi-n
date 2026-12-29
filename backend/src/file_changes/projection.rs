@@ -142,18 +142,12 @@ fn is_safe_relative_path(path: &str) -> bool {
 pub fn refresh_live_content_versions(summary: &mut FileChangeSummary, state: &Snapshot) {
     let repo = state.repository().map(Path::new)
         .filter(|path| !path.as_os_str().is_empty() && path.exists());
-    let executions: HashMap<_, _> = state
-        .executions
-        .iter()
-        .chain(state.mergers.iter())
-        .map(|exec| (exec.id.as_str(), exec))
+    let executions: HashMap<_, _> = state.attempts()
+        .map(|exec| (exec.id.as_str(), (exec.actor(), exec)))
         .collect();
-    let all_settled_with_commits = state.publication.is_some()
+    let all_settled_with_commits = state.mode.compile().is_some_and(|graph| graph.publication.is_some())
         || (!state.executions.is_empty()
-            && state
-                .executions
-                .iter()
-                .chain(state.mergers.iter())
+            && state.attempts()
                 .filter(|exec| !state.superseded_execution_ids.contains(&exec.id))
                 .all(|exec| {
                     exec.status != "running"
@@ -171,7 +165,8 @@ pub fn refresh_live_content_versions(summary: &mut FileChangeSummary, state: &Sn
         let owners = || {
             item.execution_ids
                 .iter()
-                .filter_map(|id| executions.get(id.as_str()).copied())
+                .filter_map(|id| executions.get(id.as_str()))
+                .filter_map(|(actor, exec)| item.owners.contains(actor).then_some(*exec))
         };
         // A retired workspace can still contain writes after its branch cut.
         // Only current owners may contribute a live fingerprint.
@@ -215,7 +210,7 @@ fn run_reviews_prioritize_documents_before_the_page_cutoff() {
         ".gitignore",
         "CHANGELOG.md",
     ]
-    .map(|path| super::path_change_item(path.into(), None, "modified", "", ""));
+    .map(|path| super::path_change_item(path.into(), None, "modified", None, ""));
     files[0].status = "added".into();
     files[0].additions = 100;
     rank_summary_files(&mut files);

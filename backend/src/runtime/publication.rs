@@ -13,14 +13,14 @@ impl Runtime {
         if let Some(reason) = self.publication_verification() {
             return Err(reason.to_owned());
         }
-        if self.state.review_graph.is_some() {
-            if let Some(mut planning) = self.state.planning.clone() {
+        if self.state.mode.compile_view().review_graph.is_some() {
+            if let Some(mut planning) = self.state.mode.compile_view().planning.clone() {
                 planning.fail("Backend stopped during post-task Planner review. Saved output is preserved; send a follow-up to continue.");
                 let approval_required = self
                     .state
                     .nodes
                     .values()
-                    .any(|node| node.status != "completed");
+                    .any(|node| node.status != crate::model::NodePhase::Completed);
                 self.emit(EventKind::PlannerReviewFinished {
                     planning,
                     approval_required,
@@ -32,7 +32,7 @@ impl Runtime {
         }
         if let Some(execution) = self
             .state
-            .published.execution
+            .mode.compile_view().published.execution
             .as_ref()
             .filter(|e| e.status == "running")
         {
@@ -40,7 +40,7 @@ impl Runtime {
         }
         let interrupted: Vec<String> = self
             .state
-            .mergers
+            .mode.compile_view().mergers
             .iter()
             .filter(|e| e.status == "running")
             .map(|e| e.id.clone())
@@ -48,9 +48,9 @@ impl Runtime {
         for execution_id in interrupted {
             let publication_merge = self
                 .state
-                .mergers
+                .mode.compile_view().mergers
                 .iter()
-                .any(|e| e.id == execution_id && e.node == "merger");
+                .any(|e| e.id == execution_id && e.is_publication_merger());
             self.emit(EventKind::MergerFailed {
                 execution_id,
                 output_bytes: 0,
@@ -69,7 +69,7 @@ impl Runtime {
             && self.can_settle_delivery(&[])
             && matches!(self.state.events.last().map(|event| &event.kind),
                 Some(EventKind::PublicationCompleted { head })
-                    if self.state.publication.as_ref().and_then(|p| p.head.as_ref()) == Some(head))
+                    if self.state.mode.compile_view().publication.as_ref().and_then(|p| p.head.as_ref()) == Some(head))
         {
             self.commit_recovered_publication(vec![EventKind::Settled])?;
         } else if self.state.phase.publishing() {
@@ -95,7 +95,7 @@ impl Runtime {
         let mut events = vec![EventKind::PublicationCompleted { head }];
         // Handoff normally returns control to the scheduler. Only settle a
         // covered final batch; never start a successor or undo a Stop.
-        if self.state.batch_handoff.is_some() && self.can_settle_delivery(&publication.heads) {
+        if self.state.mode.compile_view().batch_handoff.is_some() && self.can_settle_delivery(&publication.heads) {
             events.push(EventKind::Settled);
         }
         Ok(events)
@@ -104,7 +104,7 @@ impl Runtime {
     fn can_settle_delivery(&self, heads: &[String]) -> bool {
         let activity = self.state.activity_facts();
         self.state.approved() && !self.state.paused && !self.state.stop_requested
-            && self.state.preview_graph.is_none() && !activity.planner_running
+            && self.state.mode.compile_view().preview_graph.is_none() && !activity.planner_running
             && !activity.has_active_executions() && self.state.results_covered_by(heads)
     }
 
@@ -136,17 +136,17 @@ impl Runtime {
         }
         let publication = self
             .state
-            .publication
+            .mode.compile_view().publication
             .clone()
             .ok_or("No publication to retry")?;
         self.validate_publication_target(&publication)?;
         // Heads a completed publication already merged stay out of the retry:
         // the source snapshot carries their files and the published snapshot's
         // Git objects may be reclaimed, so re-merging them would fail forever.
-        let heads = match self.state.published.head.clone() {
+        let heads = match self.state.mode.compile_view().published.head.clone() {
             Some(published_head) => {
                 let heads =
-                    Self::undelivered_heads(&self.state.published.heads, &publication.heads);
+                    Self::undelivered_heads(&self.state.mode.compile_view().published.heads, &publication.heads);
                 if heads.is_empty() {
                     // Nothing new to deliver: restore the completed phase and mark
                     // the record successful without touching reclaimed Git state.
@@ -175,14 +175,14 @@ impl Runtime {
     /// Publication must never merge over a live writer, even when environment
     /// metadata cannot produce a launchable descriptor.
     pub(crate) fn publication_live_writer(&self) -> Result<Option<String>, String> {
-        if self.state.config.is_none() {
+        if self.state.mode.compile_view().config.is_none() {
             return Err("Missing config".into());
         }
-        if self.state.planner_workspaces() && self.state.batch_handoff.is_some() {
-            let publication = self.state.publication.as_ref().ok_or("Missing publication")?;
+        if self.state.is_compile() && self.state.mode.compile_view().batch_handoff.is_some() {
+            let publication = self.state.mode.compile_view().publication.as_ref().ok_or("Missing publication")?;
             return Ok(self.publication_blocker(Path::new(&publication.repository), &publication.heads));
         }
-        if self.state.batch_handoff.is_some() || self.environments()?.is_none() {
+        if self.state.mode.compile_view().batch_handoff.is_some() || self.environments()?.is_none() {
             return Ok(None);
         }
         for (_, input) in self.terminal_results()? {
@@ -198,9 +198,9 @@ impl Runtime {
     /// Metadata-only reservation. All native scans and code preparation can run
     /// outside the actor, including independent terminal result publication.
     pub(crate) fn publication_environment_input(&self) -> Result<Option<PublicationJob>, String> {
-        if self.state.batch_handoff.is_some()
+        if self.state.mode.compile_view().batch_handoff.is_some()
             && !self.state.results_covered_by(
-                self.state.publication.as_ref().map_or(&[], |p| p.heads.as_slice()),
+                self.state.mode.compile_view().publication.as_ref().map_or(&[], |p| p.heads.as_slice()),
             )
         {
             // A disjoint writer may have finished after this handoff pinned
@@ -210,7 +210,7 @@ impl Runtime {
         let Some(store) = self.environments()? else {
             return Ok(None);
         };
-        let config = self.state.config.as_ref().ok_or("Missing config")?;
+        let config = self.state.mode.compile_view().config.as_ref().ok_or("Missing config")?;
         let independent = config
             .environment
             .as_ref()
@@ -231,7 +231,7 @@ impl Runtime {
         for (_, input) in &inputs {
             if self
                 .state
-                .environment_baseline
+                .mode.compile_view().environment_baseline
                 .as_ref()
                 .is_none_or(|base| base.domain != input.domain)
             {
@@ -252,7 +252,7 @@ impl Runtime {
             store,
             inputs,
             independent,
-            previous_code_ref: self.state.published.head.clone(),
+            previous_code_ref: self.state.mode.compile_view().published.head.clone(),
         }))
     }
 
@@ -260,7 +260,7 @@ impl Runtime {
         &self,
     ) -> Result<Vec<(String, crate::environment::CompositeResult)>, String> {
         self.state
-            .graph
+            .mode.compile_view().graph
             .nodes
             .iter()
             // Completed shared-source terminals are already delivered and have
@@ -269,7 +269,7 @@ impl Runtime {
             .filter(|node| {
                 !self
                     .state
-                    .graph
+                    .mode.compile_view().graph
                     .edges
                     .iter()
                     .any(|edge| !edge.feedback && edge.from == node.id)

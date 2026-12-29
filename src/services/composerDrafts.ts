@@ -14,6 +14,9 @@ export type ExecutionQueue = { runId: string; node: string; executionId: string;
 export type PlannerQueue = { runId: string; planningId: string; node?: never; executionId?: never };
 export type QueueOwner = ExecutionQueue | PlannerQueue;
 
+export type AttachmentTarget = { node?: string; mergerId?: never } | { mergerId: string; node?: never };
+export type AttachmentContext = AttachmentTarget & { runId?: string };
+
 export interface ComposerDraftAttachment {
   file: File;
   imagePreview: string | null;
@@ -21,7 +24,7 @@ export interface ComposerDraftAttachment {
   previewError?: boolean;
   attachmentId: string;
   uploadedPath?: string;
-  uploadedContext?: { repository?: string; runId?: string; node?: string };
+  uploadedContext?: AttachmentContext & { repository?: string };
 }
 interface RecallState { revision: number; images: ImageAttachment[]; pending: boolean; pendingAction?: QueuedMessageAction }
 const EMPTY: RecallState = { revision: 0, images: [], pending: false };

@@ -19,18 +19,9 @@ fn filename(raw: &str) -> Result<&str, String> {
 fn validate_target(
     runtime: &Runtime,
     repository: &PathBuf,
-    run_id: Option<&str>,
-    node: Option<&str>,
+    id: &str,
+    body: &serde_json::Value,
 ) -> ApiResult<()> {
-    let Some(id) = run_id else {
-        if node.is_some() {
-            return Err("A Run ID is required for node attachments".into());
-        }
-        if !repository.is_dir() {
-            return Err("Attachment workspace directory is unavailable".into());
-        }
-        return Ok(());
-    };
     if id != runtime.state.run_id {
         return Err(ApiError::conflict("Run changed while preparing an attachment"));
     }
@@ -38,33 +29,20 @@ fn validate_target(
     if !same_repository_binding(binding, &repository.to_string_lossy()) {
         return Err(ApiError::conflict("Attachment repository does not match the selected Run"));
     }
-    match node {
-        Some(name) if name == "merger" || name.starts_with("merge:") => {
-            if !runtime
-                .state
-                .mergers
-                .iter()
-                .any(|execution| execution.node == name)
-            {
-                return Err(ApiError::missing("Merger workspace not found in this Run"));
-            }
+    // The command grammar makes these selectors exclusive. A Merger
+    // attempt never authorizes an attachment for a task with the same name.
+    let state = &runtime.state;
+    if let Some(name) = body["node"].as_str() {
+        if !state.nodes.contains_key(name) {
+            return Err(ApiError::missing("Attachment node not found in this Run"));
         }
-        Some(name) => {
-            if !runtime.state.nodes.contains_key(name) {
-                return Err(ApiError::missing("Attachment node not found in this Run"));
-            }
-            // A node without any attempt has no conversation to address yet.
-            if !runtime.state.executions.iter().any(|execution| {
-                execution.node == name
-                    && !runtime
-                        .state
-                        .superseded_execution_ids
-                        .contains(&execution.id)
-            }) {
-                return Err(ApiError::conflict("Node workspace is not ready for attachments"));
-            }
+        if state.latest_attempt(name).is_none() {
+            return Err(ApiError::conflict("Node workspace is not ready for attachments"));
         }
-        None => {}
+    } else if let Some(merger) = body["mergerId"].as_str() {
+        if !state.mode.compile_view().mergers.iter().any(|attempt| attempt.id == merger) {
+            return Err(ApiError::missing("Merger workspace not found in this Run"));
+        }
     }
     Ok(())
 }
@@ -75,7 +53,6 @@ pub(super) fn write_workspace_attachment(
 ) -> ApiResult<serde_json::Value> {
     let repository = resolve_repo_path(service, argument(&body, "repository")?);
     let run_id: Option<String> = argument(&body, "runId")?;
-    let node: Option<String> = argument(&body, "node")?;
     let raw: String = argument(&body, "filename")?;
     let name = filename(&raw)?;
     let content: String = argument(&body, "content")?;
@@ -105,14 +82,16 @@ pub(super) fn write_workspace_attachment(
         .to_string();
     let root = {
         let runtime = service.runtime.lock()?;
-        validate_target(&runtime, &repository, run_id.as_deref(), node.as_deref())?;
         if let Some(run) = run_id.as_deref() {
+            validate_target(&runtime, &repository, run, &body)?;
             runtime.store.remember_cleanup_targets(
                 run,
                 &[Target::data(attachment_inputs::BUCKET, run)]
                     .into_iter()
                     .collect(),
             ).map_err(ApiError::internal)?;
+        } else if !repository.is_dir() {
+            return Err("Attachment workspace directory is unavailable".into());
         }
         runtime.root.clone()
     };
@@ -131,14 +110,11 @@ pub(super) fn delete_workspace_attachment(
 ) -> ApiResult<serde_json::Value> {
     let repository = resolve_repo_path(service, argument(&body, "repository")?);
     let run_id: Option<String> = argument(&body, "runId")?;
-    let node: Option<String> = argument(&body, "node")?;
     let target: String = argument(&body, "filename")?;
     let root = {
         let runtime = service.runtime.lock()?;
         if let Some(id) = run_id.as_deref() {
-            validate_target(&runtime, &repository, Some(id), node.as_deref())?;
-        } else if node.is_some() {
-            return Err("A Run ID is required for node attachments".into());
+            validate_target(&runtime, &repository, id, &body)?;
         }
         runtime.root.clone()
     };

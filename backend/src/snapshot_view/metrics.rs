@@ -16,22 +16,25 @@ fn attempt(id: &str, model: &str, at: u64, tokens: usize, peak: usize) -> Execut
 #[test]
 fn session_metrics_keep_only_recorded_windows_and_independent_peaks() {
     let mut state = Snapshot {
-        run_id: "windows".into(),
-        planning: Some(PlanningSummary {
-            planning_id: "plan".into(),
-            roles: [(
-                "planner".into(),
-                PlanningRoleMetrics {
-                    model: "provider/planner".into(),
-                    session_id: Some("shared".into()),
-                    context_tokens: 50,
-                    last_event: Some("20".into()),
-                    ..Default::default()
-                },
-            )]
-            .into(),
+        mode: crate::model::CompileState {
+            planning: Some(PlanningSummary {
+                planning_id: "plan".into(),
+                roles: [(
+                    "planner".into(),
+                    PlanningRoleMetrics {
+                        model: "provider/planner".into(),
+                        session_id: Some("shared".into()),
+                        context_tokens: 50,
+                        last_event: Some("20".into()),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            }),
             ..Default::default()
-        }),
+        }.into(),
+        run_id: "windows".into(),
         executions: vec![attempt("older", "provider/old", 10, 100, 100)],
         ..Default::default()
     };
@@ -46,12 +49,14 @@ fn session_metrics_keep_only_recorded_windows_and_independent_peaks() {
     state
         .executions
         .push(attempt("worker", "provider/worker", 20, 60, 60));
-    state
-        .mergers
-        .push(attempt("merge", "provider/merge", 20, 40, 40));
-    state
-        .mergers
-        .push(attempt("only-peak", "provider/other", 30, 0, 200));
+    state.mode.compile_mut().mergers.push(Execution {
+        merger_target: Some(crate::model::MergerTarget::Node("build".into())),
+        ..attempt("merge", "provider/merge", 20, 40, 40)
+    });
+    state.mode.compile_mut().mergers.push(Execution {
+        merger_target: Some(crate::model::MergerTarget::Publication),
+        ..attempt("only-peak", "provider/other", 30, 0, 200)
+    });
     state.rebuild_run_metrics();
     crate::model::apply(
         &mut state,

@@ -5,7 +5,7 @@ use super::{
     bash_verify, cache, FileChangeItem, FileChangeSummary, FileChangesCache,
     PlannerLog,
 };
-use crate::model::{EventKind, Execution, Snapshot};
+use crate::model::{Actor, EventKind, Execution, Snapshot};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -110,7 +110,7 @@ impl ChangeHistory {
             });
             if history.edited
                 || !state.superseded_execution_ids.is_empty()
-                || !state.mergers.is_empty()
+                || state.mode.compile().is_some_and(|graph| !graph.mergers.is_empty())
             {
                 let branch = state.execution_branch();
                 let retired = state
@@ -118,7 +118,7 @@ impl ChangeHistory {
                     .iter()
                     .map(String::as_str)
                     .collect();
-                for exec in state.executions.iter().chain(&state.mergers) {
+                for exec in state.attempts() {
                     if let Some(end) = branch.extent(&retired, &exec.id).limit() {
                         history.limits.insert(exec.id.clone(), end);
                     }
@@ -197,7 +197,8 @@ impl ChangeHistory {
         }
         // The receipt can retire a published range, but cannot invent one.
         if newer_batch || history.latest().is_some_and(|span| {
-            state.publication.as_ref().and_then(|p| p.head.as_ref()) != Some(&span.head)
+            state.mode.compile().and_then(|graph| graph.publication.as_ref())
+                .and_then(|p| p.head.as_ref()) != Some(&span.head)
         }) {
             history.publications.clear();
         }
@@ -390,12 +391,12 @@ pub(crate) fn retained_transcript(
 /// A Bash lead cannot be verified against the end of a discarded branch.
 pub(super) fn retained_summary(
     text: &str,
-    node: &str,
+    owner: Option<&Actor>,
     id: &str,
     worktree: &str,
     repo: &str,
 ) -> FileChangeSummary {
-    let summary = super::parse_jsonl_file_changes(text, node, id, worktree, repo, false);
+    let summary = super::parse_jsonl_file_changes(text, owner, id, worktree, repo, false);
     if !summary.files.iter().any(bash_verify::is_unverified) {
         return summary;
     }
@@ -428,11 +429,14 @@ mod tests {
     #[test]
     fn a_receipt_alone_cannot_establish_a_publication_diff() {
         let mut state = Snapshot {
-            base: "not-an-event".into(),
-            publication: Some(crate::model::Publication {
-                repository: "repo".into(), heads: Vec::new(), status: "completed".into(),
-                head: Some("published".into()), error: None, started_at: 1, completed_at: Some(2),
-            }),
+            mode: crate::model::CompileState {
+                base: "not-an-event".into(),
+                publication: Some(crate::model::Publication {
+                    repository: "repo".into(), heads: Vec::new(), status: "completed".into(),
+                    head: Some("published".into()), error: None, started_at: 1, completed_at: Some(2),
+                }),
+                ..Default::default()
+            }.into(),
             ..Default::default()
         };
         assert!(ChangeHistory::for_run(&state).latest().is_none());

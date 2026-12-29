@@ -12,8 +12,8 @@ impl Runtime {
     /// can explicitly pin an older input in place of that delivered result.
     pub(super) fn private_input_head<'a>(&self, node: &'a NodeState) -> Option<&'a str> {
         node.head.as_deref().filter(|head| {
-            self.state.published.needs_writeback(head)
-                || (node.edit_execution_id.is_some() && !head.is_empty())
+            self.state.mode.compile_view().published.needs_writeback(head)
+                || (node.turn.edit_execution_id().is_some() && !head.is_empty())
         })
     }
 
@@ -27,13 +27,13 @@ impl Runtime {
         // A reopened graph can have new work but no longer own the previous
         // publication's shadow. Dispatch will capture source for this turn.
         if update == NodeUpdate::Followup
-            && node.status == "completed"
+            && node.status == crate::model::NodePhase::Completed
             && node.head.is_some()
             && self.private_input_head(node).is_none()
         {
             return Ok(());
         }
-        let private = self.state.graph.nodes.iter()
+        let private = self.state.mode.compile_view().graph.nodes.iter()
             .find(|n| n.id == id).is_some_and(|n| self.dag_private_workspace(n));
         if private && !workspace::is_standard_git(&repository) {
             workspace::check_shadow_base(&repository, self.latest_source_head())?;
@@ -42,7 +42,7 @@ impl Runtime {
     }
 
     pub(crate) fn batch_workspaces(&self) -> bool {
-        self.state.planner_workspaces()
+        self.state.is_compile()
     }
 
     /// Undelivered private work remains bound until publication or invalidation.
@@ -51,7 +51,7 @@ impl Runtime {
             || self.state.nodes[&node.id]
                 .head
                 .as_ref()
-                .is_some_and(|head| self.state.published.needs_writeback(head))
+                .is_some_and(|head| self.state.mode.compile_view().published.needs_writeback(head))
             || self.retained_private_continuation(&node.id).is_some()
     }
 
@@ -102,9 +102,9 @@ impl Runtime {
                 let unpublished_active = is_latest_completed
                     && execution.after.as_ref().is_some_and(|head| {
                         !head.is_empty()
-                            && !self.state.published.heads.contains(head)
+                            && !self.state.mode.compile_view().published.heads.contains(head)
                             && (self.state.nodes.get(&execution.node).is_some_and(|node| {
-                                node.status == "completed"
+                                node.status == crate::model::NodePhase::Completed
                                     || node.head.as_deref() == Some(head.as_str())
                             }) || feedback_senders.contains(execution.id.as_str()))
                     });
@@ -112,7 +112,7 @@ impl Runtime {
                     && Some(execution.node.as_str()) != owner
                     && !self.state.superseded_execution_ids.contains(&execution.id)
                     && self.state.nodes.get(&execution.node).is_some_and(|node| {
-                        node.status != "completed" || execution.status == "completed"
+                        node.status != crate::model::NodePhase::Completed || execution.status == "completed"
                     })
                     && Self::same_workspace_path(Path::new(&execution.worktree), path)
                     // A sealed producer blocks recycling, not the last writer
@@ -129,17 +129,13 @@ impl Runtime {
     }
 
     /// A failed private preparation whose conflict was subsequently resolved by
-    /// a `merge:<node>` continuation. Returns the completed Merger execution so
+    /// a node Merger continuation. Returns the completed Merger execution so
     /// the node stays in that private workspace and starts from its resolved
     /// merge commit instead of re-checking out `base` and hitting the conflict again.
     pub(super) fn repaired_node_merger(&self, node: &str) -> Option<&Execution> {
         let state = self.state.nodes.get(node)?;
-        if state.status != "dirty"
-            || state.edit_execution_id.is_some()
-            || state
-                .feedback_continuation
-                .as_ref()
-                .is_some_and(|input| !input.dispatched)
+        if state.status != crate::model::NodePhase::Dirty
+            || state.turn.replaces_history()
             || state.feedback_workspace.is_some()
         {
             return None;
@@ -152,15 +148,14 @@ impl Runtime {
         if Self::same_workspace_path(Path::new(&previous.worktree), &repository) {
             return None;
         }
-        let merger_node = format!("merge:{node}");
         for event in self.state.events.iter().rev() {
             match &event.kind {
                 EventKind::MergerFinished {
                     execution_id, head, ..
                 } if !head.is_empty() => {
-                    if let Some(merger) = self.state.mergers.iter().find(|item| {
+                    if let Some(merger) = self.state.mode.compile_view().mergers.iter().find(|item| {
                         item.id == *execution_id
-                            && item.node == merger_node
+                            && item.merger_node() == Some(node)
                             && item.status == "completed"
                             && item.after.as_deref() == Some(head.as_str())
                             && Self::same_workspace_path(
@@ -208,21 +203,20 @@ impl Runtime {
         }
         let state = self.state.nodes.get(node)?;
         if state
-            .feedback_continuation
-            .as_ref()
+            .turn.feedback_continuation()
             .is_some_and(|input| !input.dispatched)
         {
             return None; // old partial files were invalidated, only history survives
         }
         let previous = self.state.latest_attempt(node)?;
         let queued =
-            state.continuation || (state.human_instruction && !state.pending_messages.is_empty());
+            state.turn.continuation() || (state.turn.human_instruction() && !state.pending_messages.is_empty());
         let repaired_merger = self.repaired_node_merger(node).is_some();
         let failed = previous.status == "failed"
             && (queued
                 || repaired_merger
-                || state.status == "failed"
-                || (state.status == "blocked" && self.state.node_has_own_blocked_failure(node)));
+                || state.status == crate::model::NodePhase::Failed
+                || (state.status == crate::model::NodePhase::Blocked && self.state.node_has_own_blocked_failure(node)));
         let resolved = previous.status == "resolved"
             && self
                 .state
@@ -236,11 +230,11 @@ impl Runtime {
                     _ => None,
                 })
                 .is_some_and(|head| {
-                    state.head.as_ref() == Some(head) && !self.state.published.heads.contains(head)
+                    state.head.as_ref() == Some(head) && !self.state.mode.compile_view().published.heads.contains(head)
                 });
         // Ordinary completed/running source nodes have no private recovery to
         // validate. Reject them before touching the source binding or paths.
-        if state.edit_execution_id.is_some() || !(failed || resolved) {
+        if state.turn.edit_execution_id().is_some() || !(failed || resolved) {
             return None;
         }
         let repository = self.source_repository().ok()??;
@@ -252,8 +246,8 @@ impl Runtime {
     pub(super) fn retained_private_continuation(&self, node: &str) -> Option<&Execution> {
         let previous = self.unfinished_private_execution(node)?;
         let state = self.state.nodes.get(node)?;
-        (state.continuation
-            || (state.human_instruction && !state.pending_messages.is_empty())
+        (state.turn.continuation()
+            || (state.turn.human_instruction() && !state.pending_messages.is_empty())
             || previous.status == "resolved"
             || self.repaired_node_merger(node).is_some())
             .then_some(previous)
@@ -275,7 +269,7 @@ impl Runtime {
 
     pub(super) fn has_private_input(&self, parents: &[String]) -> bool {
         parents.iter().any(|parent| {
-            self.state.nodes[parent].head.as_ref().is_some_and(|head| self.state.published.needs_writeback(head))
+            self.state.nodes[parent].head.as_ref().is_some_and(|head| self.state.mode.compile_view().published.needs_writeback(head))
         })
     }
 
@@ -283,13 +277,9 @@ impl Runtime {
     /// an unpublished seal, but cannot borrow its target's live checkout.
     pub(super) fn private_pipeline_candidate(&self, id: &str, parents: &[String]) -> bool {
         let node = &self.state.nodes[id];
-        node.status == "waiting"
-            && !node.continuation
-            && !node.human_instruction
-            && node.feedback_continuation.is_none()
-            && node.edit_execution_id.is_none()
+        node.waiting_for_task()
             && self.has_private_input(parents)
-            && !self.state.graph.edges.iter().any(|edge| edge.feedback && edge.from == id)
+            && !self.state.mode.compile_view().graph.edges.iter().any(|edge| edge.feedback && edge.from == id)
     }
 
     pub(super) fn private_recovery_available(&self, ready: &[Node]) -> Result<bool, String> {
@@ -314,15 +304,15 @@ impl Runtime {
         // current code without rewriting any node execution's historical `after`.
         if let Some(result) = self
             .state
-            .published.execution
+            .mode.compile_view().published.execution
             .as_ref()
             .filter(|execution| execution.status == "completed")
             .and_then(|execution| execution.result.as_ref())
         {
             let head = &result.code_ref;
             if !head.is_empty()
-                && self.state.published.head.as_ref() != Some(head)
-                && !self.state.published.heads.contains(head)
+                && self.state.mode.compile_view().published.head.as_ref() != Some(head)
+                && !self.state.mode.compile_view().published.heads.contains(head)
             {
                 heads.insert(head.clone());
             }

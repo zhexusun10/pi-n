@@ -1,6 +1,6 @@
 import type { ChatMessage, PlanRouteType, Snapshot } from "../../../types";
 import { captureDecision } from "../../../lib/runCapabilities";
-import type { ComposerDestination } from "../domain/composerTarget";
+import { mergerExecutionId, type ComposerDestination } from "../domain/composerTarget";
 import { nodeEditTarget } from "./editTarget";
 
 type Target =
@@ -40,9 +40,7 @@ export function openEditSession(state: Snapshot, routeType: PlanRouteType, messa
     return { ...base, target: { kind: "node", selector } };
   }
 
-  const viewedMerger = destination?.kind === "continue" || (destination?.kind === "steer" && destination.role === "merger")
-    ? destination.target.executionId : undefined;
-  const writerId = message.executionId ?? viewedMerger;
+  const writerId = message.executionId ?? mergerExecutionId(destination);
   const merger = writerId && state.mergers?.find(writer => writer.id === writerId);
   if (merger) return { ...base, target: { kind: "merger", node: merger.node, executionId: merger.id } };
 

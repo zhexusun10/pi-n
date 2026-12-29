@@ -66,7 +66,7 @@ fn batch_regression_source_prerequisite_retry_keeps_its_directory_and_refreshes_
         assert_eq!(recovery.execution.worktree, failed.worktree);
         assert_eq!(recovery.execution.session_id, failed.session_id);
         assert!(recovery.fork_source().is_none());
-        assert!(runtime.state.publication.is_none());
+        assert!(runtime.state.mode.compile_view().publication.is_none());
         assert!(!source.join("a1.txt").exists());
         if !restart {
             finish_private(&mut runtime, &children[3], "a4.txt", "done");
@@ -75,7 +75,7 @@ fn batch_regression_source_prerequisite_retry_keeps_its_directory_and_refreshes_
                 .finish(&recovery.execution, Err("source retry failed again".into()))
                 .unwrap();
             assert!(runtime.jobs().unwrap().is_empty());
-            assert!(runtime.state.publication.is_none());
+            assert!(runtime.state.mode.compile_view().publication.is_none());
             let root = runtime.root.clone();
             drop(runtime);
             runtime = Runtime::open(&root).unwrap();
@@ -154,7 +154,7 @@ fn batch_regression_unrelated_revision_preserves_undelivered_members_across_rest
                 confirmed_completed: vec![],
             }).unwrap();
         } else {
-            let mut expanded = runtime.state.graph.clone();
+            let mut expanded = runtime.state.mode.compile_view().graph.clone();
             expanded.nodes.push(node);
             runtime.revise_graph(expanded, PlanningSummary::default()).unwrap();
         }
@@ -167,7 +167,7 @@ fn batch_regression_unrelated_revision_preserves_undelivered_members_across_rest
         }
         let mut remaining = runtime.jobs().unwrap();
         assert!(
-            runtime.state.publication.is_none(),
+            runtime.state.mode.compile_view().publication.is_none(),
             "an unrelated edit cannot release half a private batch"
         );
         assert_eq!(
@@ -177,7 +177,7 @@ fn batch_regression_unrelated_revision_preserves_undelivered_members_across_rest
                 .collect::<Vec<_>>(),
             ["e", "f", "z"]
         );
-        assert!(runtime.state.planner_workspaces());
+        assert!(runtime.state.is_compile());
         for job in &mut remaining {
             assert!(!job.in_source());
             prepare_private(&mut runtime, job);
@@ -218,7 +218,7 @@ fn batch_regression_revision_reconciles_removed_members_and_new_prerequisites() 
                 "done",
             );
         }
-        let mut revised = runtime.state.graph.clone();
+        let mut revised = runtime.state.mode.compile_view().graph.clone();
         if add_parent {
             revised.nodes.push(Node {
                 id: "g".into(), task: "g".into(), isolated_workspace: Some(true),
@@ -231,7 +231,7 @@ fn batch_regression_revision_reconciles_removed_members_and_new_prerequisites() 
             .revise_graph(revised, PlanningSummary::default())
             .unwrap();
         let mut next = runtime.jobs().unwrap();
-        assert!(runtime.state.publication.is_none());
+        assert!(runtime.state.mode.compile_view().publication.is_none());
         assert_eq!(
             next.iter()
                 .map(|job| job.execution.node.as_str())
@@ -255,7 +255,7 @@ fn batch_regression_revision_reconciles_removed_members_and_new_prerequisites() 
         if add_parent {
             let mut child = runtime.jobs().unwrap().remove(0);
             assert_eq!(child.execution.node, "e");
-            assert!(runtime.state.publication.is_none());
+            assert!(runtime.state.mode.compile_view().publication.is_none());
             prepare_private(&mut runtime, &mut child);
             assert!(Path::new(&child.execution.worktree).join("g.txt").exists());
             finish_private(&mut runtime, &child, "e.txt", "done");
@@ -263,7 +263,7 @@ fn batch_regression_revision_reconciles_removed_members_and_new_prerequisites() 
         assert!(!source.join("a.txt").exists());
         runtime.jobs().unwrap();
         assert_eq!(
-            runtime.state.publication.as_ref().unwrap().heads.len(),
+            runtime.state.mode.compile_view().publication.as_ref().unwrap().heads.len(),
             if add_parent { 7 } else { 5 }
         );
         deliver_batch(&mut runtime);
@@ -305,5 +305,5 @@ fn batch_regression_shared_ready_groups_are_not_filtered_by_private_topology() {
         ["b", "c", "d"]
     );
     assert!(jobs.iter().all(|job| job.in_source()));
-    assert!(runtime.state.batch_handoff.is_none());
+    assert!(runtime.state.mode.compile_view().batch_handoff.is_none());
 }

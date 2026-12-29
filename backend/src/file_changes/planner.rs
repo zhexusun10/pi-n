@@ -12,7 +12,7 @@ pub(crate) struct PlannerLog {
 #[cfg(test)]
 #[test]
 fn planner_history_requires_a_recorded_turn_not_a_snapshot_label() {
-    let mut state = Snapshot { planning_id: Some("turn".into()), ..Snapshot::default() };
+    let mut state = Snapshot { mode: crate::model::CompileState { planning_id: Some("turn".into()), ..Default::default() }.into(), ..Snapshot::default() };
     assert!(PlannerLog::for_run(&state).is_empty());
     state.events.push(crate::model::Event {
         sequence: 1, timestamp: 1,
@@ -37,9 +37,8 @@ impl PlannerLog {
                 .indexes.planning_turns
                 .get(id)
                 .or_else(|| {
-                    state
-                        .planning
-                        .as_ref()
+                    state.mode.compile()
+                        .and_then(|graph| graph.planning.as_ref())
                         .filter(|turn| turn.planning_id == id)
                 })
                 .and_then(|turn| turn.worktree.clone()),
@@ -103,7 +102,7 @@ impl PlannerLog {
         let text = self.read(root, MAX_TRANSCRIPT_SUMMARY_BYTES)?;
         Some(parse_jsonl_file_changes(
             &text,
-            "planner",
+            Some(&Actor::Planner),
             &self.id,
             self.worktree(repository),
             repository,
@@ -148,6 +147,6 @@ impl PlannerLog {
         let Some(text) = root.and_then(|root| self.read(root, MAX_TRANSCRIPT_SUMMARY_BYTES)) else {
             return Some(FileChangeSummary::default().with_incomplete(true));
         };
-        Some(history::retained_summary(&text, "planner", &self.id, self.worktree(repo), repo))
+        Some(history::retained_summary(&text, Some(&Actor::Planner), &self.id, self.worktree(repo), repo))
     }
 }

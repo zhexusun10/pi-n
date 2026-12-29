@@ -17,7 +17,7 @@ fn draft_edit_accepts_equivalent_repository_alias() {
     crate::path_safety::directory_link(&source, &alias);
     config.repository = alias.to_string_lossy().into_owned();
     runtime.edit_draft_graph(graph, config.clone()).unwrap();
-    assert_eq!(runtime.state.config.as_ref().unwrap().repository, original);
+    assert_eq!(runtime.state.mode.compile_view().config.as_ref().unwrap().repository, original);
     assert!(crate::path_identity::same_repository_binding(&original, &config.repository));
 }
 
@@ -33,7 +33,7 @@ fn source_execution_alias_is_recognized() {
         ..Default::default()
     };
     state.lifecycle = crate::model::RunState::fixture("running", true);
-    state.config = Some(
+    state.mode.compile_mut().config = Some(
         serde_json::from_value(serde_json::json!({
             "repository": source.to_string_lossy(), "model": "test/model"
         }))
@@ -68,11 +68,11 @@ fn planner_revision_keeps_held_inputs_and_running_workspaces_stable() {
             }],
         };
         let (_temp, source, mut runtime) = setup(standard_git, graph.clone());
-        let mut config = runtime.state.config.clone().unwrap();
+        let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
         config.max_parallel = 3;
         runtime.edit_draft_graph(graph.clone(), config).unwrap();
         runtime.approve().unwrap();
-        let approval = runtime.state.base.clone();
+        let approval = runtime.state.mode.compile_view().base.clone();
         let roots = runtime.jobs().unwrap();
         let parent = roots
             .iter()
@@ -110,7 +110,7 @@ fn planner_revision_keeps_held_inputs_and_running_workspaces_stable() {
         let source_head = runtime.latest_source_head().to_owned();
         assert_ne!(source_head, approval);
         assert_eq!(
-            runtime.state.base, approval,
+            runtime.state.mode.compile_view().base, approval,
             "approval history stays immutable"
         );
         assert_eq!(runtime.state.nodes["running"].status, "running");
@@ -184,7 +184,7 @@ fn retained_private_followup_combines_its_input_with_new_planner_source_writes()
         fs::write(source.join("planner.txt"), "latest source").unwrap();
         runtime
             .revise_graph(
-                runtime.state.graph.clone(),
+                runtime.state.mode.compile_view().graph.clone(),
                 PlanningSummary {
                     planning_id: "revision".into(),
                     ..Default::default()
@@ -236,7 +236,7 @@ fn planner_revision_keeps_approval_and_unaffected_node_results() {
     let (_temp, _source, mut runtime) = setup(true, graph.clone());
     runtime.approve().unwrap();
     let run_id = runtime.state.run_id.clone();
-    let base = runtime.state.base.clone();
+    let base = runtime.state.mode.compile_view().base.clone();
     let roots = runtime.jobs().unwrap();
     assert_eq!(roots.len(), 2);
     for job in roots {
@@ -262,7 +262,7 @@ fn planner_revision_keeps_approval_and_unaffected_node_results() {
     };
     runtime.revise_graph(revised, planning).unwrap();
     assert_eq!(runtime.state.run_id, run_id);
-    assert_eq!(runtime.state.base, base);
+    assert_eq!(runtime.state.mode.compile_view().base, base);
     assert!(runtime.state.approved());
     assert_eq!(runtime.state.nodes["keep"].status, "completed");
     assert_eq!(runtime.state.nodes["keep"].head, keep_head);
@@ -272,7 +272,7 @@ fn planner_revision_keeps_approval_and_unaffected_node_results() {
     let replay = runtime.store.load(&run_id).unwrap();
     assert_eq!(replay.nodes["keep"].head, keep_head);
     assert_eq!(replay.nodes["child"].status, "waiting");
-    assert_eq!(replay.planning_id.as_deref(), Some("revision-1"));
+    assert_eq!(replay.mode.compile_view().planning_id.as_deref(), Some("revision-1"));
     let jobs = runtime.jobs().unwrap();
     assert!(jobs
         .iter()
@@ -377,10 +377,10 @@ fn planning_revision_defers_publication_but_not_ready_jobs() {
 fn revision_plan_rechecks_writers_and_run_identity_at_commit() {
     let (_temp, _source, mut runtime) = setup(true, single());
     runtime.approve().unwrap();
-    let mut changed = runtime.state.graph.clone();
+    let mut changed = runtime.state.mode.compile_view().graph.clone();
     changed.nodes[0].task = "replacement".into();
     let plan = RevisionPlan::prepare(
-        changed, &runtime.state.run_id, runtime.state.config.as_ref().unwrap(),
+        changed, &runtime.state.run_id, runtime.state.mode.compile_view().config.as_ref().unwrap(),
     ).unwrap();
     assert!(matches!(plan.gate(&runtime).unwrap(), RevisionGate::Ready(_)));
     // A stale ready result must not authorize a commit after another writer started.
@@ -391,7 +391,7 @@ fn revision_plan_rechecks_writers_and_run_identity_at_commit() {
         .unwrap_err().contains("affected running"));
     assert_eq!(runtime.state.event_cursor(), cursor);
     assert_eq!(runtime.state.latest_attempt("task").unwrap().id, job.execution.id);
-    let foreign = RevisionPlan::prepare(single(), "other", runtime.state.config.as_ref().unwrap()).unwrap();
+    let foreign = RevisionPlan::prepare(single(), "other", runtime.state.mode.compile_view().config.as_ref().unwrap()).unwrap();
     assert!(foreign.gate(&runtime).is_err());
 }
 
@@ -518,7 +518,7 @@ fn planner_revision_warning_matches_runtime_invalidation() {
         .state
         .nodes
         .values()
-        .any(|node| node.status != "completed")
+        .any(|node| node.status != crate::model::NodePhase::Completed)
     {
         let jobs = runtime.jobs().unwrap();
         assert!(
@@ -593,7 +593,7 @@ fn planner_revision_warning_matches_runtime_invalidation() {
         .unwrap();
     assert_eq!(
         *invalidated,
-        context.invalidated_completed(&runtime.state.graph)
+        context.invalidated_completed(&runtime.state.mode.compile_view().graph)
     );
     assert_eq!(runtime.state.nodes["review"].status, "dirty");
     assert_eq!(runtime.state.nodes["consumer"].status, "dirty");
@@ -750,7 +750,7 @@ fn set_route_skips_duplicate_routed_and_unchanged_revise_graph_omits_graph_paylo
     runtime.approve().unwrap();
     runtime
         .revise_graph(
-            runtime.state.graph.clone(),
+            runtime.state.mode.compile_view().graph.clone(),
             PlanningSummary {
                 planning_id: "review-turn".into(),
                 ..Default::default()
@@ -816,6 +816,7 @@ fn revise_graph_blocks_active_node_merger_and_advances_blocked_revision() {
         .unwrap();
     let prior_revision = runtime.state.nodes["join"].revision;
     let merger = Execution {
+        merger_target: Some(crate::model::MergerTarget::Node("join".into())),
         id: Uuid::new_v4().to_string(),
         node: "merge:join".into(),
         attempt: 1,
@@ -857,7 +858,7 @@ fn revise_graph_blocks_active_node_merger_and_advances_blocked_revision() {
         .unwrap();
     // A change on another branch must not retire this conflict, even
     // when the new task has the same wire name as the helper.
-    let mut independent = runtime.state.graph.clone();
+    let mut independent = runtime.state.mode.compile_view().graph.clone();
     independent.nodes.push(Node {
         isolated_workspace: None,
         id: "merge:join".into(),

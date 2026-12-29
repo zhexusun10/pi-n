@@ -1,6 +1,7 @@
 //! Resolve the click once, under the Run lock. A committed request fences
 //! scheduling; it says nothing about signal delivery, drain or Run outcome.
 use super::*;
+use crate::model::DirectStopTarget;
 use crate::process_control::{self as process, MergerStop};
 
 enum Target<'a> {
@@ -72,7 +73,7 @@ impl<'a> Target<'a> {
                 let mut plan = Batch::pause(state);
                 plan.whole_run = true;
                 plan.workers(state, None);
-                plan.mergers.extend(state.mergers.iter()
+                plan.mergers.extend(state.mode.compile_view().mergers.iter()
                     .filter(|e| e.status == "running").map(|e| e.id.clone()));
                 Ok(Decision::Commit(plan))
             }
@@ -91,11 +92,13 @@ impl<'a> Target<'a> {
             }
             Self::Direct(id) => {
                 if state.latest_attempt("task").is_some_and(|e| e.id == id && e.status == "completed")
-                    && state.nodes.get("task").is_some_and(|n| n.status == "completed")
+                    && state.nodes.get("task").is_some_and(|n| n.status == crate::model::NodePhase::Completed)
                 {
                     return Ok(Decision::Unchanged);
                 }
-                if steering::current_writer(state, "task", id)? {
+                if !matches!(state.direct_stop_target(),
+                    Some(DirectStopTarget::Writer { execution_id }) if execution_id == id)
+                {
                     return Err(stale());
                 }
                 let mut plan = Batch::pause(state);
@@ -118,9 +121,9 @@ impl<'a> Target<'a> {
                 if index != state.executions.len() {
                     return Err(stale());
                 }
-                match state.nodes.get("task").map(|node| node.status.as_str()) {
-                    Some("completed") => Ok(Decision::Unchanged),
-                    Some("waiting" | "dirty") if state.execution_admitted() && !state.paused && !state.stop_requested => {
+                match state.nodes.get("task").map(|node| node.status) {
+                    Some(crate::model::NodePhase::Completed) => Ok(Decision::Unchanged),
+                    _ if state.direct_dispatch_pending() => {
                         Ok(Decision::Commit(Batch::pause(state)))
                     }
                     _ => Err(stale()),

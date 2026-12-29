@@ -339,7 +339,7 @@ fn run_metrics_count_each_planning_turn() {
     }
 
     let metrics = state.run_metrics.as_ref().unwrap();
-    assert_eq!(state.planning.as_ref().unwrap().planning_id, "review");
+    assert_eq!(state.mode.compile_view().planning.as_ref().unwrap().planning_id, "review");
     assert_eq!(metrics.planning_usage.input, 150);
     assert_eq!(metrics.planning_usage.total_tokens, 150);
     assert_eq!(metrics.planning_usage.consumed_tokens, 150);
@@ -367,6 +367,7 @@ fn session_execution(
     context: (usize, usize),
 ) -> Execution {
     Execution {
+        merger_target: None,
         id: id.into(),
         node: "node".into(),
         revision: 1,
@@ -481,12 +482,15 @@ fn session_usage_accumulates_across_a_resumed_session() {
 #[test]
 fn cache_refreshes_are_itemized_once_without_changing_context_or_fork_usage() {
     let mut state = Snapshot {
+        mode: crate::model::CompileState {
+            planning: Some(session_planning_turn("p", "planner", 10, 1)),
+            ..Default::default()
+        }.into(),
         executions: vec![
             session_execution("first", "a", 100, 10, (900, 900)),
             session_execution("second", "a", 200, 20, (2500, 2500)),
             session_execution("fork", "b", 300, 30, (700, 700)),
         ],
-        planning: Some(session_planning_turn("p", "planner", 10, 1)),
         ..Snapshot::default()
     };
     let before = state.compute_run_metrics();
@@ -627,7 +631,7 @@ fn node_edit_replay_separates_the_cut_from_the_pending_writer() {
         event["source_direct"] = (sequence == 11).into();
         apply(&mut state, &serde_json::from_value(event).unwrap());
         state = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        assert!(!state.nodes["node"].source_direct_recovery);
+        assert!(!state.nodes["node"].turn.standalone());
         let writer = state.node_edit_writer("node").unwrap();
         assert_eq!(writer.id, "writer");
         assert_eq!(state.node_session_origin(writer).id, "fork");
@@ -639,7 +643,7 @@ fn node_edit_replay_separates_the_cut_from_the_pending_writer() {
     }
 
     let mut stale = state.clone();
-    stale.nodes.get_mut("node").unwrap().edit_execution_id = Some("cut".into());
+    stale.nodes.get_mut("node").unwrap().turn.edit("cut".into(), crate::model::TurnIntent::Scheduled);
     assert!(stale.node_edit_writer("node").is_none());
 
     for invalid in [Some("unknown"), Some("peer"), Some("fork"), None] {
@@ -662,7 +666,7 @@ fn node_edit_replay_separates_the_cut_from_the_pending_writer() {
             },
         },
     );
-    assert!(state.nodes["node"].edit_execution_id.is_none());
+    assert!(state.nodes["node"].turn.edit_execution_id().is_none());
     assert_eq!(state.node_edit_writer("node").unwrap().id, "next");
 }
 
@@ -718,7 +722,10 @@ fn graph_revised_omits_unchanged_graph_and_preserves_state_on_replay() {
         edges: vec![],
     };
     let mut state = Snapshot {
-        graph: original_graph.clone(),
+        mode: crate::model::CompileState {
+            graph: original_graph.clone(),
+            ..Default::default()
+        }.into(),
         lifecycle: crate::model::RunState::fixture("completed", true),
         ..Snapshot::default()
     };
@@ -737,7 +744,7 @@ fn graph_revised_omits_unchanged_graph_and_preserves_state_on_replay() {
             kind: decoded,
         },
     );
-    assert_eq!(state.graph, original_graph);
+    assert_eq!(state.mode.compile_view().graph, original_graph);
     assert_eq!(state.phase, "completed");
-    assert_eq!(state.planning_id.as_deref(), Some("review-1"));
+    assert_eq!(state.mode.compile_view().planning_id.as_deref(), Some("review-1"));
 }

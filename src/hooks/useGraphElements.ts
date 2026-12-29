@@ -3,8 +3,8 @@ import { useMemo, useRef } from "react";
 import { shareById } from "../services/structuralSharing";
 import { priorExecutionDurationSeconds } from "../services/sessionMetrics";
 import type { Edge } from "@xyflow/react";
-import { type FeedbackExhaustion, type Graph, type Plan, type RuntimeActivity, type Snapshot } from "../types";
-import { graphCardIds, graphEdgeId } from "../lib/graphNodeIdentity";
+import { type FeedbackExhaustion, type Graph, type RuntimeActivity, type Snapshot } from "../types";
+import { graphCardIds, graphEdgeId, workbenchGraph } from "../lib/graphNodeIdentity";
 import { inactiveConversationExecutions } from "../lib/runPhase";
 import { layoutGraphColumns, NODE_WIDTH, PADDING_X, routeGraphEdges, type GraphPosition } from "../lib/graphLayout";
 import { tokens } from "../tokens";
@@ -64,46 +64,26 @@ export function indexFeedbackExhaustion(
   return exhausted;
 }
 
-export function computeExecutionLayers(graph: Graph, plan?: Plan | null): string[][] {
-  if (plan?.executionBatches && plan.executionBatches.length > 0) {
-    const scheduled = new Set(plan.executionBatches.flat());
-    const missing = graph.nodes.map((node) => node.id).filter((name) => !scheduled.has(name));
-    return missing.length ? [...plan.executionBatches, missing] : plan.executionBatches;
+/** Local drafts may contain new cards absent from the last execution
+ * projection. Keep them visible in a separate, unscheduled display row. */
+export function displayRows(graph: Graph, layers: string[][] = []): string[][] {
+  const names = new Set(graph.nodes.map(node => node.id));
+  const rows = layers.map(layer => layer.filter(id => names.delete(id))).filter(row => row.length);
+  if (names.size) rows.push([...names]);
+  return rows;
+}
+
+function indexMergerAttempts(
+  state: Pick<Snapshot, "mergers">, inactive: ReadonlySet<string>, cards: ReturnType<typeof graphCardIds>,
+) {
+  const attempts = new Map<string, Snapshot["executions"]>();
+  for (const row of state.mergers ?? []) {
+    const target = row.mergerTarget;
+    if (inactive.has(row.id) || !target) continue;
+    const card = target.kind === "publication" ? cards.publication : cards.mergers.get(target.value);
+    if (card) add(attempts, card, row);
   }
-  const nodeNames = graph.nodes.map((n) => n.id);
-  if (nodeNames.length === 0) return [];
-  const names = new Set(nodeNames);
-  const deps = graph.edges.filter(
-    (e) => !e.feedback && names.has(e.from) && names.has(e.to)
-  );
-  const children = new Map<string, string[]>();
-  for (const edge of deps) {
-    const targets = children.get(edge.from);
-    if (targets) targets.push(edge.to); else children.set(edge.from, [edge.to]);
-  }
-  const inDegree = new Map<string, number>(nodeNames.map((n) => [n, 0]));
-  for (const edge of deps) {
-    inDegree.set(edge.to, (inDegree.get(edge.to) ?? 0) + 1);
-  }
-  let ready = nodeNames.filter((n) => inDegree.get(n) === 0);
-  const visited = new Set<string>();
-  const layers: string[][] = [];
-  while (ready.length > 0) {
-    layers.push(ready);
-    const next: string[] = [];
-    for (const name of ready) {
-      visited.add(name);
-      for (const target of children.get(name) ?? []) {
-        const deg = (inDegree.get(target) ?? 1) - 1;
-        inDegree.set(target, deg);
-        if (deg === 0) next.push(target);
-      }
-    }
-    ready = next;
-  }
-  const remaining = nodeNames.filter((n) => !visited.has(n));
-  if (remaining.length > 0) layers.push(remaining);
-  return layers.length > 0 ? layers : [nodeNames];
+  return attempts;
 }
 
 function lastProducerLayer(layers: string[][], producers: Set<string>) {
@@ -177,73 +157,33 @@ export function useGraphElements(
   activity: RuntimeActivity[] = [],
   recentlyAddedNodeNames: Set<string> = new Set(),
 ) {
-  const cardIds = useMemo(() => graphCardIds(state.graph), [state.graph.nodes]);
+  const graphView = workbenchGraph(state);
+  const cardIds = useMemo(() => graphCardIds(graphView, state.graph), [graphView?.mergerCards, state.graph.nodes]);
   // Current cards follow the conversation branch. Historical publication
   // receipts below still resolve producers from the original executions.
   const inactive = useMemo(() => inactiveConversationExecutions(state), [state.supersededExecutionIds, state.executionHistory]);
-  const mergerAttempts = useMemo(() => indexAttempts(state.mergers ?? [], inactive), [state.mergers, inactive]);
-  // Saved routes remain executable when the default for future edits changes.
-  // Render the authoritative graph, never hide those routes behind Settings.
+  const mergerAttempts = useMemo(() => indexMergerAttempts(state, inactive, cardIds), [state.mergers, inactive, cardIds]);
   const mergeTargets = useMemo(() => {
     const targets = new Map<string, NonNullable<Snapshot["mergers"]>[number]>();
-    const names = new Set(state.graph.nodes.map((node) => node.id));
-    for (const [name, attempts] of mergerAttempts) {
-      const target = name.startsWith("merge:") ? name.slice(6) : "";
-      if (target && names.has(target)) targets.set(target, attempts.at(-1)!);
+    for (const [name, card] of cardIds.mergers) {
+      const latest = mergerAttempts.get(card)?.at(-1);
+      if (latest) targets.set(name, latest);
     }
     return targets;
-  }, [mergerAttempts, state.graph.nodes]);
+  }, [mergerAttempts, cardIds]);
 
-  // Bind the card to the publication that launched this execution, not the
-  // Run's current publication (which is cleared when the next group starts).
-  const publicationAttempts = mergerAttempts.get("merger");
+  const publicationAttempts = cardIds.publication ? mergerAttempts.get(cardIds.publication) : undefined;
   const publicationMerger = publicationAttempts?.at(-1);
-  const publicationContext = useMemo(() => {
-    let start = -1;
-    for (let index = state.events.length - 1; index >= 0; index--) {
-      const event = state.events[index];
-      if (event.type === "merger_started" && publicationMerger && event.execution?.id === publicationMerger.id) {
-        start = index;
-        break;
-      }
-    }
-    if (start < 0) return {
-      recorded: false, handoff: !!state.batchHandoff, heads: state.publication?.heads ?? [],
-      consumers: state.batchHandoff?.consumers,
-    };
-    let heads: string[] | undefined;
-    for (let index = start - 1; index >= 0; index--) {
-      const event = state.events[index];
-      if (event.type === "publication_started") heads ??= event.heads;
-      if (event.type === "batch_handoff_requested") return {
-        recorded: !!heads?.length, handoff: true, heads: heads ?? [], consumers: event.consumers,
-      };
-      if (["publication_completed", "execution_batch_started", "created"].includes(event.type)) break;
-    }
-    return { recorded: !!heads?.length, handoff: false, heads: heads ?? [], consumers: undefined };
-  }, [state.events, state.batchHandoff, state.publication, publicationMerger?.id]);
+  const publicationContext = graphView?.publication;
   const publicationTargets = useMemo(() => {
-    const names = new Set(state.graph.nodes.map((node) => node.id));
-    if (publicationContext.recorded || publicationContext.handoff) {
-      const heads = new Set(publicationContext.heads);
-      const producers = new Set(state.executions.filter(execution => execution.after && heads.has(execution.after))
-        .map(execution => execution.node));
-      if (producers.size > 0) return new Set(Array.from(names).filter(name => producers.has(name)));
-      return new Set(Array.from(names).filter(name => !!state.nodes[name]?.head && heads.has(state.nodes[name].head!)));
-    }
-    const planned = (state.plan?.terminals ?? []).filter((name) => names.has(name));
-    if (planned.length) return new Set(planned);
-    const hasDependencyChild = new Set(
-      state.graph.edges
-        .filter((edge) => !edge.feedback && names.has(edge.from) && names.has(edge.to))
-        .map((edge) => edge.from),
-    );
-    return new Set(Array.from(names).filter((name) => !hasDependencyChild.has(name)));
-  }, [state.graph, state.plan, state.nodes, state.executions, publicationContext]);
-  const topology = useMemo(() => computeExecutionLayers(state.graph, state.plan), [state.graph, state.plan]);
+    const tasks = new Set(state.graph.nodes.map(node => node.id));
+    return new Set(publicationContext?.producers.filter(id => tasks.has(id)));
+  }, [state.graph.nodes, publicationContext?.producers]);
+  const layersForDisplay = graphView?.layers ?? state.plan?.executionBatches;
+  const topology = useMemo(() => displayRows(state.graph, layersForDisplay), [state.graph, layersForDisplay]);
   const displayLayers = useMemo(() => publicationMerger
-    ? alignPublicationReaders(topology, state.graph.edges, publicationTargets, publicationContext.consumers)
-    : topology, [topology, state.graph.edges, publicationMerger, publicationTargets, publicationContext.consumers]);
+    ? alignPublicationReaders(topology, state.graph.edges, publicationTargets, publicationContext?.consumers)
+    : topology, [topology, state.graph.edges, publicationMerger, publicationTargets, publicationContext?.consumers]);
   const { layers, columns } = useMemo(
     () => layoutGraphColumns(displayLayers, state.graph.edges),
     [displayLayers, state.graph.edges],
@@ -273,16 +213,16 @@ export function useGraphElements(
         if (mergerRow && mergeTargets.has(name)) mergerPlacements.set(name, { ...column, ...mergerRow });
         positions.set(name, { ...column, ...row });
       }
-      if (publicationMerger && publicationContext.handoff && layer === publicationLayer) placePublication();
+      if (publicationMerger && publicationContext?.handoff && layer === publicationLayer) placePublication();
     });
     if (publicationMerger && !publicationPosition) placePublication();
     return { positions, mergerPlacements, publicationPosition, rowCount };
-  }, [layers, columns, mergeTargets, publicationMerger, publicationContext.handoff, publicationTargets]);
+  }, [layers, columns, mergeTargets, publicationMerger, publicationContext?.handoff, publicationTargets]);
   const publicationPosition = graphLayout.publicationPosition;
   // Only the readers that requested this write-back depend on its Merger.
   const projectedDependencies = useMemo(() => {
-    const consumers = publicationContext.handoff && publicationPosition
-      ? new Set(publicationContext.consumers)
+    const consumers = publicationContext?.handoff && publicationPosition
+      ? new Set(publicationContext?.consumers)
       : null;
     const projected = new Map<string, {
       id: string; edge: GraphEdge; source: string; target: string;
@@ -293,7 +233,7 @@ export function useGraphElements(
       const throughPublication = !edge.feedback && !!publicationPosition && !!consumers?.has(edge.to) &&
         publicationTargets.has(edge.from) &&
         (graphLayout.positions.get(edge.to)?.layer ?? -1) > publicationPosition.layer;
-      const source = throughPublication ? cardIds.publication : edge.from;
+      const source = throughPublication ? cardIds.publication! : edge.from;
       const target = !edge.feedback && mergeTargets.has(edge.to) ? cardIds.mergers.get(edge.to)! : edge.to;
       const id = throughPublication ? graphEdgeId({ from: source, to: target, feedback: false }) : originalId;
       const existing = projected.get(id);
@@ -379,7 +319,7 @@ export function useGraphElements(
     // target only after a real conflict has launched the resolver.
     const mergerNodes = Array.from(mergeTargets, ([target, merger]): WorkNode => {
       const placement = graphLayout.mergerPlacements.get(target)!;
-      const attempts = mergerAttempts.get(merger.node)!;
+      const attempts = mergerAttempts.get(cardIds.mergers.get(target)!)!;
       return {
         id: cardIds.mergers.get(target)!, type: "work", width: NODE_WIDTH, origin: NODE_ORIGIN,
         position: { x: placement.x, y: rowY[placement.layer] },
@@ -395,7 +335,7 @@ export function useGraphElements(
         },
       };
     });
-    if (!publicationAttempts || !publicationMerger || !publicationPosition) return [...taskNodes, ...mergerNodes];
+    if (!cardIds.publication || !publicationAttempts || !publicationMerger || !publicationPosition) return [...taskNodes, ...mergerNodes];
     return [...taskNodes, ...mergerNodes, {
       id: cardIds.publication, type: "work", width: NODE_WIDTH, origin: NODE_ORIGIN,
       position: { x: publicationPosition.x, y: rowY[publicationPosition.layer] },
@@ -456,8 +396,6 @@ export function useGraphElements(
 
                 // Workspace is actively transferring when all upstream parents are completed,
                 // and the workspace preparation has not yet completed.
-                // As soon as preparation completes (prepared event or output produced),
-                // it immediately turns back into a solid line without waiting for node completion!
                 animated = isPreparingActivity || !isPrepared;
               }
             }
@@ -489,7 +427,7 @@ export function useGraphElements(
           const isTerminalCompleted = state.nodes[name]?.status === "completed";
           const isMergerRunning = publicationMerger.status === "running";
           return {
-            id: `publication:${name}->merger`, source: name, target: cardIds.publication,
+            id: `publication:${name}->merger`, source: name, target: cardIds.publication!,
             sourceHandle: routing?.sourceHandle ?? "bottom", targetHandle: routing?.targetHandle ?? "top", type: "workflow",
             markerEnd: "workflow-arrow-default",
             animated: isTerminalCompleted && isMergerRunning,

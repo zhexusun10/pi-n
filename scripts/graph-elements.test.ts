@@ -1,13 +1,15 @@
+import { fixtureGraphView } from "./fixtures/graph-view.ts";
+import { homeFixture } from "./fixtures/run-snapshot.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Node, ReactFlowInstance } from "@xyflow/react";
-import { computeExecutionLayers, graphFeedbackEnabled, indexFeedbackExhaustion, indexGraphInputs, orderGraphLayers, useGraphElements } from "../src/hooks/useGraphElements.ts";
+import { displayRows, graphFeedbackEnabled, indexFeedbackExhaustion, indexGraphInputs, orderGraphLayers, useGraphElements } from "../src/hooks/useGraphElements.ts";
 import { runningGraphFitViewport, runningViewportForGraph, taskNodeStrokeMetrics } from "../src/lib/graphFit.ts";
 import { defaultConfig, emptySnapshot, type Execution, type Graph, type Plan, type RuntimeActivity, type Snapshot } from "../src/types.ts";
 import { t } from "../src/i18n/index.ts";
-import { graphCardIds, graphEdgeId, selectedMergerNode } from "../src/lib/graphNodeIdentity.ts";
+import { graphCardIds, graphEdgeId, selectedMergerTarget } from "../src/lib/graphNodeIdentity.ts";
 import { filterGraph } from "../src/lib/graphInspection.ts";
 
 const graph: Graph = {
@@ -256,6 +258,7 @@ test("wide fan-outs and detached cards do not leave a full-width void between na
   assert.equal(new Set(leaves.map(x)).size, leaves.length);
   assert.equal((x(leaves[0]) + x(leaves.at(-1)!)) / 2, x("a-end"), "the last fork can use both sides of its parent");
 
+  showPublication(state, ["b-end", "note", "reference", ...leaves]);
   const published = projectGraph({ ...state, mergers: publicationMergerState().mergers }, "");
   const lane = published.edges.find(edge => edge.source === "b-end" && edge.target === "merger:publication")!.data?.routeX as number;
   assert.ok(lane > Math.max(...leaves.map(x)) + width, "publication wiring clears the widened final fork");
@@ -377,17 +380,17 @@ test("long dependencies and feedback stay in separate lanes between neighboring 
 });
 
 test("dependency layers follow the DAG", () => {
-  assert.deepEqual(computeExecutionLayers(graph), [["a"], ["b"], ["c"]]);
+  assert.deepEqual(displayRows(graph, fixtureGraphView(graph).layers), [["a"], ["b"], ["c"]]);
 });
 
 test("feedback edges do not impose dependencies", () => {
   const withFeedback = { ...graph, edges: [...graph.edges, { from: "c", to: "a", feedback: true }] } as Graph;
-  assert.deepEqual(computeExecutionLayers(withFeedback), [["a"], ["b"], ["c"]]);
+  assert.deepEqual(displayRows(withFeedback, fixtureGraphView(withFeedback).layers), [["a"], ["b"], ["c"]]);
 });
 
 test("explicit topology layers include unscheduled nodes", () => {
   const plan = { executionBatches: [["a"], ["b"]] } as Plan;
-  assert.deepEqual(computeExecutionLayers(graph, plan), [["a"], ["b"], ["c"]]);
+  assert.deepEqual(displayRows(graph, plan.executionBatches), [["a"], ["b"], ["c"]]);
 });
 
 function skippedFeedbackState(): Snapshot {
@@ -424,17 +427,27 @@ function mergerState(): Snapshot {
     graph: { nodes: [{ id: "join", task: "join task" }], edges: [] },
     nodes: { join: { status: "blocked", revision: 1, head: null, instruction: "", error: "conflict" } },
     mergers: [{
-      id: "merger-1", node: "merge:join", revision: 1, attempt: 1, sessionId: "merger-1",
+      id: "merger-1", node: "merge:join", mergerTarget: { kind: "node", value: "join" }, revision: 1, attempt: 1, sessionId: "merger-1",
       worktree: "/worktrees/join", before: "base", after: null, status: "failed",
       output: "", startedAt: 1, completedAt: 2,
     } as Execution],
   };
 }
 
+function showPublication(state: Snapshot, producers: string[], consumers?: string[]) {
+  state.workbench = { ...homeFixture().workbench, graphView: fixtureGraphView(state.graph, {
+    publication: { producers, consumers: consumers ?? [], handoff: consumers !== undefined },
+  }) };
+}
+
 function projectGraph(state: Snapshot, selected: string, selectedMergerId = "", activity: RuntimeActivity[] = []) {
   let elements: ReturnType<typeof useGraphElements> | undefined;
   function Projection() {
-    elements = useGraphElements(state, selected, new Set(), selectedMergerId, activity);
+    const graphView = fixtureGraphView(state.graph, {
+      layers: state.plan?.executionBatches, publication: state.workbench?.graphView?.publication,
+    });
+    elements = useGraphElements({ ...state, workbench: { ...homeFixture().workbench, graphView } },
+      selected, new Set(), selectedMergerId, activity);
     return null;
   }
   renderToStaticMarkup(createElement(Projection));
@@ -457,7 +470,7 @@ test("Waiting graph filter keeps only edges between waiting nodes", () => {
 });
 
 function publicationMergerState(): Snapshot {
-  return {
+  const state: Snapshot = {
     ...emptySnapshot,
     graph: { nodes: [{ id: "a", task: "a" }, { id: "b", task: "b" }],
       edges: [{ from: "a", to: "b", feedback: false }] },
@@ -465,11 +478,13 @@ function publicationMergerState(): Snapshot {
     nodes: { a: { status: "completed", revision: 1, head: "ha", instruction: "", error: null },
       b: { status: "completed", revision: 1, head: "hb", instruction: "", error: null } },
     mergers: [{
-      id: "publish-merger", node: "merger", revision: 1, attempt: 1, sessionId: "publish-merger",
+      id: "publish-merger", node: "merger", mergerTarget: { kind: "publication" }, revision: 1, attempt: 1, sessionId: "publish-merger",
       worktree: "/source", before: "hb", after: "hc", status: "completed",
       output: "", startedAt: 3, completedAt: 4,
     } as Execution],
   };
+  showPublication(state, ["b"]);
+  return state;
 }
 
 test("a publication merger is a card below the terminal layer", () => {
@@ -527,6 +542,7 @@ test("a DAG write-back routes only its shared readers through the Merger, includ
     status: node === "b" ? "running" : "completed", after: state.nodes[node].head,
     startedAt: node === "b" ? 2 : 1, completedAt: node === "b" ? null : node === "d" ? 3 : 2,
   }));
+  showPublication(state, ["a", "d"], ["c"]);
   const incoming = () => projectGraph(state, "").edges
     .filter(edge => ["b", "c", "later"].includes(edge.target)).map(edge => `${edge.source}->${edge.target}`).sort();
   const expected = ["a->b", "a->later", "merger:publication->c"];
@@ -543,6 +559,7 @@ test("a DAG write-back routes only its shared readers through the Merger, includ
   state.batchHandoff = null;
   assert.deepEqual(incoming(), expected);
   state.events[1].consumers = [];
+  showPublication(state, ["a", "d"], []);
   assert.deepEqual(incoming(), ["a->b", "a->c", "a->later", "d->c"], "settlement leaves all dependencies intact");
   delete state.events[1].consumers;
   assert.deepEqual(incoming(), ["a->b", "a->c", "a->later", "d->c"], "absent evidence must not infer readers");
@@ -562,6 +579,7 @@ test("a single DAG write-back can serve readers at different topology depths", (
   state.batchHandoff = { recoveryExecutionIds: [], consumers: ["b", "later"] };
   state.publication = { repository: "/source", heads: ["ha", "h-root", "h-d"], status: "merging",
     head: null, error: null, startedAt: 3, completedAt: null };
+  showPublication(state, ["a", "root", "d"], ["b", "later"]);
   const plan = structuredClone(state.plan);
   const { nodes, edges } = projectGraph(state, "");
   const y = (id: string) => nodes.find(node => node.id === id)!.position.y;
@@ -592,6 +610,7 @@ test("a revised dependency invalidates only the handoff reader that would create
     { sequence: 4, timestamp: 4, type: "publication_completed" },
     { sequence: 5, timestamp: 5, type: "graph_revised" },
   ];
+  showPublication(state, ["a", "x", "d"], ["b", "y", "later"]);
   const { edges } = projectGraph(state, "");
   assert.deepEqual(edges.filter(edge => edge.source === "merger:publication").map(edge => edge.target).sort(), ["later", "y"]);
   assert.ok(edges.some(edge => edge.source === "a" && edge.target === "b"));
@@ -606,6 +625,7 @@ test("a recorded handoff merger replaces delivered producers' downstream connect
   state.nodes.b.head = null;
   state.publication = { repository: '/source', heads: ['ha'], status: 'merging', head: null, error: null, startedAt: 1, completedAt: null };
   state.mergers![0].status = 'running';
+  showPublication(state, ["a"], ["b"]);
   const projected = projectGraph(state, '');
   const edges = projected.edges.filter(edge => edge.target === 'merger:publication');
   assert.deepEqual(edges.map(edge => edge.source), ['a']);
@@ -645,6 +665,7 @@ test('historical final publication merger does not claim the revised terminal', 
     { sequence: 3, timestamp: 3, type: 'publication_completed' },
     { sequence: 4, timestamp: 4, type: 'graph_revised' },
   ];
+  showPublication(state, ["a"]);
   const inputs = projectGraph(state, '').edges.filter(edge => edge.target === 'merger:publication');
   assert.deepEqual(inputs.map(edge => edge.source), ['a']);
 });
@@ -692,6 +713,7 @@ test('historical batch merger stays attached to its producers after publication 
     { sequence: 5, timestamp: 5, type: 'publication_completed' },
     { sequence: 6, timestamp: 6, type: 'execution_batch_started', nodes: ['b'] },
   ];
+  showPublication(state, ["a"], ["b"]);
   const projected = projectGraph(state, '');
   const card = projected.nodes.find(node => node.id === 'merger:publication')!;
   assert.equal(card.data.status, 'completed');
@@ -722,10 +744,11 @@ test('batch publication coalesces shared destinations and chains into node Merge
   }
   state.batchHandoff = { recoveryExecutionIds: [], consumers: ["join"] };
   state.publication = { repository: '/source', heads: ['ha', 'hb'], status: 'merging', head: null, error: null, startedAt: 1, completedAt: null };
-  state.mergers!.push({ ...state.mergers![0], id: 'join-merger', node: 'merge:join', status: 'running' });
+  state.mergers!.push({ ...state.mergers![0], id: 'join-merger', node: 'merge:join', mergerTarget: { kind: "node", value: "join" }, status: 'running' });
+  showPublication(state, ["a", "b"], ["join"]);
   const originalGraph = structuredClone(state.graph);
   const projected = projectGraph(state, '');
-  const cards = graphCardIds(state.graph);
+  const cards = graphCardIds(fixtureGraphView(state.graph));
   const helper = cards.mergers.get('join')!;
   const publication = cards.publication;
   assert.deepEqual(projected.edges.map(edge => [edge.source, edge.target]).sort(), [
@@ -750,8 +773,8 @@ test("literal graph ids cannot collide with node or publication Merger cards", (
   for (const id of extraIds) state.nodes[id] = { status: "waiting", revision: 1, head: null, instruction: "", error: null };
   state.graph.edges.push({ from: "a", to: "join", feedback: false }, { from: "join", to: "publication", feedback: false });
   state.mergers!.push(
-    { ...state.mergers![0], id: "join-merger", node: "merge:join" },
-    { ...state.mergers![0], id: "publication-node-merger", node: "merge:publication" },
+    { ...state.mergers![0], id: "join-merger", node: "merge:join", mergerTarget: { kind: "node", value: "join" } },
+    { ...state.mergers![0], id: "publication-node-merger", node: "merge:publication", mergerTarget: { kind: "node", value: "publication" } },
   );
   const projected = projectGraph(state, "");
   const ids = projected.nodes.map(node => node.id);
@@ -763,7 +786,7 @@ test("literal graph ids cannot collide with node or publication Merger cards", (
   }
   const helpers = projected.nodes.filter(card => card.data.kind === "merger");
   assert.equal(helpers.length, 3, "publication and both node-composition helpers remain visible");
-  const cards = graphCardIds(state.graph);
+  const cards = graphCardIds(fixtureGraphView(state.graph));
   assert.equal(projected.edges.find(edge => edge.id === graphEdgeId({ from: "a", to: "join", feedback: false }))!.target, cards.mergers.get("join"));
   assert.equal(projected.edges.find(edge => edge.id === "merger:join->join")!.source, cards.mergers.get("join"));
   const publicationEdges = projected.edges.filter(edge => edge.id.startsWith("publication:"));
@@ -782,32 +805,32 @@ test("literal graph ids cannot collide with node or publication Merger cards", (
 
 test("task and helper conversations are resolved by identity rather than ID prefixes", () => {
   const state = mergerState();
-  state.mergers!.push({ ...state.mergers![0], id: "publish-merger", node: "merger" });
+  state.mergers!.push({ ...state.mergers![0], id: "publish-merger", node: "merger", mergerTarget: { kind: "publication" } });
   state.graph.nodes.push(...["merger", "merge:join", "merger:join", "merger:publication", "merger:publication#", "publication"]
     .map(id => ({ id, task: id })));
-  const cards = graphCardIds(state.graph);
-  assert.deepEqual(graphCardIds({ nodes: [...state.graph.nodes].reverse() }), cards, "card identities survive node-array reordering and reload");
+  const cards = graphCardIds(fixtureGraphView(state.graph));
+  assert.deepEqual(graphCardIds(fixtureGraphView({ ...state.graph, nodes: [...state.graph.nodes].reverse() })), cards, "card identities survive node-array reordering and reload");
   for (const node of state.graph.nodes) {
-    assert.equal(selectedMergerNode(state.graph, state.mergers, node.id, "", cards), undefined, `${node.id} is an ordinary task`);
+    assert.deepEqual(selectedMergerTarget(state, node.id, "", cards), undefined, `${node.id} is an ordinary task`);
   }
-  assert.equal(selectedMergerNode(state.graph, state.mergers, cards.mergers.get("join")!, "", cards), "merge:join");
-  assert.equal(selectedMergerNode(state.graph, state.mergers, cards.publication, "", cards), "merger");
-  assert.equal(selectedMergerNode(state.graph, state.mergers, cards.mergers.get("publication")!, "", cards), "merge:publication");
+  assert.deepEqual(selectedMergerTarget(state, cards.mergers.get("join")!, "", cards), { kind: "node", value: "join" });
+  assert.deepEqual(selectedMergerTarget(state, cards.publication!, "", cards), { kind: "publication" });
+  assert.deepEqual(selectedMergerTarget(state, cards.mergers.get("publication")!, "", cards), { kind: "node", value: "publication" });
   assert.notEqual(cards.publication, cards.mergers.get("publication"));
   // A graph edit may reclaim an old card spelling. The chosen execution still
   // identifies the helper conversation instead of switching to the new task.
-  assert.equal(selectedMergerNode(state.graph, state.mergers, "merger:join", "merger-1", cards), "merge:join");
-  assert.equal(selectedMergerNode(state.graph, state.mergers, "merger:publication", "publish-merger", cards), "merger");
-  assert.equal(selectedMergerNode(state.graph, state.mergers, "", "publish-merger", cards), undefined);
+  assert.deepEqual(selectedMergerTarget(state, "merger:join", "merger-1", cards), { kind: "node", value: "join" });
+  assert.deepEqual(selectedMergerTarget(state, "merger:publication", "publish-merger", cards), { kind: "publication" });
+  assert.deepEqual(selectedMergerTarget(state, "", "publish-merger", cards), undefined);
 });
 
 test("a reassigned helper card ID cannot select two Merger conversations", () => {
   const state = mergerState();
   state.graph.nodes.push({ id: "join#", task: "other join" }, { id: "merger:join", task: "literal" });
-  state.mergers!.push({ ...state.mergers![0], id: "second-helper", node: "merge:join#" });
-  const oldCard = graphCardIds(state.graph).mergers.get("join")!;
+  state.mergers!.push({ ...state.mergers![0], id: "second-helper", node: "merge:join#", mergerTarget: { kind: "node", value: "join#" } });
+  const oldCard = graphCardIds(fixtureGraphView(state.graph)).mergers.get("join")!;
   state.graph.nodes.pop();
-  const cards = graphCardIds(state.graph);
+  const cards = graphCardIds(fixtureGraphView(state.graph));
   assert.equal(cards.mergers.get("join#"), oldCard);
   const selected = projectGraph(state, oldCard, "merger-1").nodes.filter(node => node.data.selected);
   assert.deepEqual(selected.map(node => node.id), [cards.mergers.get("join")]);
@@ -865,9 +888,10 @@ test("a node-composition merger is a selectable card in the topology", () => {
   assert.equal(nodeSelected.nodes.find(node => node.id === "merger:join")!.data.selected, false);
   assert.equal(nodeSelected.nodes.find(node => node.id === "join")!.data.selected, true);
 
-  // A `merger` node is a publication merger, not a per-target card.
+  // A publication target remains independent of its display name.
   const publication = mergerState();
-  publication.mergers![0].node = "merger";
+  publication.mergers![0].node = "join";
+  publication.mergers![0].mergerTarget = { kind: "publication" };
   assert.deepEqual(projectGraph(publication, "").nodes.map(node => node.id).sort(), ["join", "merger:publication"]);
 });
 
@@ -875,7 +899,7 @@ test("Merger rows preserve task columns and keep multiple fan-in helpers between
   const state = mergerState();
   state.graph = { nodes: ['a', 'b', 'join', 'other'].map(name => ({ id: name, task: name })),
     edges: ['join', 'other'].flatMap(to => ['a', 'b'].map(from => ({ from, to, feedback: false }))) };
-  state.mergers!.push({ ...state.mergers![0], id: 'merger-2', node: 'merge:other' });
+  state.mergers!.push({ ...state.mergers![0], id: 'merger-2', node: 'merge:other', mergerTarget: { kind: "node", value: "other" } });
   const plain = projectGraph({ ...state, mergers: [] }, '');
   const projected = projectGraph(state, '');
   const byName = new Map(projected.nodes.map(node => [node.id, node]));
@@ -909,9 +933,11 @@ test("a flow only detours around a Merger row when the card blocks its path", ()
   state.plan!.executionBatches = [["a", "c", "e"], ["b", "d", "f"]];
   state.batchHandoff = { recoveryExecutionIds: [], consumers: ["b","f"] };
   state.publication = { repository: "/source", heads: ["ha", "he"], status: "merging", head: null, error: null, startedAt: 1, completedAt: null };
+  showPublication(state, ["a"], ["b", "f"]);
   const middleLink = () => projectGraph(state, "").edges.find(edge => edge.source === "c" && edge.target === "d")!;
   assert.equal(middleLink().data?.routeX, undefined, "the publication is in the left flow");
   state.nodes.e = { ...state.nodes.a, head: "he" };
+  showPublication(state, ["a", "e"], ["b", "f"]);
   const shared = projectGraph(state, "");
   const publication = shared.nodes.find(node => node.id === "merger:publication")!;
   const center = shared.nodes.find(node => node.id === "c")!;
@@ -926,6 +952,7 @@ test('batch Merger centers on its producers rather than a wider unrelated layer'
   state.plan!.executionBatches = [['a', 'b'], ['c', 'd', 'e']];
   state.batchHandoff = { recoveryExecutionIds: [], consumers: [] };
   state.publication = { repository: '/source', heads: ['ha'], status: 'merging', head: null, error: null, startedAt: 1, completedAt: null };
+  showPublication(state, ["a"], []);
   const projected = projectGraph(state, '');
   const card = projected.nodes.find(node => node.id === 'merger:publication')!;
   const producer = projected.nodes.find(node => node.id === 'a')!;
@@ -980,7 +1007,7 @@ test("downstream edge is dashed only during workspace transfer and immediately t
   assert.equal(edgeAB_running.animated, false, "downstream edge must not be animated/dashed while upstream node is running");
   assert.equal(edgeBC_running.animated, false);
 
-  // 2. a is completed, workspace starts passing to b (b is waiting/preparing, not yet prepared).
+  // 2. a is completed, workspace starts passing to b.
   // Downstream edge a -> b should be animated (dashed).
   const stateTransferringB: Snapshot = {
     ...emptySnapshot,
@@ -1137,7 +1164,7 @@ test("a node displays waiting while its node-composition merger is running", () 
     ...mergerState(),
     nodes: { join: { status: "running", revision: 1, head: null, instruction: "", error: null } },
     mergers: [{
-      id: "merger-1", node: "merge:join", revision: 1, attempt: 1, sessionId: "merger-1",
+      id: "merger-1", node: "merge:join", mergerTarget: { kind: "node", value: "join" }, revision: 1, attempt: 1, sessionId: "merger-1",
       worktree: "/worktrees/join", before: "base", after: null, status: "running",
       output: "", startedAt: 1, completedAt: null,
     } as Execution],
@@ -1159,7 +1186,7 @@ test("a node displays waiting while its node-composition merger is running", () 
     ...mergerState(),
     nodes: { join: { status: "blocked", revision: 1, head: null, instruction: "", error: "conflict" } },
     mergers: [{
-      id: "merger-2", node: "merge:join", revision: 1, attempt: 2, sessionId: "merger-1",
+      id: "merger-2", node: "merge:join", mergerTarget: { kind: "node", value: "join" }, revision: 1, attempt: 2, sessionId: "merger-1",
       worktree: "/worktrees/join", before: "base", after: null, status: "running",
       output: "", startedAt: 3, completedAt: null,
     } as Execution],

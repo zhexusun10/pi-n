@@ -1207,7 +1207,7 @@ function notificationTurn(runId, executionId, status) {
     runFixture(runId, 3, { turnOutcome: completed(3, { sequence: 3, source: { kind: "execution", executionId } }) });
 }
 
-test("completion notifications default to on, notify with agent final output when unfocused, and can be disabled in UI settings", { timeout: 90_000 }, async () => {
+test("completion notifications default to on, notify on focused Home or when unfocused, and can be disabled in UI settings", { timeout: 90_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   const otherRepository = "/mock/other";
   const errors = [];
@@ -1333,13 +1333,17 @@ test("completion notifications default to on, notify with agent final output whe
     // Wait until the sidebar card shows the active working dot.
     await page.locator('[data-run-id="notify-run"] .run-dot.running-pulse').waitFor();
 
-    // Mark window unfocused and complete the conversation card in the background.
-    await page.evaluate(() => { window.__unfocused = true; });
+    // Home has focus in the same workspace, but the completed reply isn't on screen.
+    await page.locator(".landing-screen textarea").waitFor();
+    assert.equal(await page.evaluate(() => document.hasFocus()), true);
     runPhase = "completed";
     execStatus = "completed";
     snapshotVersion = "v2";
 
+    const unread = page.locator('[data-run-id="notify-run"] .run-dot.is-unread');
+    await unread.waitFor();
     await page.waitForFunction(() => window.__sentNotifications.length === 1);
+    assert.equal(await unread.isVisible(), true, "sending the notification does not mark the reply read");
     const first = await page.evaluate(() => window.__sentNotifications[0]);
     assert.deepEqual(first, {
       title: "Parser refactor is complete.",
@@ -1356,6 +1360,7 @@ test("completion notifications default to on, notify with agent final output whe
       window.__notificationInstances[0]?.onclick?.();
     });
     await page.locator('[data-run-id="notify-run"][aria-current="true"]').waitFor();
+    await unread.waitFor({ state: "detached" });
 
     // Verify silent defaults, then opt into sound.
     await openSettings(page);

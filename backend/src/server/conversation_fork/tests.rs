@@ -199,8 +199,8 @@ fn compile_transfer_keeps_dependency_scheduling_on_first_manual_edit() {
     let (_temp, runtime, _) = source();
     let fork = import(&runtime, None, "graph").unwrap();
     let mut child = runtime.open_run(&fork.run_id).unwrap();
-    let mut graph = child.state.graph.clone();
-    let mut config = child.state.config.clone().unwrap();
+    let mut graph = child.state.mode.compile_view().graph.clone();
+    let mut config = child.state.mode.compile_view().config.clone().unwrap();
     config.max_parallel = 4;
     for name in ["a", "b", "c", "d"] {
         graph.nodes.push(Node {
@@ -212,7 +212,7 @@ fn compile_transfer_keeps_dependency_scheduling_on_first_manual_edit() {
     child.edit_draft_graph(graph, config).unwrap();
     let mut reopened = runtime.open_run(&fork.run_id).unwrap();
     assert_eq!(reopened.state.original_goal, "Opening");
-    assert!(reopened.state.planner_workspaces());
+    assert!(reopened.state.is_compile());
     reopened.approve().unwrap();
     let jobs = reopened.jobs().unwrap();
     assert_eq!(jobs.len(), 4);
@@ -292,7 +292,7 @@ fn sidebar_transfer_resumes_the_imported_pi_session_on_the_first_planner_request
             &service,
             "search_conversations",
             json!({
-                "repository":fork.config.as_ref().unwrap().repository, "role":role, "query":query
+                "repository":fork.mode.compile_view().config.as_ref().unwrap().repository, "role":role, "query":query
             }),
         )
         .unwrap();
@@ -328,7 +328,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         pi_command: "node".into(),
         pi_args: vec![script.to_string_lossy().into_owned()],
         auto_approve: false,
-        ..fork.config.unwrap()
+        ..fork.mode.compile_view().config.clone().unwrap()
     };
     let next = fixture_graph("Plan it".into(), config)
         .revision(Some(fork.run_id.clone()))
@@ -336,7 +336,7 @@ console.log(JSON.stringify({type:'message_end',message:{role:'assistant',content
         .unwrap();
     assert_eq!(next.run_id, fork.run_id);
     assert_eq!(next.phase, "awaiting_approval");
-    assert_eq!(next.graph.nodes[0].id, "next");
+    assert_eq!(next.mode.compile_view().graph.nodes[0].id, "next");
     assert!(next.executions.is_empty());
 }
 
@@ -931,9 +931,9 @@ fn image_only_fork_projects_a_single_task_without_storing_a_compile_draft() {
     let fork = import(&runtime, None, "serial").unwrap();
     let mut child = runtime.open_run(&fork.run_id).unwrap();
     assert!(child.state.original_goal.is_empty());
-    assert!(child.state.config.is_none() && child.state.direct_config().is_some());
-    assert!(child.state.graph.nodes.is_empty() && child.state.graph.edges.is_empty());
-    assert!(child.state.plan.is_none());
+    assert!(child.state.mode.compile_view().config.is_none() && child.state.direct_config().is_some());
+    assert!(child.state.mode.compile_view().graph.nodes.is_empty() && child.state.mode.compile_view().graph.edges.is_empty());
+    assert!(child.state.mode.compile_view().plan.is_none());
     assert_eq!(child.state.projected_graph().nodes[0].id, "task");
     assert!(child.state.projected_graph().nodes[0].task.is_empty());
     assert_eq!(

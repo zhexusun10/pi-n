@@ -10,11 +10,11 @@ fn opening(route: &str) -> (TempDir, PathBuf, Runtime) {
 
 fn original_config(state: &Snapshot) -> serde_json::Value {
     if state.is_direct() {
-        assert!(state.config.is_none());
+        assert!(state.mode.compile_view().config.is_none());
         serde_json::to_value(state.direct_config().unwrap()).unwrap()
     } else {
         assert!(state.direct_config().is_none());
-        serde_json::to_value(state.config.as_ref().unwrap()).unwrap()
+        serde_json::to_value(state.mode.compile_view().config.as_ref().unwrap()).unwrap()
     }
 }
 
@@ -211,7 +211,7 @@ fn model_saved_during_a_composition_failure_is_applied_after_the_block() {
     let (_temp, _source, mut runtime) = setup(true, single());
     runtime.approve().unwrap();
     let job = runtime.jobs().unwrap().remove(0);
-    let settings = replacement(runtime.state.config.as_ref().unwrap());
+    let settings = replacement(runtime.state.mode.compile_view().config.as_ref().unwrap());
     runtime.update_node_models(&settings).unwrap();
     runtime
         .finish(
@@ -242,12 +242,12 @@ fn model_saved_during_a_successful_attempt_does_not_retarget_that_attempt() {
     let (_temp, _source, mut runtime) = setup(true, single());
     runtime.approve().unwrap();
     let job = runtime.jobs().unwrap().remove(0);
-    let settings = replacement(runtime.state.config.as_ref().unwrap());
+    let settings = replacement(runtime.state.mode.compile_view().config.as_ref().unwrap());
     runtime.update_node_models(&settings).unwrap();
     runtime
         .finish(
             &job.execution,
-            Ok((runtime.state.base.clone(), "done".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "done".into())),
         )
         .unwrap();
     assert_eq!(runtime.state.nodes["task"].status, "completed");
@@ -522,7 +522,7 @@ fn blocked_composition_failure_uses_the_new_model_after_restart() {
     assert_eq!(runtime.state.preparation_failed_nodes(), vec!["first"]);
     let error = runtime.state.nodes["first"].error.clone();
     let mut replayed = runtime.state.clone();
-    let settings = replacement(runtime.state.config.as_ref().unwrap());
+    let settings = replacement(runtime.state.mode.compile_view().config.as_ref().unwrap());
     runtime.update_node_models(&settings).unwrap();
     crate::model::apply(&mut replayed, runtime.state.events.last().unwrap());
     assert_eq!(
@@ -608,12 +608,12 @@ fn an_upstream_block_does_not_rewrite_a_descendants_historical_override() {
     assert_eq!(runtime.state.nodes["after"].status, "blocked");
     // Saving must not rewrite the override for an old descendant failure when
     // the current block was caused by its upstream branch, even when managed.
-    runtime.state.config.as_mut().unwrap().environment = Some(serde_json::from_value(serde_json::json!({
+    runtime.state.mode.compile_mut().config.as_mut().unwrap().environment = Some(serde_json::from_value(serde_json::json!({
         "mode": "native-workspace", "platform": "test", "arch": "test", "scopes": [".agent-home"],
         "layout": "fixed", "launch": {"entry": "/bin/sh", "path": [], "shell": "/bin/sh"}, "baseline": ["/bin/sh"]
     })).unwrap());
     assert!(!runtime.state.node_has_own_blocked_failure("after"));
-    let mut settings = replacement(runtime.state.config.as_ref().unwrap());
+    let mut settings = replacement(runtime.state.mode.compile_view().config.as_ref().unwrap());
     settings.environment = None; // Settings saves do not submit Runtime-owned admission policy.
     runtime.update_node_models(&settings).unwrap();
     assert_eq!(
@@ -637,7 +637,7 @@ fn preparation_only_failure_is_resumable_without_a_conversation_turn() {
     let failed = runtime.jobs().unwrap().remove(0);
     // A managed policy is what distinguishes preparation failures from plain
     // provider failures. The recovery hint only checks that one is configured.
-    runtime.state.config.as_mut().unwrap().environment = Some(
+    runtime.state.mode.compile_mut().config.as_mut().unwrap().environment = Some(
         serde_json::from_value(serde_json::json!({
             "mode": "native-workspace",
             "platform": "test",
@@ -674,7 +674,7 @@ fn preparation_only_failure_is_resumable_without_a_conversation_turn() {
         crate::snapshot_view::snapshot_metadata(&runtime.state).unwrap()["canResume"],
         true
     );
-    let mut settings = replacement(runtime.state.config.as_ref().unwrap());
+    let mut settings = replacement(runtime.state.mode.compile_view().config.as_ref().unwrap());
     settings.environment = None;
     runtime.update_node_models(&settings).unwrap();
     assert_eq!(
@@ -690,9 +690,9 @@ fn preparation_only_failure_is_resumable_without_a_conversation_turn() {
 fn newly_added_nodes_use_this_conversations_saved_settings() {
     let (_temp, _source, mut runtime) = setup(true, single());
     runtime.approve().unwrap();
-    let latest = replacement(runtime.state.config.as_ref().unwrap());
+    let latest = replacement(runtime.state.mode.compile_view().config.as_ref().unwrap());
     runtime.update_node_models(&latest).unwrap();
-    let mut graph = runtime.state.graph.clone();
+    let mut graph = runtime.state.mode.compile_view().graph.clone();
     graph.nodes.push(Node {
         isolated_workspace: None,
         id: "added".into(),
@@ -753,7 +753,7 @@ fn node_model_change_updates_waiting_and_blocked_nodes_but_not_active_or_complet
         ..Graph::default()
     };
     let (_temp, _source, mut runtime) = setup(true, graph.clone());
-    let mut config = runtime.state.config.clone().unwrap();
+    let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
     config.max_parallel = 3;
     runtime.edit_draft_graph(graph, config.clone()).unwrap();
     runtime.approve().unwrap();
@@ -776,7 +776,7 @@ fn node_model_change_updates_waiting_and_blocked_nodes_but_not_active_or_complet
     runtime
         .finish(
             &completed.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
         )
         .unwrap();
     assert!(runtime.jobs().unwrap().is_empty());
@@ -934,7 +934,7 @@ fn unstarted_node_models_follow_settings_in_drafts_and_before_dispatch() {
 #[test]
 fn prestart_model_settings_are_retained_when_a_later_failure_is_retried() {
     let (_temp, _source, mut runtime) = setup(true, single());
-    let mut config = replacement(runtime.state.config.as_ref().unwrap());
+    let mut config = replacement(runtime.state.mode.compile_view().config.as_ref().unwrap());
     runtime.update_node_models(&config).unwrap();
     runtime.approve().unwrap();
     let job = runtime.jobs().unwrap().remove(0);
@@ -974,7 +974,7 @@ fn previously_started_waiting_blocked_and_dirty_nodes_keep_historical_overrides(
         runtime
             .finish(
                 &job.execution,
-                Ok((runtime.state.base.clone(), "completed".into())),
+                Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
             )
             .unwrap();
         // These states can also represent rescheduled work, not just a first attempt.
@@ -984,7 +984,7 @@ fn previously_started_waiting_blocked_and_dirty_nodes_keep_historical_overrides(
             .superseded_execution_ids
             .push(job.execution.id.clone());
         runtime
-            .update_node_models(&replacement(runtime.state.config.as_ref().unwrap()))
+            .update_node_models(&replacement(runtime.state.mode.compile_view().config.as_ref().unwrap()))
             .unwrap();
         assert!(
             runtime.state.nodes["task"].model_config.is_none(),
@@ -1013,7 +1013,7 @@ fn current_model_selection_keeps_continue_recovery_after_restart() {
         .finish(&job.execution, Err("Provider failed".into()))
         .unwrap();
     runtime.jobs().unwrap();
-    let config = replacement(runtime.state.config.as_ref().unwrap());
+    let config = replacement(runtime.state.mode.compile_view().config.as_ref().unwrap());
     let settings = config.node_agent_settings();
     runtime.update_node_models(&config).unwrap();
     assert!(runtime.state.can_resume());
@@ -1027,7 +1027,7 @@ fn current_model_selection_keeps_continue_recovery_after_restart() {
 #[test]
 fn ambient_hook_planner_selection_persists_without_a_saved_execution_model() {
     let (_temp, _source, mut runtime) = setup(true, single());
-    let mut config = runtime.state.config.clone().unwrap();
+    let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
     config.model.clear();
     config.role_models.clear();
     runtime.create(single(), config.clone()).unwrap();
@@ -1056,7 +1056,7 @@ fn unrelated_settings_do_not_retarget_failed_node_retries() {
         .unwrap();
     runtime.jobs().unwrap();
     let version = runtime.snapshot_version();
-    let mut config = runtime.state.config.clone().unwrap();
+    let mut config = runtime.state.mode.compile_view().config.clone().unwrap();
     config.role_models.insert(
         "planner".into(),
         crate::model::RoleModelConfig {
@@ -1099,7 +1099,7 @@ fn unrelated_settings_do_not_retarget_failed_node_retries() {
 #[test]
 fn conversation_settings_do_not_leak_into_another_run_or_global_defaults() {
     let (_temp, _source, mut runtime) = setup(true, single());
-    let original = runtime.state.config.clone().unwrap();
+    let original = runtime.state.mode.compile_view().config.clone().unwrap();
     let run_a = runtime.state.run_id.clone();
     let mut changed = replacement(&original);
     changed.role_models.get_mut("nodeAgent").unwrap().model = "conversation/a".into();
@@ -1109,7 +1109,7 @@ fn conversation_settings_do_not_leak_into_another_run_or_global_defaults() {
     runtime.create(single(), original.clone()).unwrap();
     runtime.set_route("graph").unwrap();
     runtime.approve().unwrap();
-    let mut graph = runtime.state.graph.clone();
+    let mut graph = runtime.state.mode.compile_view().graph.clone();
     graph.nodes.push(Node {
         isolated_workspace: None,
         id: "added".into(),
@@ -1147,7 +1147,7 @@ fn conversation_settings_do_not_leak_into_another_run_or_global_defaults() {
             .model,
         "conversation/a"
     );
-    assert_eq!(saved_a.config.as_ref().unwrap().model, original.model);
+    assert_eq!(saved_a.mode.compile_view().config.as_ref().unwrap().model, original.model);
 }
 
 #[test]
@@ -1158,13 +1158,13 @@ fn a_finished_conversation_records_models_for_future_followups() {
     runtime
         .finish(
             &job.execution,
-            Ok((runtime.state.base.clone(), "completed".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "completed".into())),
         )
         .unwrap();
     runtime.jobs().unwrap();
     runtime
         .emit(EventKind::PublicationCompleted {
-            head: runtime.state.base.clone(),
+            head: runtime.state.mode.compile_view().base.clone(),
         })
         .unwrap();
     assert_eq!(
@@ -1172,7 +1172,7 @@ fn a_finished_conversation_records_models_for_future_followups() {
         "test setup reaches the settled phase"
     );
     let node_before = serde_json::to_value(&runtime.state.nodes["task"]).unwrap();
-    let config = replacement(runtime.state.config.as_ref().unwrap());
+    let config = replacement(runtime.state.mode.compile_view().config.as_ref().unwrap());
     runtime.update_node_models(&config).unwrap();
     assert_eq!(
         serde_json::to_value(&runtime.state.nodes["task"]).unwrap(),
@@ -1228,7 +1228,9 @@ fn retired_node_state_and_zero_revisions_are_not_current_evidence() {
     let mut state = Snapshot { run_id: "zero".into(), ..Default::default() };
     for event in [
         EventKind::Started { execution: attempt.clone(), message_sequences: None, fresh_restart: false },
-        EventKind::MergerStarted { execution: attempt },
+        EventKind::MergerStarted { execution: Execution {
+            merger_target: Some(crate::model::MergerTarget::Node("task".into())), ..attempt
+        } },
     ] {
         assert!(store.append(&mut state, event).unwrap_err().contains("revision 0"));
     }
@@ -1374,7 +1376,7 @@ fn header_invalid_credentials_enable_continue_without_a_synthetic_message() {
     );
     runtime.pause(false).unwrap();
     assert_eq!(runtime.state.nodes["task"].status, "waiting");
-    assert!(runtime.state.nodes["task"].continuation);
+    assert!(runtime.state.nodes["task"].turn.continuation());
 }
 
 #[test]
@@ -1405,7 +1407,7 @@ fn provider_transport_failure_enables_continue_without_a_synthetic_message() {
     );
     runtime.pause(false).unwrap();
     assert_eq!(runtime.state.nodes["task"].status, "waiting");
-    assert!(runtime.state.nodes["task"].continuation);
+    assert!(runtime.state.nodes["task"].turn.continuation());
     let resumed = runtime.jobs().unwrap();
     assert_eq!(resumed.len(), 1);
     assert!(resumed[0].is_continuation());

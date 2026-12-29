@@ -78,7 +78,7 @@ impl Event {
 
 fn changed_node(state: &Snapshot, revision: &super::Graph, node: &str) -> bool {
     revision.nodes.iter().find(|item| item.id == node)
-        != state.graph.nodes.iter().find(|item| item.id == node)
+        != state.mode.compile_view().graph.nodes.iter().find(|item| item.id == node)
 }
 
 impl RunDecision<'_> {
@@ -201,7 +201,7 @@ impl Snapshot {
     pub(crate) fn approval_sequence(&self) -> Option<i64> {
         if !self.awaiting_approval() || !self.has_version()
             || self.indexes.review_history.read(&self.events).turn.late_planner
-            || self.planning.as_ref().and_then(|p| p.run_id.as_deref())
+            || self.mode.compile_view().planning.as_ref().and_then(|p| p.run_id.as_deref())
                 .is_some_and(|owner| owner != self.run_id)
         {
             return None;
@@ -257,11 +257,11 @@ impl RecoveryAction<'_> {
             | EventKind::Blocked { node, .. } => self.includes(node),
             EventKind::MergerFinished { execution_id, .. }
             | EventKind::MergerFailed { execution_id, .. } => state
-                .mergers
+                .mode.compile_view().mergers
                 .iter()
                 .rev()
                 .find(|merger| merger.id == *execution_id)
-                .and_then(|merger| merger.node.strip_prefix("merge:"))
+                .and_then(|merger| merger.merger_node())
                 .is_some_and(|node| self.includes(node)),
             _ => false,
         }

@@ -8,17 +8,10 @@ export type GraphAction = Extract<ControlAction, 'approve' | 'pause' | 'resume' 
 export type WorkbenchAction = GraphAction | Extract<ControlAction, 'resume_node'>;
 type Fields = Omit<ControlRequest, 'action'>;
 
-/** Capture both coordinates from the clicked view. A pause and resume
- * can replace the scheduling intent without appending any execution. */
+/** The observed Run owns the address. Never reconstruct it from a
+ * transcript, which can still contain a draining, retired attempt. */
 export function directStopTarget(state: Snapshot) {
-  const decision = runCapabilities(state);
-  if (!decision || state.planType !== "serial") return;
-  const latest = state.executions.at(-1);
-  if (latest?.status === "running") {
-    if (!latest.id || latest.node !== "task" || latest.completedAt != null) return;
-    return { executionId: latest.id };
-  }
-  return { directStartIndex: state.executions.length, directStartSequence: decision.version };
+  if (state.planType === "serial" && runCapabilities(state)) return state.workbench?.directStop;
 }
 
 // Slot zero before the first Started is specific to a confirmed Direct

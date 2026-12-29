@@ -631,8 +631,11 @@ fn bootstrap_recovers_legacy_model_defaults_without_rewriting_history() {
         "repository": temp.path(), "model": "legacy-model", "autoApprove": false
     })).unwrap();
     service.runtime.lock().unwrap().replace_state(Snapshot {
+        mode: crate::model::CompileState {
+            config: Some(legacy.clone()),
+            ..Default::default()
+        }.into(),
         run_id: "legacy".into(),
-        config: Some(legacy.clone()),
         ..Default::default()
     }).unwrap();
     let payload = serde_json::to_string(&legacy).unwrap();
@@ -905,6 +908,7 @@ fn sse_event_stream_coalesces_outputs_and_suppresses_mid_stream_snapshot_storms(
             message_sequences: None,
             fresh_restart: false,
             execution: Execution {
+                merger_target: None,
                 id: "exec-1".into(),
                 node: "node-1".into(),
                 revision: 1,
@@ -1047,6 +1051,7 @@ fn a_usage_bearing_output_chunk_refreshes_snapshot_watchers() {
             message_sequences: None,
             fresh_restart: false,
             execution: Execution {
+                merger_target: None,
                 id: "exec-usage".into(),
                 node: "node-1".into(),
                 revision: 1,

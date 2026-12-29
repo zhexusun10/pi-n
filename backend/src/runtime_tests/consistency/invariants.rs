@@ -95,12 +95,12 @@ pub(super) fn check(rt: &Runtime, receipts: &BTreeSet<Uuid>, first_cut: usize) {
     // A revision can refund a repair before dispatch. The event ledger
     // remains cumulative: a refund never licenses a second charge.
     let limit = state
-        .config
+        .mode.compile_view().config
         .as_ref()
         .unwrap()
         .max_feedback
         .min(MAX_FEEDBACK);
-    for (edge, count) in &state.feedback.counts {
+    for (edge, count) in &state.mode.compile_view().feedback.counts {
         assert!(*count <= limit, "budget exceeded on {edge}");
         assert!(
             *count <= applied[edge],
@@ -110,12 +110,12 @@ pub(super) fn check(rt: &Runtime, receipts: &BTreeSet<Uuid>, first_cut: usize) {
     assert_eq!(
         queued.keys().copied().collect::<BTreeSet<_>>(),
         state
-            .feedback.pending
+            .mode.compile_view().feedback.pending
             .iter()
             .map(|f| &f.execution_id)
             .collect()
     );
-    for e in state.executions.iter().chain(&state.mergers) {
+    for e in state.executions.iter().chain(&state.mode.compile_view().mergers) {
         assert_eq!(
             e.status,
             terminals.remove(&e.id).unwrap_or("running"),

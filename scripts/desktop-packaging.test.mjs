@@ -509,7 +509,7 @@ test('desktop staging rejects Windows resources missing the ACP launcher or lazy
   assert.throws(verify, /pi-n-acp\.exe/);
   writeFileSync(launcher, 'acp');
   assert.equal(verify().target, target.id);
-  for (const name of ['@a2a-js/sdk', 'jose', '@agentclientprotocol/sdk', 'zod']) {
+  for (const name of ['@a2a-js/sdk', 'jose', '@agentclientprotocol/sdk', 'zod', 'ws']) {
     const path = join(runtime, 'node_modules', name, 'package.json');
     const manifest = readFileSync(path);
     rmSync(path);

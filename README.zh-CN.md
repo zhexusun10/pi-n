@@ -89,7 +89,7 @@
 - **[Bash 和 Code Mode 异步执行](#code-mode)** — Pi<sup>n</sup> 让 Bash 命令和 Code Mode 脚本都能在后台运行，模型可以同时异步处理新指令。完成每个任务的速度显著提升。
 - **[专为 OpenAI 模型打磨的 Code Mode](#code-mode)** — Pi<sup>n</sup> 用 Freeform Text 替代官方默认的 Lark 语法，省去对 Code Mode 而言多余的语法声明，将工具声明从 230 tokens 精简到 139 tokens。
 - **原生桌面端，开箱即用** — macOS / Windows 安装包内置 Rust 后端、Pi 和私有 Node.js `22.19.0`，并按需提供便携 Git。当前源码锁定 Pi `1.12.0`，已发布的安装包仍使用各自发布时的 Pi 版本。沿用 Pi 的 OAuth / API Key、`models.json`、MCP、Skills 与外部扩展。Linux 提供免编译浏览器发布包。
-- **[ACP](docs/t3-code.zh-CN.md) 和 [A2A](docs/a2a.zh-CN.md) 接入** — 通过 ACP v1 或 v2 预览版，你可以在 T3 Code 中远程使用 **Direct** 和 **Compile**，无需保持 Piⁿ 工作台打开。通过 A2A 1.0，Piⁿ 既能将任务交给其他 Agent，也能启动带身份验证的服务，接收其他 Agent 发来的任务。
+- **[Radius](#radius在手机上继续电脑里的对话)、[ACP](docs/t3-code.zh-CN.md) 和 [A2A](docs/a2a.zh-CN.md) 集成** — **远程使用首选 Radius**：用手机浏览器打开电脑上的 Piⁿ 工作台，查看进度，在原来的 Direct 或 Compile 对话中追问。如果你习惯使用 T3 Code，可以通过 ACP 接入，无需打开 Piⁿ 工作台。通过 A2A，Piⁿ 可以和其他 Agent 互相委派任务。
 - **阅读时极度克制，审查时纤毫毕现** — 一键在“完整思维链 + 工具卡片 + 语法高亮内联 Diff”与“单行简约摘要”之间切换，配合停靠式原生终端、可翻阅图表堆叠与执行中随时打断引导。
 - **按需无摩擦扩展至 `n` 个 Pi（`Compile` 模式）** — 当任务能拆分为数据库、API、前端、Worker 与测试等独立工作流时，将其编译为 **确定性（Deterministic）Rust 执行图**——**No more lost in translation**，**No Supervisor in the Execution Loop**。
 - **[Ambient Hook（实验性）](#ambient-hook-experimental)** — 让 Pi 这个 Coding Agent 也能像 **Ambient Agent** 一样工作：**在后台监听，由事件驱动。** 通过监听脚本接入你日常使用的工具，Pi 就能根据发生的变化，判断该做什么、值不值得打扰你。
@@ -365,6 +365,23 @@ Ambient Hook 让 Pi 这个 Coding Agent 也能像 **Ambient Agent** 一样工作
 > `/ambient hook` 每 5 分钟用 gh 检查一次这个仓库。每当有人邀请我审查新的 PR，就新开一个对话，列出最值得我看的改动和还缺的测试。不要在 GitHub 上发表评论。
 
 Hook 卡片支持查看最近活动、修改规则、暂停与恢复。一次性 Hook 还可以在条件满足后自动结束，例如只追踪某次 CI 构建，失败时把日志送回原对话，通过则静默退出。[查看 Ambient Hook 使用指南 →](docs/user-guide.md#ambient-hooks)
+
+---
+
+## Radius：在手机上继续电脑里的对话
+
+在电脑上发起 **Direct** 或 **Compile** 任务，离开书桌后，用手机打开同一条对话，查看执行结果、继续追问。任务仍在电脑上运行，两端都能看到新消息。
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme-radius-zh-dark.webp">
+    <img src="assets/readme-radius-zh.webp" width="680" alt="Radius 手机界面模拟图：从工作区选择 OAuth 对话，查看测试结果并继续追问。">
+  </picture>
+</p>
+
+在电脑的 **设置 → 集成** 中登录 Radius，开启 **Radius 远程访问**。用手机打开生成的链接，登录同一账号即可。链接可以收藏，无需另装 Pi Roam。远程使用时，请保持电脑唤醒、Piⁿ 运行。
+
+远程访问默认关闭。开启后，Piⁿ 每次启动都会自动重连，直到你手动关闭。**当前登录的 Radius 账号可以修改电脑上的文件并执行命令。** [查看设置与权限说明 →](docs/user-guide.md#radius-remote-access)
 
 ---
 

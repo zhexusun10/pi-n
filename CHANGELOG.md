@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Settings → Integrations offers Radius remote access using the existing Pi OAuth login. Radius lists each device as `Piⁿ - <hostname>`. Remote access defaults off, remembers opt-in and per-account links, and reconnects after restart, network loss or sign-in. Signing out suspends access without resetting the switch. No Pi Roam installation or separate Agent session is required.
+- Workbenches on the same backend discover each other’s conversations and projects without reloading. On phones, the sidebar button shares the Radius toolbar beside the host switcher, and composer controls stay together. Opening Radius sign-in no longer scrolls the Settings header off screen.
 - Compile state-machine tests interleave worker callbacks, user controls, retries and restarts, checking live state against full and checkpoint replay after every step.
 - Run storage and checkpoints retain version 1 during development. The schema fingerprint distinguishes incompatible layouts within V1.
 - Direct starts through `start_direct`. The first message, ordered images, workspace selection and receipt commit together before a worker starts. Compile retains manual and automatic approval, including single-node graphs.
@@ -37,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Simplified the Fast scope selector and Web Search settings. Both dialogs fade and scale on open and close unless reduced motion is enabled. Web Search now shows service availability and distinguishes public access from API keys.
 - The full browser suites now run in the separate Browser Audit workflow every Tuesday or on demand. Pushes and pull requests still run the focused browser checks.
 - In light mode, the Windows Mica titlebar brightens slightly toward the white workspace while keeping the wallpaper tint visible. The Windows gallery shows the updated titlebar in both languages.
 - Both built-in Planner prompts now clarify that nodes cannot communicate with the Planner during execution.
@@ -133,6 +136,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- If the backend confirms a Direct Stop or edit but the reply lacks a usable snapshot, the workbench reads the same Run without repeating the command. It can now return unread messages to the draft after Stop and resume the original pause after an edit.
+- Fixed a Windows Node.js shutdown crash in ACP and A2A Direct workers after a successful tool call.
+- A2A can stream a full 1 MiB text answer without disconnecting on JSON framing. The client rejects non-text replies, invalid task states and subscription snapshots that contradict the stream's context or terminal state.
+- ACP Direct keeps background Bash and Code Mode calls open until their actual results arrive, including on replay. Cancelling a turn stops detached work, and missing result delivery or storage is reported as an error.
+- Returning to a Run while a send is pending no longer offers the same draft twice if Stop or recall returns it before the send reply.
+- A paused Direct conversation resumes after a lost follow-up response when the Run confirms the new turn. Queued or replaced messages stay paused.
+- Direct edits identify a dispatched message by its Pi turn receipt, so an identical Steer or another image-only message no longer prevents editing the opening.
+- Direct follow-ups and edits reject invalid image attachments before changing the conversation or interrupting a worker.
+- Editing an opening to images only clears the old sidebar caption. Untitled Direct conversations no longer appear as Graph in the sidebar or search.
+- Resending recalled images with new files now preserves the preview order. Image-only recalls respect the same 24 MiB base64 budget as other turns.
 - Desktop verification uses the selected binary's Cargo dependency list to find embedded assets, and distinguishes the NSIS uninstaller from the Windows app payload.
 - The 3.0 upgrade notice and Settings can retry a failed download independently of other dialogs.
 - If a queue recall cannot be confirmed, Piⁿ quietly refreshes the conversation without changing the draft or clearing the queue again.

@@ -130,6 +130,36 @@ export function launchId(message: JobIdentity & { isError?: boolean; details?: u
   if ((message.toolName === 'codemode' || message.toolName === 'bash') && details.backgroundStatus === 'launched') return details.jobId;
 }
 
+// Recovery and ACP replay must agree on the first matching result, even
+// when a fast job writes its terminal record before Pi writes the receipt.
+type Branch = ReturnType<ExtensionContext['sessionManager']['getBranch']>;
+export function recordedJobs(entries: Branch) {
+  const jobs = new Map<string, {
+    receipt: Extract<Message, { role: 'toolResult' }>;
+    terminal?: ReturnType<typeof jobTerminal>;
+    endIndex?: number;
+  }>();
+  for (const entry of entries) {
+    if (entry.type !== 'message' || entry.message.role !== 'toolResult') continue;
+    const id = launchId(entry.message);
+    if (id && !jobs.has(id)) jobs.set(id, { receipt: entry.message });
+  }
+  if (!jobs.size) return jobs;
+  for (const [index, entry] of entries.entries()) {
+    if (entry.type !== 'custom' || (entry.customType !== SESSION.stop && entry.customType !== SESSION.terminal)) continue;
+    const data = entry.data as { jobId?: string; piNJobResult?: unknown } | undefined;
+    if (!data?.jobId) continue;
+    const job = jobs.get(data.jobId);
+    const terminal = jobTerminal(data.piNJobResult);
+    if (!job || job.terminal || !terminal || terminal.toolCallId !== job.receipt.toolCallId ||
+        terminal.jobId !== data.jobId || terminal.toolName !== job.receipt.toolName ||
+        (entry.customType === SESSION.stop) !== (terminal.status === 'stopped')) continue;
+    job.terminal = terminal;
+    job.endIndex = index;
+  }
+  return jobs;
+}
+
 // A new RPC owner cannot deliver the previous owner's jobs. Snapshot Pi's
 // retained branch once, before this session can launch any new jobs.
 export function undeliveredJobs(manager: ExtensionContext['sessionManager']) {
@@ -137,38 +167,24 @@ export function undeliveredJobs(manager: ExtensionContext['sessionManager']) {
     timestamp: number; stopped?: string; result?: { isError: boolean; text: string };
   }>();
   const entries = manager?.buildContextEntries?.() ?? [];
-  for (const entry of entries) {
-    if (entry.type !== 'message' || entry.message.role !== 'toolResult') continue;
-    const id = launchId(entry.message);
-    if (!id || jobs.has(id)) continue;
-    const { toolName, toolCallId, timestamp } = entry.message;
-    jobs.set(id, { toolName, toolCallId, timestamp });
+  for (const [id, { receipt, terminal }] of recordedJobs(entries)) {
+    const { toolName, toolCallId, timestamp } = receipt;
+    const job = { toolName, toolCallId, timestamp };
+    if (terminal?.status === 'stopped') jobs.set(id, { ...job, stopped: terminal.text || abortText(toolName, true) });
+    else if (terminal) jobs.set(id, { ...job, result: { isError: terminal.isError, text: terminal.text } });
+    else jobs.set(id, job);
   }
-  // A terminal entry can precede its receipt. The separate notification
-  // only acknowledges delivery; its text or metadata never decides an outcome.
-  const delivered = new Set<string>();
+  // The separate notification only acknowledges delivery; its text or
+  // metadata never decides an outcome.
   for (const entry of entries) {
     if (!jobs.size) break;
-    if (entry.type === 'custom_message' && entry.display === false) {
-      const ack = entry.details as { jobId?: string; toolCallId?: string } | undefined;
-      if (!ack?.jobId) continue;
-      const job = jobs.get(ack.jobId);
-      if (job && job.toolCallId === ack.toolCallId && entry.customType === `${job.toolName}-background-result`) {
-        delivered.add(ack.jobId);
-      }
-      continue;
+    if (entry.type !== 'custom_message' || entry.display !== false) continue;
+    const ack = entry.details as { jobId?: string; toolCallId?: string } | undefined;
+    if (!ack?.jobId) continue;
+    const job = jobs.get(ack.jobId);
+    if (job?.result && job.toolCallId === ack.toolCallId && entry.customType === `${job.toolName}-background-result`) {
+      jobs.delete(ack.jobId);
     }
-    if (entry.type !== 'custom' || (entry.customType !== SESSION.stop && entry.customType !== SESSION.terminal)) continue;
-    const data = entry.data as { jobId?: string; piNJobResult?: ReturnType<typeof jobResult>['frame'] } | undefined;
-    if (!data?.jobId) continue;
-    const job = jobs.get(data.jobId);
-    const terminal = jobTerminal(data.piNJobResult);
-    if (!job || job.stopped || job.result || !terminal || terminal.toolCallId !== job.toolCallId ||
-        terminal.jobId !== data.jobId || terminal.toolName !== job.toolName ||
-        (entry.customType === SESSION.stop) !== (terminal.status === 'stopped')) continue;
-    if (terminal.status === 'stopped') job.stopped = terminal.text || abortText(job.toolName, true);
-    else job.result = { isError: terminal.isError, text: terminal.text };
   }
-  for (const id of delivered) if (jobs.get(id)?.result) jobs.delete(id);
   return jobs;
 }

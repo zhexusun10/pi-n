@@ -106,6 +106,7 @@ export interface Results {
   OperationStatus: Wire.OperationStatus;
   Bootstrap: Wire.Bootstrap;
   SettingsResult: Wire.SettingsResult;
+  ConversationCatalog: Wire.ConversationSummary[];
   ConversationRevisions: (number | null)[];
   ConversationSearch: Wire.ConversationSearchResponse;
   Snapshot: Wire.Snapshot;
@@ -130,6 +131,7 @@ export interface Results {
   WithdrawalRecovery: QueueReply;
   SentQueue: QueueReply;
   PendingOrStoppedQueue: { pending: true } | (QueueReply & { pending: false; executionId: string });
+  RadiusSettings: import("./radiusSettings").RadiusView;
   A2aSettings: A2aView;
   AcpSettings: AcpView;
   T3SetupResult: T3SetupResult;

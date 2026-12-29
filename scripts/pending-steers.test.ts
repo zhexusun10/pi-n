@@ -749,6 +749,57 @@ test("stopped recovery shares manual recall projection and appends each duplicat
   assert.equal(drafts.recall(key).revision, 1);
 });
 
+test("a late send receipt retires only its own draft before appended queue recoveries", async () => {
+  const drafts = new ComposerDrafts();
+  const key = ComposerDrafts.viewKey();
+  const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
+  for (const text of ["same", ""]) {
+    drafts.set(key, text);
+    drafts.setImages(key, [image]);
+    const ack = Promise.withResolvers<boolean>();
+    const sending = drafts.captureSubmission(key).dispatch(() => ack.promise);
+    assert.equal(drafts.get(key), undefined);
+    assert.deepEqual(drafts.recall(key).images, []);
+    await drafts.queueAction(key, executionOwner, async () => [{ text, images: [image] }]);
+    await drafts.recoverStopped(key, { ...executionOwner, executionId: "stop-" + text },
+      async () => [{ text: "later", images: [image] }], rows => rows);
+    ack.resolve(true);
+    assert.equal(await sending, true);
+    assert.equal(drafts.get(key), text ? "same\n\nlater" : "later");
+    assert.deepEqual(drafts.recall(key).images, [image, image]);
+  }
+});
+
+test("Run submission rejects stale preparation and keeps attachment ownership through rollback", async t => {
+  const drafts = new ComposerDrafts();
+  const key = ComposerDrafts.viewKey();
+  const revoke = t.mock.method(URL, "revokeObjectURL", () => {});
+  const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
+  const file = { file: new File(["example"], "note.txt"), attachmentId: "one",
+    imagePreview: "blob:one", previewIsObjectUrl: true };
+  drafts.set(key, "  original  ");
+  drafts.addAttachments(key, [file]);
+  const stale = drafts.captureSubmission(key);
+  await drafts.queueAction(key, executionOwner, async () => [{ text: "", images: [image] }]);
+  assert.equal(await stale.dispatch(async () => assert.fail("changed during preparation")), false);
+  const prepared = drafts.captureSubmission(key);
+  drafts.updateAttachment(key, "one", { uploadedPath: "/prepared" });
+  await assert.rejects(prepared.dispatch(async () => {
+    assert.equal(drafts.attachment(key), null);
+    await drafts.queueAction(key, executionOwner, async () => [{ text: "returned", images: [image] }]);
+    throw new Error("refused");
+  }), /refused/);
+  assert.equal(drafts.get(key), "  original  \n\nreturned");
+  assert.deepEqual(drafts.recall(key).images, [image, image]);
+  assert.equal(drafts.attachment(key)?.uploadedPath, "/prepared");
+  assert.equal(revoke.mock.calls.length, 0);
+  const retry = drafts.captureSubmission(key).dispatch(async () => false);
+  drafts.addAttachments(key, [{ ...file, attachmentId: "two", imagePreview: "blob:two" }]);
+  assert.equal(await retry, false);
+  assert.equal(drafts.attachment(key)?.attachmentId, "two");
+  assert.deepEqual(revoke.mock.calls.map(call => call.arguments[0]), ["blob:one"]);
+});
+
 test("Stop ownership is checked at draft installation, not when the request resolves", async () => {
   const drafts = new ComposerDrafts();
   drafts.set("view", "new typing");

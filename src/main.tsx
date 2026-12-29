@@ -1,5 +1,6 @@
 import ReactDOM from "react-dom/client";
 import App from "./App";
+import { installRadiusShell } from "./services/radiusShell";
 import { locale } from "./i18n";
 import { applyAccentColor, currentAccentColor, currentCustomAccentHex, currentCustomAccentSecondaryHex } from "./services/displayPreferences";
 import { installDesktopExternalLinkHandler } from "./services/externalLink";
@@ -21,6 +22,7 @@ import "./components/modals/search-modal.css";
 import "./components/ambient-hook/ambient-hook.css";
 import "./components/ambient-hook/ambient-hook-manager.css";
 
+installRadiusShell();
 document.documentElement.lang = locale;
 applyAccentColor(currentAccentColor(), currentCustomAccentHex(), currentCustomAccentSecondaryHex());
 installDesktopExternalLinkHandler();

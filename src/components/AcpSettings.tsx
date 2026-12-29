@@ -4,6 +4,7 @@ import { SettingsRefreshButton } from './ui/SettingsRefreshButton';
 import { localizeError, t } from '../i18n';
 import { acpSettings, addToT3, type T3SetupResult } from '../services/acpSettings';
 import { A2aSettings } from './A2aSettings';
+import { RadiusSettings, type RadiusLogin } from './RadiusSettings';
 import { useIntegrationSettings } from '../hooks/useIntegrationSettings';
 import { copyTextToClipboard } from '../services/externalLink';
 import { SettingsSelect } from './ui/SettingsSelect';
@@ -45,7 +46,7 @@ function T3Setup({ disabled }: { disabled: boolean }) {
   </div>;
 }
 
-export function AcpIntegrationSettings({ disabled }: { disabled: boolean }) {
+export function AcpIntegrationSettings({ disabled, radius }: { disabled: boolean; radius: RadiusLogin }) {
   const section = useRef<HTMLElement>(null);
   const [visible, setVisible] = useState(false);
   const { view, saving, reading, error, setActionError, change, reload } = useIntegrationSettings(visible, acpSettings);
@@ -143,5 +144,6 @@ export function AcpIntegrationSettings({ disabled }: { disabled: boolean }) {
     </>}</SettingsReveal>
     {error && <p role="alert" className="settings-language-error">{localizeError(error)}</p>}
     <A2aSettings disabled={disabled} visible={visible} />
+    <RadiusSettings disabled={disabled} visible={visible} login={radius} />
   </section>;
 }

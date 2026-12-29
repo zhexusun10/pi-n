@@ -936,9 +936,39 @@
 }
 
 @media (max-width: 520px) {
-  .prompt-box-right-actions {
-    flex: 1 1 200px;
-    flex-wrap: wrap;
+  /* Never wrap Send away from the attachment and mode controls. The
+     model name can shrink, with the full selection available in its menu. */
+  .prompt-box-actions-row {
+    flex-wrap: nowrap;
+    column-gap: 4px;
+  }
+
+  .prompt-box-container .prompt-box-right-actions {
+    --action-gap: 4px;
+    flex-wrap: nowrap;
+  }
+
+  .prompt-box-container .prompt-box-model-picker {
+    --model-inset: 3px;
+  }
+
+  .prompt-box-container.landing .prompt-box-model-trigger-level {
+    display: none;
+  }
+
+  .prompt-box-mode-btn,
+  .landing-mode-measure > span {
+    padding-inline: 3px;
+  }
+
+  .prompt-box-container.landing {
+    padding-inline: 10px;
+  }
+
+  @media (pointer: coarse) {
+    .prompt-box-container .prompt-box-textarea {
+      font-size: max(16px, var(--conversation-font-size));
+    }
   }
 }
 

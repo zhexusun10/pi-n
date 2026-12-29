@@ -49,7 +49,7 @@ export function continuationMessage(role: 'node' | 'planner') {
 type Terminal = {
   type?: unknown; toolCallId?: unknown; jobId?: unknown; toolName?: unknown; isError?: unknown;
   result?: { content?: unknown; details?: {
-    backgroundStatus?: unknown; bashStatus?: unknown; calls?: unknown; truncation?: { truncated?: unknown };
+    backgroundStatus?: unknown; bashStatus?: unknown; exitCode?: unknown; calls?: unknown; truncation?: { truncated?: unknown };
   } };
 };
 
@@ -73,5 +73,6 @@ export function jobTerminal(value: unknown) {
   return {
     toolCallId: frame.toolCallId, jobId: frame.jobId, toolName: frame.toolName,
     status: match[0], isError: frame.isError, text: content[0].text as string,
+    exitCode: frame.toolName === 'bash' && typeof details.exitCode === 'number' ? details.exitCode : undefined,
   };
 }

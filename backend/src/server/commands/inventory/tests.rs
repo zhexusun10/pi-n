@@ -141,7 +141,7 @@ fn inherited_operations_share_the_policy_but_the_default_is_not_callable() {
         ("extension_command", 6, "poll"),
         ("workbench_session", 5, "select"),
         ("pi_extensions", 6, "configure_web_search"),
-        ("provider_auth", 15, "configure_acp"),
+        ("provider_auth", 17, "configure_acp"),
         ("sync_workspace_branch", 2, "pull"),
     ] {
         let cmd = lookup(name).unwrap();
@@ -157,6 +157,9 @@ fn inherited_operations_share_the_policy_but_the_default_is_not_callable() {
     }
     assert_eq!(row(&inventory, "composer_command", "poll")["retry"], "Read");
     assert_eq!(row(&inventory, "provider_auth", "poll")["retry"], "Read");
+    assert_eq!(row(&inventory, "provider_auth", "radius_settings")["retry"], "Read");
+    assert_eq!(row(&inventory, "provider_auth", "configure_radius")["policy"],
+        row(&inventory, "provider_auth", "")["policy"]);
     assert_eq!(row(&inventory, "extension_command", "poll")["retry"], "StatusOnly");
     assert_eq!(row(&inventory, "extension_command", "pending_opening")["retry"], "Read");
 }

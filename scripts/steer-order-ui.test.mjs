@@ -394,7 +394,7 @@ for (const mode of ["serial", "graph"]) {
     } finally { await context.close(); }
   });
 
-  test(`${mode}: in-flight recall survives view changes and image-only resend`, { timeout: 30_000 }, async () => {
+  for (const mixed of [false, true]) test(`${mode}: in-flight recall survives view changes and image-only resend (new file: ${mixed})`, { timeout: 30_000 }, async () => {
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, reducedMotion: "reduce" });
     await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
     const image = { type: "image", mimeType: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", name: "image.png" };
@@ -428,17 +428,27 @@ for (const mode of ["serial", "graph"]) {
       await expect(page.locator(".prompt-box-preview-img")).toHaveCount(1);
       await input.fill("");
       await expect(page.locator(".prompt-box-preview-img")).toHaveCount(1);
+      const added = { type: "image", name: "new.gif", mimeType: "image/gif", data: "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" };
+      if (mixed) await page.locator('input[type="file"]').first().setInputFiles({
+        name: added.name, mimeType: added.mimeType, buffer: Buffer.from(added.data, "base64"),
+      });
+      const images = mixed ? [added, image] : [image];
+      const previews = page.locator(".prompt-box-preview-img");
+      await expect(previews).toHaveCount(images.length);
+      const order = await previews.evaluateAll(items => items.map(img => img.alt));
+      assert.deepEqual(order, images.map(item => item.name));
       await input.press("Alt+s");
       await expect.poll(() => page.evaluate(() => window.steerAudit.submissions.length)).toBe(1);
       assert.deepEqual(await page.evaluate(() => window.steerAudit.submissions[0]), {
-        text: "", images: [image], mode: "steer", interrupt: true,
+        text: "", images, mode: "steer", interrupt: true,
       });
       await expect(page.locator(".prompt-box-preview-img")).toHaveCount(0);
       const thumbnail = page.locator("img.chat-user-img");
-      await expect(thumbnail).toHaveCount(1);
+      await expect(thumbnail).toHaveCount(images.length);
       await page.evaluate(() => window.steerAudit.consume("", window.steerAudit.snapshot().events.at(-1).request_id));
       await page.getByText("OUTPUT AFTER STEER", { exact: true }).waitFor();
-      await expect(thumbnail).toHaveCount(1);
+      await expect(thumbnail).toHaveCount(images.length);
+      assert.deepEqual(await thumbnail.evaluateAll(items => items.map(img => img.alt)), order);
       await expect(page.locator(".chat-message-row.user", { has: thumbnail }).locator(".chat-bubble-user")).toHaveCount(0);
       assert.equal(requests, 1);
       assert.deepEqual(errors, []);

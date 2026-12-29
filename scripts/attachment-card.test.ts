@@ -12,7 +12,8 @@ import {
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { EditableUserBubble } from "../src/components/views/ChatBubbles.tsx";
-import { prepareSubmission } from "../src/components/ui/prompt-input/prepareSubmission.ts";
+import { prepareImages, prepareSubmission } from "../src/components/ui/prompt-input/prepareSubmission.ts";
+import { MAX_TOTAL_INLINE_IMAGE_BASE64_BYTES } from "../src/components/ui/prompt-input/shared.tsx";
 import { attachmentTarget } from "../src/features/conversation/domain/composerTarget.ts";
 
 test("attachment upload and deletion keep same-named task and Merger destinations distinct", async () => {
@@ -51,6 +52,13 @@ test("attachment preparation fences late receipts and quotes external mentions",
   current = false;
   assert.equal(await late, undefined);
   assert.deepEqual(receipts, ["draft"]);
+});
+
+test("recalled images share the turn budget even when there are no new files to encode", async () => {
+  const image = { type: "image" as const, mimeType: "image/png", data: "A".repeat(MAX_TOTAL_INLINE_IMAGE_BASE64_BYTES / 2) };
+  const batch = [{ image }, { image }];
+  assert.equal((await prepareImages(batch, "run", () => true))?.length, 2);
+  await assert.rejects(prepareImages([...batch, { image: { ...image, data: "AAAA" } }], "run", () => true));
 });
 
 test("formatFileSize formats attachment and storage sizes", () => {

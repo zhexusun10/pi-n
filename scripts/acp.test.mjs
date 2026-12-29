@@ -439,6 +439,11 @@ test('ACP Direct settlement requires a final Pi answer or an explicit local rece
   assert.equal(await run([assistant('aborted')]), 'cancelled');
   assert.equal(await run([assistant('length')]), 'max_tokens');
   assert.equal(await run([assistant('deferred')]), 'incomplete');
+  for (const flag of ['storageFailed', 'failed']) {
+    const jobs = { type: 'pi_n_bash_jobs', pending: 0 };
+    assert.equal(await run([assistant('stop'), { ...jobs, waking: true, [flag]: true },
+      { type: 'agent_start' }, assistant('stop'), jobs]), 'incomplete');
+  }
 });
 
 for (const version of [1, 2]) test(`ACP v${version} Direct separates tool failure from a later answer`, { timeout: 30000 }, async t => {
@@ -483,6 +488,8 @@ test('ACP Direct holds the turn open until a background Bash job finishes', { ti
   await t.waitFor(() => assert.ok(f.requests.length >= 2), { timeout: 20000 });
   await new Promise(resolve => setTimeout(resolve, 1200));
   assert.equal(settled, false, 'the turn must not finish while the background job is pending');
+  const calls = () => api.updates.filter(u => u.toolCallId === 'bg-job');
+  assert.deepEqual(calls().map(u => u.status), ['pending', 'in_progress']);
   assert.ok(!api.updates.some(u => u.sessionUpdate === 'state_update' && u.state === 'idle'));
   // Release the job; its result wakes exactly one follow-up turn, then settles.
   writeFileSync(join(f.project, 'bg-finish'), '');
@@ -490,6 +497,80 @@ test('ACP Direct holds the turn open until a background Bash job finishes', { ti
   assert.equal(result.stopReason, 'end_turn');
   assert.equal(f.requests.length, 3, 'the job result wakes exactly one follow-up turn');
   assert.match(reply(api), /Piⁿ:resumed/);
+  assert.deepEqual(calls().map(u => u.status), ['pending', 'in_progress', 'completed']);
+  const terminal = calls().at(-1);
+  assert.match(terminal.content[0].content.text, /bg-result-done/);
+  assert.equal(terminal.rawOutput.exitCode, 0);
+  api.updates.length = 0;
+  await api.call('session/load', { cwd: f.project, mcpServers: [], sessionId });
+  assert.deepEqual(calls().map(u => u.status), ['in_progress', 'completed']);
+  assert.deepEqual(calls().at(-1), terminal);
+  assert.equal(f.requests.length, 3);
+});
+
+test('ACP v2 cancels detached work after the foreground answer and never wakes the next turn', { timeout: 40000 }, async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  writeFileSync(join(f.agent, 'extensions.json'), JSON.stringify({ codeMode: 'off', overrides: { 'npm:pi-simple-timeout': true } }));
+  const api = await connect(f, 2);
+  f.allow = true;
+  const { sessionId } = await api.call('session/new', { cwd: f.project });
+  const receipt = await ask(api, sessionId, 'background-proof');
+  await t.waitFor(() => assert.match(reply(api), /Piⁿ:waiting/), { timeout: 15000 });
+  const statuses = () => api.updates.filter(u => u.toolCallId === 'bg-job').map(u => u.status);
+  await api.cancel(sessionId);
+  await waitForTurn(t, api, receipt, 'cancelled');
+  assert.deepEqual(statuses(), ['pending', 'in_progress', 'cancelled']);
+  assert.equal(f.requests.length, 2);
+  await api.call('session/close', { sessionId });
+  api.updates.length = 0;
+  await api.call('session/resume', { cwd: f.project, sessionId, replayFrom: { type: 'start' } });
+  assert.deepEqual(statuses(), ['in_progress', 'cancelled']);
+  assert.doesNotMatch(JSON.stringify(api.updates), /Started background bash job/);
+  await waitForTurn(t, api, await ask(api, sessionId, 'continue'));
+  assert.equal(f.requests.length, 3);
+});
+
+test('ACP matches fast background results once, even before the launch receipt', async () => {
+  const { Turn } = await import('../engine/acp/content.mjs');
+  const turn = new Turn();
+  const call = { toolName: 'codemode', toolCallId: 'script' };
+  const launch = { ...call, type: 'pi_n_bash_jobs', jobId: 'job', pending: 1 };
+  const end = { ...call, type: 'pi_n_bash_result', jobId: 'job', isError: true, result: {
+    content: [{ type: 'text', text: 'script failed' }],
+    details: { calls: [], backgroundStatus: 'failed', truncation: { truncated: false } },
+  } };
+  const updates = [
+    { ...call, type: 'tool_execution_start' }, launch,
+    { ...end, jobId: 'other' }, { ...end, isError: false }, end, end,
+    { ...call, type: 'tool_execution_end', isError: false, result: { details: { jobId: 'job', backgroundStatus: 'launched' } } },
+    { type: 'turn_end' },
+  ].flatMap(event => [...turn.updates('.', event)]);
+  assert.deepEqual(updates.map(u => u.status), ['in_progress', 'failed']);
+  assert.equal(updates[1].content[0].content.text, 'script failed');
+});
+
+test('ACP replays background outcomes in branch order with the original display alias', async () => {
+  const { replay } = await import('../engine/acp/content.mjs');
+  const call = { toolName: 'bash', toolCallId: 'raw' };
+  const start = alias => ({ type: 'message', message: { role: 'assistant', piNToolIds: [['raw', alias]],
+    content: [{ type: 'toolCall', id: 'raw', name: 'bash', arguments: {} }] } });
+  const launch = jobId => ({ type: 'message', message: { role: 'toolResult', ...call, isError: false,
+    details: { jobId, backgroundStatus: 'launched' } } });
+  const result = (jobId, text, toolCallId = 'raw') => ({ type: 'custom', customType: 'pi-n:background-result',
+    data: { jobId, piNJobResult: { type: 'pi_n_bash_result', ...call, jobId, toolCallId, isError: false, result: {
+      content: [{ type: 'text', text }],
+      details: { backgroundStatus: 'completed', bashStatus: 'completed', exitCode: 0, truncation: { truncated: false } },
+    } } } });
+  const updates = [...replay('.', [
+    start('a'), launch('slow'), result('slow', 'wrong', 'other'),
+    start('b'), result('fast', 'first'), launch('fast'), result('slow', 'second'), result('fast', 'duplicate'),
+    start('c'), launch('lost'),
+  ])];
+  assert.deepEqual(updates.map(u => [u.toolCallId, u.status, u.content?.[0]?.content.text]), [
+    ['a', 'in_progress', undefined], ['b', 'in_progress', undefined], ['b', 'completed', 'first'],
+    ['a', 'completed', 'second'], ['c', 'in_progress', undefined], ['c', 'failed', undefined],
+  ]);
 });
 
 test('ACP Bash honors the session trust decision with the timeout plugin in and out of Code Mode', { timeout: 45000 }, async () => {

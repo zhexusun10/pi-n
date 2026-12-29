@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { configuredAgents, endpoint, requireA2aAccess } from './settings.mjs';
+import { configuredAgents, endpoint, maxResponseBytes, requireA2aAccess } from './settings.mjs';
 import {
   A2A_PROTOCOL_VERSION, AGENT_CARD_PATH, AgentCard, CancelTaskRequest, GetTaskRequest, ListTasksRequest, ListTasksResponse,
-  Message, Role, SendMessageRequest, StreamResponse, SubscribeToTaskRequest, Task,
+  Message, Role, SendMessageRequest, StreamResponse, SubscribeToTaskRequest, Task, TaskState,
 } from '@a2a-js/sdk';
 import { ClientFactory, JsonRpcTransportFactory, RestTransportFactory } from '@a2a-js/sdk/client';
 
@@ -40,7 +40,7 @@ function scopedFetch(directory, origin, token, signal, config, streaming) {
       const limited = response.body.pipeThrough(new TransformStream({
         transform(chunk, controller) {
           bytes += chunk.byteLength;
-          if (bytes > 4 * 1024 * 1024) { clear(); throw new Error('A2A response too large'); }
+          if (bytes > maxResponseBytes) { clear(); throw new Error('A2A response too large'); }
           idle();
           controller.enqueue(chunk);
         },
@@ -51,7 +51,24 @@ function scopedFetch(directory, origin, token, signal, config, streaming) {
   };
 }
 
-const terminal = new Set(['TASK_STATE_COMPLETED', 'TASK_STATE_FAILED', 'TASK_STATE_CANCELED', 'TASK_STATE_REJECTED']);
+const terminal = new Set([
+  TaskState.TASK_STATE_COMPLETED, TaskState.TASK_STATE_FAILED, TaskState.TASK_STATE_CANCELED, TaskState.TASK_STATE_REJECTED,
+]);
+
+function hasTextParts(value) {
+  return value?.parts.length && value.parts.every(part => part.content?.$case === 'text');
+}
+
+function checkArtifact(artifact) {
+  if (!hasTextParts(artifact)) throw new Error('Invalid A2A text artifact');
+}
+
+function checkedState(status) {
+  // The SDK maps missing and unknown enum values to UNSPECIFIED and UNRECOGNIZED.
+  if (!status || status.state <= TaskState.TASK_STATE_UNSPECIFIED) throw new Error('Invalid A2A task state');
+  if (status.message && !hasTextParts(status.message)) throw new Error('Invalid A2A status message');
+  return status.state;
+}
 
 // Check the peer's reply, not just the transport envelope. A standalone
 // Message may omit its bindings, but cannot contradict a supplied one.
@@ -61,6 +78,8 @@ function checkedTask(task, { taskId, contextId }) {
       (contextId && task.contextId !== contextId)) {
     throw new Error('A2A task or context mismatch');
   }
+  checkedState(task.status);
+  for (const artifact of task.artifacts) checkArtifact(artifact);
   return task;
 }
 
@@ -71,8 +90,7 @@ function checkedMessage(message, { taskId, contextId }) {
   }
   // The SDK also parses an empty object as a Message. A standalone reply
   // completes the whole send, so require an agent message with actual parts.
-  if (!message.messageId.trim() || message.role !== Role.ROLE_AGENT ||
-      !message.parts.length || message.parts.some(part => !part.content)) {
+  if (!message.messageId.trim() || message.role !== Role.ROLE_AGENT || !hasTextParts(message)) {
     throw new Error('Invalid A2A agent message');
   }
   return message;
@@ -83,27 +101,31 @@ function checkedMessage(message, { taskId, contextId }) {
 async function consumeStream(events, request, onEvent) {
   let task, state, message = false;
   for await (const frame of events) {
-    const event = StreamResponse.toJSON(frame);
+    const payload = frame.payload;
     if (message || terminal.has(state)) throw new Error('Unexpected event after A2A stream completion');
     if (!task) {
-      if (event.message && request.action === 'send') {
-        checkedMessage(frame.payload.value, request);
+      if (payload?.$case === 'message' && request.action === 'send') {
+        checkedMessage(payload.value, request);
         message = true;
       } else {
-        if (!event.task) throw new Error('Expected an A2A task as the first event');
-        task = checkedTask(event.task, request);
-        state = task.status?.state;
+        if (payload?.$case !== 'task') throw new Error('Expected an A2A task as the first event');
+        task = checkedTask(payload.value, request);
+        state = task.status.state;
       }
     } else {
-      const update = event.statusUpdate ?? event.artifactUpdate;
-      if (update?.taskId !== task.id || update.contextId !== task.contextId) throw new Error('A2A stream update mismatch');
-      if (event.statusUpdate) state = update.status?.state;
+      if ((payload?.$case !== 'statusUpdate' && payload?.$case !== 'artifactUpdate') ||
+          payload.value.taskId !== task.id || payload.value.contextId !== task.contextId) {
+        throw new Error('A2A stream update mismatch');
+      }
+      if (payload.$case === 'statusUpdate') state = checkedState(payload.value.status);
+      else checkArtifact(payload.value.artifact);
     }
-    await onEvent(event);
+    await onEvent(StreamResponse.toJSON(frame));
   }
-  if (!message && !terminal.has(state) && state !== 'TASK_STATE_INPUT_REQUIRED' && state !== 'TASK_STATE_AUTH_REQUIRED') {
+  if (!message && !terminal.has(state) && state !== TaskState.TASK_STATE_INPUT_REQUIRED && state !== TaskState.TASK_STATE_AUTH_REQUIRED) {
     throw new Error('Incomplete A2A stream; check task status before resending');
   }
+  return { contextId: task?.contextId, state };
 }
 
 /** @param {{ signal?: AbortSignal, onEvent?: (event: unknown) => unknown, snapshot?: boolean }} [options] */
@@ -147,8 +169,13 @@ export async function callAgent(directory, request, { signal, onEvent, snapshot 
   });
   const client = await factory.createFromAgentCard({ ...card, supportedInterfaces: [selected] });
   const options = { signal: deadline };
-  const readTask = async () => Task.toJSON(checkedTask(
-    await client.getTask(GetTaskRequest.fromJSON({ id: taskId }), options), request));
+  const readTask = async stream => {
+    const result = await client.getTask(GetTaskRequest.fromJSON({ id: taskId }), options);
+    checkedTask(result, { taskId, contextId: stream?.contextId ?? contextId });
+    // A paused task can resume between the stream and GetTask, but a terminal verdict cannot change.
+    if (terminal.has(stream?.state) && result.status.state !== stream.state) throw new Error('A2A task state mismatch');
+    return Task.toJSON(result);
+  };
   switch (action) {
     case 'get':
       return readTask();
@@ -175,10 +202,10 @@ export async function callAgent(directory, request, { signal, onEvent, snapshot 
       if (!card.capabilities?.streaming || !onEvent) throw new Error('A2A streaming unavailable');
       const events = action === 'send' ? client.sendMessageStream(params, options)
         : client.resubscribeTask(SubscribeToTaskRequest.fromJSON({ id: taskId }), options);
-      await consumeStream(events, request, onEvent);
+      const stream = await consumeStream(events, request, onEvent);
       // A status frame doesn't contain the artifact. Use the same authenticated
       // peer and overall deadline, without rediscovering or switching peers.
-      if (action === 'subscribe' && snapshot) return readTask();
+      if (action === 'subscribe' && snapshot) return readTask(stream);
       return;
     }
     default: throw new Error('Unknown A2A action');

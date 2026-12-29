@@ -48,13 +48,25 @@ export class WorkspaceStore {
 
   // An explicitly empty project list must survive restart. Only a first
   // launch without a binding may fall back to asynchronous cwd discovery.
-  restore(directory: WorkspaceDirectory | null | undefined, repository: string) {
+  restore(directory: WorkspaceDirectory | null | undefined, repository: string,
+    remoteHistory?: readonly { repository: string; updatedAt?: number }[]) {
     const stored = readProjects();
     if (stored !== null) {
       this.publish(stored);
       const selected = this.preferredProject();
       const repoInfo = selected ? { name: selected.name, path: selected.path } : null;
       return { repository: selected?.path ?? "", repoInfo, discover: false };
+    }
+    // A fresh remote browser has no local project list. The server's cwd
+    // can be the app installation, not a workspace with a conversation.
+    let latest: { repository: string; updatedAt?: number } | undefined;
+    for (const row of remoteHistory ?? []) {
+      if (!row.repository || row.repository === "default") continue;
+      if (!latest || (row.updatedAt ?? 0) > (latest.updatedAt ?? 0)) latest = row;
+    }
+    if (latest && workspaceKey(latest.repository) !== workspaceKey(directory?.path || repository || "")) {
+      const path = normalizeWorkspacePath(latest.repository);
+      directory = { path, name: path.split(/[\\/]/).filter(Boolean).at(-1) || path };
     }
     const path = normalizeWorkspacePath(directory?.path || repository || "");
     if (!path) {
@@ -66,6 +78,23 @@ export class WorkspaceStore {
     const name = directory?.name ?? (path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || path);
     this.commit([projectFor({ ...directory, name, path })]);
     return { repository: path, repoInfo: directory ? { ...directory, path } : null, discover: false };
+  }
+
+  // Project shortcuts are device-local; conversation ownership is not.
+  // Discover missing owners without selecting a workspace or changing the
+  // casing, archive state or ordering of existing shortcuts.
+  includeOwners(summaries: readonly { repository: string }[]) {
+    const known = new Set(this.projects.map(project => workspaceKey(project.path)));
+    const additions: ProjectItem[] = [];
+    for (const { repository } of summaries) {
+      const path = normalizeWorkspacePath(repository);
+      const key = workspaceKey(path);
+      if (!key || key === "default" || known.has(key)) continue;
+      known.add(key);
+      const name = path.split(/[\\/]/).filter(Boolean).at(-1) || path;
+      additions.push({ ...projectFor({ path, name }), lastOpened: 0 });
+    }
+    if (additions.length) this.commit([...this.projects, ...additions]);
   }
 
   open(directory: WorkspaceDirectory) {

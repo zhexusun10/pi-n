@@ -7,6 +7,7 @@ use crate::api_contract::OperationProjection;
 /// RequiresOperation is a policy fallback, not an additional successful call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub(in crate::server) enum Shape {
+    RadiusSettings,
     A2aSettings,
     AcpSettings,
     Attachment,
@@ -19,6 +20,7 @@ pub(in crate::server) enum Shape {
     CompiledPlan,
     ManualNodePreview,
     ComposerCommandResult,
+    ConversationCatalog,
     ConversationRevisions,
     ConversationSearch,
     DeletedRunIds,

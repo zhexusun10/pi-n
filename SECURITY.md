@@ -14,6 +14,8 @@ Please report security issues privately through [GitHub Security Advisories](htt
 
 Compile’s **Auto Approve** is on by default. Even with it off, the Planner can execute commands and modify project files before approval. Rejecting a graph does not undo those changes. Private node workspaces do not isolate the Planner or provide a general security sandbox.
 
+**Radius remote access** is off by default. Once enabled it reconnects on startup until explicitly disabled. Signing out suspends the connection but does not clear this preference. Switching accounts grants the new owner access and disconnects the previous owner. Enabling it grants the signed-in owner full workbench access through the Radius relay, including file and command execution. Trust the account, its signed-in devices and the relay with workbench content. Turn it off locally when finished. Closing a remote tab does not disable access or cancel work.
+
 An [A2A listener](docs/a2a.md) is optional and separate from the workbench. Treat its bearer token like shell access: holders can use tools with the server user’s permissions.
 
 Before running important work, read the [user safety guide](docs/user-guide.md#before-you-approve).

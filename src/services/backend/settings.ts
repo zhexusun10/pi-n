@@ -31,6 +31,7 @@ export const settingsApi = {
       }
     }
   },
+  conversationCatalog: (signal: AbortSignal) => request("conversation_catalog", {}, signal),
   storageUsage: (signal?: AbortSignal) => request("storage_usage", {}, signal, 60_000),
   hostPreflight: (signal?: AbortSignal) => request("host_preflight", {}, signal),
   async saveConfig(config: Config, runId?: string, hideCompileMode?: boolean) {

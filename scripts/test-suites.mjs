@@ -62,6 +62,8 @@ export const suites = {
       productionBuild,
       ['--test', '--test-concurrency=1', '--test-name-pattern=Direct D|Direct fences stale|A rejected native opening|A restarted Direct|A settled Direct|Compile admission', 'scripts/first-turn-admission.test.mjs'],
       uiTests(1, 'direct-lifecycle-ui.test.mjs'),
+      uiTests(1, '--test-name-pattern=a lost Direct intervention reply|Direct Stop returns one draft|serial: in-flight recall',
+        'node-followups-ui.test.mjs', 'steer-order-ui.test.mjs'),
     ],
   },
   scripts: {
@@ -160,7 +162,7 @@ export const suites = {
       { suite: 'pi:host' },
       nodeTests('adopt-pi.test.mjs', 'pi-baseline.test.mjs', 'agent-dir.test.mjs',
         'model-visibility.test.mjs', 'ensure-deps.test.mjs', 'dev.test.mjs',
-        'planning-trajectory.test.mjs', 'pi-process-contract.test.mjs', 'acp.test.mjs', 'a2a.test.mjs'),
+        'planning-trajectory.test.mjs', 'pi-process-contract.test.mjs', 'acp.test.mjs', 'a2a.test.mjs', 'radius.test.mjs'),
       sourceTests('pi-compat.test.ts', 'codemode-freeform.test.ts', 'codex-branch-affinity.test.ts', 'provider-usage.test.ts', 'tool-dispatch.test.ts', 'tool-lifecycle.test.ts', 'tool-result-policy.test.ts',
         'global-extensions.test.ts', 'extension-commands.test.ts', 'search-credentials.test.ts', 'continuation-context.test.ts'),
       tsxTests('continuity-boundary.test.ts'),

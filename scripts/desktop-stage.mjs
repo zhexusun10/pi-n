@@ -26,7 +26,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { isCliEntry } from './cli-entry.mjs';
-import { acpPackages, bundledExtensionNames, verifyBundledExtensions } from './bundled-extensions.mjs';
+import { publicPackages, bundledExtensionNames, verifyBundledExtensions } from './bundled-extensions.mjs';
 import { toolchainEnv } from './cargo.mjs';
 import { findCargoExecutable, root } from './ensure-deps.mjs';
 import {
@@ -159,7 +159,7 @@ export function verifyDesktopLayout(target, version, resourcesDir) {
     join(runtimeDir, 'engine', 'entrypoint.mjs'),
     join(runtimeDir, target.backendBinary),
     join(runtimeDir, acpBinary(target)),
-    ...[...bundledExtensionNames, ...acpPackages].map(name =>
+    ...[...bundledExtensionNames, ...publicPackages].map(name =>
       join(runtimeDir, 'node_modules', name, 'package.json')),
     join(resourcesDir, target.nodeRelPath),
   ]) {
@@ -187,7 +187,7 @@ export function verifyDesktopLayout(target, version, resourcesDir) {
   for (const item of declarations) {
     nonempty(join(runtimeDir, item.npm ? 'node_modules/' + item.name : 'engine', item.entry));
   }
-  for (const name of [...privatePackages, ...acpPackages]) {
+  for (const name of [...privatePackages, ...publicPackages]) {
     const dir = join(runtimeDir, 'node_modules', name);
     const { exports } = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
     if (!exports?.['.']) throw new Error('Missing desktop package exports: ' + name);
@@ -459,7 +459,7 @@ export function stageDesktopEngine(sourceRoot, stagedRuntime) {
     filter: candidate => !excludedEngineDirs.has(resolve(candidate)),
   });
 
-  for (const name of [...bundledExtensionNames, ...acpPackages]) {
+  for (const name of [...bundledExtensionNames, ...publicPackages]) {
     const destPackage = join(stagedRuntime, 'node_modules', name);
     mkdirSync(dirname(destPackage), { recursive: true });
     cpSync(join(sourceRoot, 'node_modules', name), destPackage, portableCopyOptions);

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { Puzzle, Plus, Trash2, LockKeyhole, Zap } from 'lucide-react';
+import { AnimatePresence } from 'motion/react';
+import { Puzzle, Plus, Trash2, LockKeyhole } from 'lucide-react';
 import { SettingsRefreshButton } from './ui/SettingsRefreshButton';
 import { t, localizeError } from '../i18n';
 import { bundledDescriptions, FAST_ID, WEB_SEARCH_ID, piExtensions, type PiExtension, type ExtensionOptions } from '../services/piExtensions';
@@ -25,7 +26,7 @@ export function ExtensionItem({ extension, disabled, onToggle, statusNote, error
       </p>}
     </div>
     {onConfigure && <button type="button" className="secondary" disabled={disabled} onClick={onConfigure}
-      aria-label={extension.id === FAST_ID ? t('配置 Fast') : t('配置 Web Search')}>{t('配置')}</button>}
+      aria-haspopup="dialog" aria-label={extension.id === FAST_ID ? t('配置 Fast') : t('配置 Web Search')}>{t('配置')}</button>}
     {extension.required ? <span className="extension-settings-required" role="img" aria-label={t('始终启用，不可移除')}>
       <LockKeyhole size={14} aria-hidden="true" />
     </span> : <button type="button" className="secondary" disabled={disabled} onClick={() => onToggle(extension, !extension.enabled)}
@@ -105,26 +106,27 @@ export function ExtensionSettings({ disabled = false }: { disabled?: boolean }) 
       <ul>{list(false)}</ul>
       {!extensions.some(extension => !extension.enabled) && <p className="section-desc">{t('暂无待选扩展')}</p>}
     </>}
-    {configuring === WEB_SEARCH_ID && <SearchSettingsDialog onClose={() => setConfiguring(null)}
-      extensionEnabled={extensions.some(e => e.id === WEB_SEARCH_ID && e.enabled)}/>}
-    {configuring === FAST_ID && fast && <ExtensionConfigDialog title={t('Fast 配置')} icon={Zap}
-      enabled={fast.enabled} busy={savingFast} onClose={() => setConfiguring(null)}>
-      <fieldset disabled={disabled || savingFast}>
-        <legend>{t('挂载范围')}</legend>
-        <div className="extension-config-options">
+    <AnimatePresence>
+      {configuring === WEB_SEARCH_ID && <SearchSettingsDialog key={WEB_SEARCH_ID} onClose={() => setConfiguring(null)}
+        extensionEnabled={extensions.some(e => e.id === WEB_SEARCH_ID && e.enabled)}/>}
+      {configuring === FAST_ID && fast && <ExtensionConfigDialog key={FAST_ID} title={t('Fast 配置')}
+        enabled={fast.enabled} busy={savingFast} onClose={() => setConfiguring(null)}>
+        <fieldset className="fast-scope-options" aria-label={t('挂载范围')} disabled={disabled || savingFast}>
           {(['session', 'global'] as const).map(scope => <label key={scope}>
             <input type="radio" name="fast-scope" value={scope} checked={(fast.fastScope ?? 'session') === scope}
               onChange={() => update(fast, fast.enabled, { fastScope: scope })}/>
-            <span><strong>{scope === 'session' ? t('会话级') : t('全局')}</strong>
-              <small>{scope === 'session' ? t('在当前会话中用 /fast 或 /ultra 开启加速。')
-                : t('新会话默认开启 Fast。输入 /fast off 可关闭当前会话的加速。')}</small>
+            <span>{scope === 'session' ? t('会话级') : t('全局')}
+              <small>{scope === 'session' ? t('用 /fast 或 /ultra 为当前会话开启加速。')
+                : t('新会话默认开启。用 /fast off 关闭当前会话的加速。')}</small>
             </span>
           </label>)}
+        </fieldset>
+        <div className="fast-scope-notes">
+          <p>{t('Compile 主输入框的设置适用于 Planner 和所有节点，Merger 除外。')}</p>
+          <p>{t('加速可能额外收费，具体取决于模型和服务商。')}</p>
         </div>
-      </fieldset>
-      <p>{t('在 Compile 主输入框切换加速模式会影响 Planner 和所有节点，Merger 除外。')}</p>
-      <p>{t('加速可能额外收费，具体取决于模型和服务商。')}</p>
-      {fastChange?.error && <p role="alert" className="settings-language-error">{localizeError(fastChange.error)}</p>}
-    </ExtensionConfigDialog>}
+        {fastChange?.error && <p role="alert" className="settings-language-error">{localizeError(fastChange.error)}</p>}
+      </ExtensionConfigDialog>}
+    </AnimatePresence>
   </section>;
 }

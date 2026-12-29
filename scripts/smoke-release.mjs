@@ -9,7 +9,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { lock } from './pi-baseline.mjs';
 import { assertMacosArchitecture, verifyFrontend } from './desktop-payload.mjs';
 import { verifyBundledExtensions } from './bundled-extensions.mjs';
-import { bundled, declarations, privatePackages, acpPackages } from '../engine/extension-manifest.mjs';
+import { bundled, declarations, privatePackages, publicPackages } from '../engine/extension-manifest.mjs';
 import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
 
 const [artifact, platform, arch] = process.argv.slice(2);
@@ -72,7 +72,7 @@ try {
     'scripts/cargo.mjs', 'scripts/bundled-extensions.mjs', 'scripts/model-data-manifest.mjs', 'package.json', 'dist/index.html', 'pi/.git/HEAD',
     'engine/contracts/bundled-extensions.json', 'engine/extension-manifest.mjs',
     ...declarations.map(item => item.npm ? `node_modules/${item.name}/${item.entry}` : `engine/${item.entry}`),
-    ...[...privatePackages, ...acpPackages].map(name => `node_modules/${name}/package.json`),
+    ...[...privatePackages, ...publicPackages].map(name => `node_modules/${name}/package.json`),
     `node_modules/${bundled.goal.name}/lib/completion.ts`,
     'START-HERE.md', platform === 'windows' ? 'start.bat' : 'start.sh']) {
     assert.ok(existsSync(join(installation, file)), `Missing package file: ${file}`);

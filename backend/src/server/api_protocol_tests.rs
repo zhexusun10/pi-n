@@ -44,6 +44,7 @@ fn browser_protocol_checks_each_request_before_dispatch() {
         let body = match command {
             "operation_epoch" => json!({}),
             "snapshot" => json!({"runId":run}),
+            "provider_auth" => json!({"version":1,"operation":"configure_radius","enabled":true}),
             _ => json!({"runId":run, "title":format!("New title: {media}")}),
         }.to_string();
         write!(socket, "POST /api/{command} HTTP/1.1\r\nHost: {address}\r\nContent-Type: {media}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -114,6 +115,8 @@ fn browser_protocol_checks_each_request_before_dispatch() {
     assert!(handshake.starts_with("HTTP/1.1 200"), "{handshake}");
     let epoch = handshake.lines().find_map(|h| h.strip_prefix("X-Pi-N-Instance: ")).unwrap();
     let token = format!("X-Pi-N-Operation: {epoch}:{}:{}\r\n", crate::model::now(), Uuid::new_v4());
+    let relayed = format!("{browser}{proxy}{token}X-Pi-N-Relay: radius\r\n");
+    assert!(post("provider_auth", browser_api_media_type(), &relayed).starts_with("HTTP/1.1 403"));
     for extra in [token.clone(), format!("{desktop}{token}X-Pi-N-Request-Id: invalid\r\n"),
         format!("{proxy}{proxy}{token}"), format!("{proxy}{token}{token}")]
     {

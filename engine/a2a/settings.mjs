@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url';
 import { resolveAgentDir } from '../agent-dir.mjs';
 
 export const defaultPort = 8790;
+// Wire budget includes JSON escaping, SSE framing and status events, not just answer text.
+export const maxResponseBytes = 4 * 1024 * 1024;
 
 // Access is a separate switch so disabling A2A never edits the operator's
 // agent definitions (even if a2a.json is missing or invalid).

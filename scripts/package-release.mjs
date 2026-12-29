@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { isCliEntry } from './cli-entry.mjs';
 import { root } from './pi-baseline.mjs';
-import { acpPackages } from './bundled-extensions.mjs';
+import { publicPackages } from './bundled-extensions.mjs';
 import { assertMacosArchitecture } from './desktop-payload.mjs';
 
 const host = { darwin: 'macos', linux: 'linux', win32: 'windows' }[process.platform];
@@ -201,7 +201,7 @@ export function packageRelease(platform, arch, artifact, options = {}) {
       maxBuffer: 8 * 1024 * 1024,
     }).trim();
     renameSync(runtime, destination);
-    for (const name of acpPackages) {
+    for (const name of publicPackages) {
       cpSync(join(root, 'node_modules', name), join(destination, 'node_modules', name), {
         recursive: true, dereference: true, filter: () => true,
       });

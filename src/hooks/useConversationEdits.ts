@@ -8,6 +8,7 @@ import { assertOpeningUnchanged, mergerEditTarget } from "../features/conversati
 import { editContent } from "../features/conversation/application/editContent";
 import type { MessageEdit } from "../features/conversation/application/submission";
 import { deliverExecutionInput, executionSubmission } from "../features/conversation/application/executionDelivery";
+import { readConfirmedRun } from "../features/conversation/application/runPublication";
 import type { RunReceipts } from "../features/conversation/useRunReceipts";
 import type { ConversationPort } from "../services/conversationCommands";
 import {
@@ -30,6 +31,7 @@ function pendingPlannerEdit(state: Snapshot) {
 }
 
 interface ConversationEditsOptions extends Pick<RunReceipts, "publishRunReceipt" | "resumeAcceptedConversation"> {
+  connection: AbortSignal;
   conversation: Pick<ConversationPort, "editNode" | "editPlanner" | "control" | "snapshotForRun">;
   state: Snapshot;
   routeType: PlanRouteType;
@@ -56,7 +58,7 @@ interface ConversationEditsOptions extends Pick<RunReceipts, "publishRunReceipt"
 
 /** Branch a durable turn and project its replacement into its owning conversation. */
 export function useConversationEdits({
-  conversation, state, routeType, ownsEdit, setSelectedMergerId, sessionEntries, effectiveMessages,
+  conversation, connection, state, routeType, ownsEdit, setSelectedMergerId, sessionEntries, effectiveMessages,
   setSessionEntries, setGoal, setError, cancelEdit, startPlanGoal, startDirect, run, requireRepository, repository,
   repositoryBlocked, repositoryError, isBootstrapReady, plannerRunning, active, foregroundGeneration,
   publishRunReceipt, resumeAcceptedConversation,
@@ -262,15 +264,22 @@ export function useConversationEdits({
       const preEditIds = new Set(sessionEntries.map(entry => entry.id));
       return await run(async () => {
         if (!await requireEditRepository()) return false;
-        const snapshot = await conversation.editNode({ runId, branchSequence, ...target, instruction, images });
-        const latest = acceptReceipt(snapshot);
-        if (!latest) return false;
         // The locked branch check makes this the first edit of this target
         // after the observed cursor. A receipt read-back can include later
         // edits: never attach this draft to the last one or resume it.
-        const receipt = snapshot.events.find(event => event.sequence > branchSequence && event.target === target.node &&
+        const findEdit = (view: Snapshot) => view.events.find(event => event.sequence > branchSequence && event.target === target.node &&
           (target.pendingSequence === undefined ? event.type === "conversation_edited"
             : event.type === "invalidated" && event.replaces_sequence === target.pendingSequence));
+        const snapshot = await conversation.editNode({ runId, branchSequence, ...target, instruction, images })
+          .catch(async error => {
+            if (!isCurrent() || !stillOwns(session, cursor)) throw error;
+            const view = await readConfirmedRun(error, conversation, runId, connection);
+            if (findEdit(view)?.instruction !== instruction.trim()) throw error;
+            return view;
+          });
+        const latest = acceptReceipt(snapshot);
+        if (!latest) return false;
+        const receipt = findEdit(snapshot);
         if (receipt && latest.executionHistory?.removedInputSequences.includes(receipt.sequence)) {
           closeEditor();
           return true;

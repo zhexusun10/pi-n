@@ -149,13 +149,16 @@ export class ExecutionSession {
 
   async idle() {
     if (this.sessionFile && existsSync(this.sessionFile)) this.options.file = this.sessionFile;
+    // A failed or cancelled turn can leave detached work behind. EOF stops
+    // those jobs; never park the worker or let a wake enter the next turn.
+    const backgroundActive = this.turn.backgroundActive;
     this.turn = undefined;
     this.idleSince = Date.now();
     let settings;
     try { settings = this.settings(); } catch { /* Disabled mid-turn. */ }
     const reusable = this.rpc ? !this.rpc.error && this.policyReady :
       this.compiler && !this.compiler.closing && !this.compiler.error;
-    if (reusable && settings?.idleMinutes && !this.closed) {
+    if (reusable && !backgroundActive && settings?.idleMinutes && !this.closed) {
       const lease = this.lease;
       lease.park(() => { if (this.lease === lease && !this.turn) void this.release()?.catch(() => {}); });
     } else await this.release();
@@ -165,6 +168,7 @@ export class ExecutionSession {
     if (!this.turn || this.turn.cancellation.signal.aborted) return;
     this.turn.cancellation.abort();
     this.rpc?.send({ type: 'abort' });
+    this.turn.maybeSettle();
   }
 
   releaseIfIdle(settings) {

@@ -38,5 +38,5 @@
     }
   },
   "privatePackages": ["@a2a-js/sdk", "jose"],
-  "acpPackages": ["@agentclientprotocol/sdk", "zod"]
+  "publicPackages": ["@agentclientprotocol/sdk", "zod", "ws"]
 }

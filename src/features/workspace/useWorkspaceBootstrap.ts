@@ -12,6 +12,8 @@ import { useBackendLifetime } from "../../hooks/useBackendLifetime";
 import { connectionApi } from "../../services/backend/connection";
 import { repositoryApi } from "../../services/backend/repositories";
 import { settingsApi } from "../../services/backend/settings";
+import { isRemoteWorkbench } from "../../services/desktopPlatform";
+import { followConversationCatalog } from "./conversationCatalog";
 import { snapshotBelongsToWorkspace, workspaceKey } from "../../services/workspaceConversations";
 import { emptySnapshot, type HostPreflight } from "../../types";
 import type { RunForeground } from "../../hooks/useRunForeground";
@@ -64,7 +66,8 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
     setSupportsAmbientHooks(data.supportsAmbientHooks === true);
     if (data.hostPreflight !== undefined) setHostPreflight(data.hostPreflight ?? null);
     const { repository: activeRepo, repoInfo, discover } = restoreView
-      ? workspace.restore(data.repositoryInfo, data.config.repository) : currentSelection();
+      ? workspace.restore(data.repositoryInfo, data.config.repository, isRemoteWorkbench() ? data.conversations : undefined)
+      : currentSelection();
     const { accepted, next } = settings.restore(data, activeRepo, repoInfo, acceptedAtStart);
     // A retry may have overlapped an edit attempt that was rejected only
     // because settings were still loading. Do not leave that stale error up.
@@ -84,6 +87,7 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
     // Settings installed the data path. Only now may we read scoped hints.
     if (!data.conversations) throw new Error("Conversation index is unavailable");
     index.restore(data.conversations, data.unavailableConversationIds, since);
+    workspace.includeOwners(data.conversations);
     if (!restoreView) {
       const selected = snapshotModelConfig(snapshots.getView(), activeRepo);
       if (!accepted && selected) setConfig(prev => applyModelConfig(prev, selected));
@@ -156,6 +160,10 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
     void initialize();
     return () => attempt.current?.abort();
   }, [initialize]);
+
+  useEffect(() => {
+    if (isSidebarReady && isBootstrapReady) return followConversationCatalog(index, workspace, snapshots);
+  }, [isSidebarReady, isBootstrapReady, index, workspace, snapshots]);
 
   useEffect(() => connectionApi.subscribeProtocolMismatch(() => {
     setError(t("应用与后端的接口版本不匹配，请重启后端并重新加载应用。"));

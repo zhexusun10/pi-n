@@ -54,6 +54,40 @@ fn direct_rejects_removed_note_action_without_changing_a_completed_turn() {
 }
 
 #[test]
+fn direct_invalid_images_cannot_cut_history_or_change_the_queue() {
+    let (_root, service, run, mut edit, path, prior) = editable_node();
+    edit["images"] = json!([{"type":"image","mimeType":"image/png","data":""}]);
+    let (_, mut guard) = admit(&service, "edit_node", &edit);
+    assert_eq!(dispatch(&service, "edit_node", edit, &mut guard).err().map(|e| e.code),
+        Some(ErrorCode::InvalidRequest));
+    assert_eq!(fs::read_to_string(path).unwrap(), prior);
+
+    let cursor = {
+        let mut rt = service.runtime.lock().unwrap();
+        rt.pause(true).unwrap();
+        rt.state.event_cursor()
+    };
+    let mut request = follow_up(&run, cursor);
+    request["images"] = json!([{"type":"image","mimeType":"image/png","data":"not base64!"}]);
+    assert_eq!(send(&service, &request).err().map(|e| e.code), Some(ErrorCode::InvalidRequest));
+    assert_eq!(service.runtime.lock().unwrap().state.event_cursor(), cursor);
+
+    request["images"][0]["data"] = json!("AAAA");
+    let accepted = send(&service, &request).unwrap();
+    let pending = accepted["eventCursor"].as_i64().unwrap();
+    let body = json!({"runId":run, "node":"task", "pendingSequence":pending,
+        "branchSequence":pending, "oldText":"/literal", "instruction":"",
+        "images":[{"type":"image","mimeType":"text/plain","data":"AAAA"}]});
+    let (_, mut guard) = admit(&service, "edit_node", &body);
+    assert_eq!(dispatch(&service, "edit_node", body, &mut guard).err().map(|e| e.code),
+        Some(ErrorCode::InvalidRequest));
+    let rt = service.runtime.lock().unwrap();
+    let replay = rt.store.load(&run).unwrap();
+    assert_eq!(replay.event_cursor(), pending);
+    assert_eq!(replay.nodes["task"].pending_messages[0].instruction, "/literal");
+}
+
+#[test]
 fn direct_intervention_on_a_waiting_node_is_queued_once_without_starting_a_writer() {
     let (_root, service, run) = direct();
     let cursor = service.runtime.lock().unwrap().state.event_cursor();

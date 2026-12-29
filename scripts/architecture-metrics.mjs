@@ -216,7 +216,7 @@ export function browserPortViolations(files, edges = runtimeGraph(files)) {
   const violations = [];
   // Keep the former runtime path measurable on historical snapshots.
   const ports = new Set(['apiClient', 'runtime', 'runtimeEvents', 'providerAuth', 'webTerminal',
-    'a2aSettings', 'acpSettings', 'webSearchSettings', 'piExtensions', 'planningTransport'].map(service));
+    'a2aSettings', 'acpSettings', 'radiusSettings', 'webSearchSettings', 'piExtensions', 'planningTransport'].map(service));
   const raw = new Set([...http, 'apiPolicy', 'apiContract.generated']);
   const internal = new Set(['backend/metadata', 'backend/request', 'planningTransport']);
   const active = new Set([...raw, ...streams, 'sseFrames']);

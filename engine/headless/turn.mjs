@@ -5,18 +5,25 @@ export class ExecutionTurn {
   // are pending or a wake is in flight, across agent_settled and wake turns.
   bgPending = false;
   bgWaking = false;
+  bgDeliveryFailed = false;
+  bgStorageFailed = false;
   agentSettled = false;
   settledAborted = false;
   toolFailed = false;
   providerFailed = false;
 
+  get backgroundActive() { return this.bgPending || this.bgWaking; }
+
   holdsBackground() {
-    const failed = this.settledAborted || this.providerFailed || this.last?.stopReason === 'error';
+    const failed = this.settledAborted || this.bgDeliveryFailed || this.providerFailed || this.last?.stopReason === 'error';
     return this.bgWaking || (this.bgPending && !failed);
   }
 
   maybeSettle() {
-    if (this.agentSettled && !this.holdsBackground()) this.settled.resolve(this.settledAborted);
+    // Pi's abort targets the agent loop, not a detached shell. A cancelled
+    // job must go through worker shutdown, even if its launch raced abort.
+    if (this.cancellation.signal.aborted && this.backgroundActive) this.settled.resolve(true);
+    else if (this.agentSettled && !this.holdsBackground()) this.settled.resolve(this.settledAborted);
   }
 
   observe(event) {
@@ -24,6 +31,9 @@ export class ExecutionTurn {
     if (type === 'pi_n_bash_jobs') {
       this.bgPending = event.pending != 0;
       this.bgWaking = event.waking === true;
+      // A later successful wake cannot recover a different job's lost result.
+      this.bgDeliveryFailed ||= event.failed === true;
+      this.bgStorageFailed ||= event.storageFailed === true;
       this.maybeSettle();
       return;
     }

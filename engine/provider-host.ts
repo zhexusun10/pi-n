@@ -1,6 +1,6 @@
 // Provider/Auth host: load the pinned Pi model runtime without the general SDK.
 import { createInterface } from "node:readline";
-import { ProviderAuthAdapter } from "./provider-auth-adapter.mjs";
+import { loadDisabledProviders, ProviderAuthAdapter } from "./provider-auth-adapter.mjs";
 import { root, verifyRuntimeBaseline } from "../scripts/pi-baseline.mjs";
 import { configureAgentDir } from "./agent-dir.mjs";
 import type { ExtensionCommands } from "./extension-commands.ts";
@@ -13,9 +13,33 @@ const { createProviderRuntime, getProviderDeviceId, getModelThinkingCapabilities
 // can read stdin. The idle execution spare publishes shared SDK code;
 // this process still uses Node's normal compile cache on clean exit.
 
+let workbench: Record<string, any> | undefined;
+let radius: import('./radius/remote.mjs').RadiusAccess | undefined;
 let commandHost: ExtensionCommands | undefined;
 let commandHostLoading: Promise<ExtensionCommands> | undefined;
 async function dispatch(request: Record<string, any>) {
+  const configuring = request.version === 1 && ['radius_settings', 'configure_radius'].includes(request.operation);
+  // A new host may first be claimed by an unrelated catalog or login
+  // request. Failure to read Radius settings must not break that request.
+  const activating = !!request.workbench;
+  if (activating) {
+    workbench ??= request.workbench;
+    delete request.workbench;
+  }
+  if (workbench && !radius && (configuring || activating)) {
+    try {
+      const { RadiusAccess, radiusToken } = await import('./radius/remote.mjs');
+      if (!inputClosed && !stopping) {
+        radius = new RadiusAccess((signal: AbortSignal) => radiusToken(adapter, loadDisabledProviders, signal), { workbench });
+      }
+    } catch {
+      if (configuring) throw new Error('Radius unavailable');
+    }
+  }
+  if (configuring && radius) {
+    if (request.operation === 'radius_settings') return radius.view();
+    return radius.configure(request.enabled);
+  }
   if (request.version === 1 && ['a2a_settings', 'configure_a2a'].includes(request.operation)) {
     const { a2aSettingsView, saveA2aAccess } = await import('./a2a/settings.mjs');
     if (request.operation === 'configure_a2a') saveA2aAccess(request.enabled);
@@ -47,6 +71,9 @@ const adapter = new ProviderAuthAdapter(
   {
     getThinkingCapabilities: getModelThinkingCapabilities,
     getDeviceId: getProviderDeviceId,
+    credentialsChanging(provider: string, changing: boolean) {
+      if (provider === 'radius' && !inputClosed && !stopping) radius?.credentialsChanging(changing);
+    },
   }
 );
 const input = createInterface({ input: process.stdin, terminal: false });
@@ -80,6 +107,7 @@ let stopping = false;
 const stop = async () => {
   if (stopping) return;
   stopping = true;
+  radius?.stop();
   if (!commandHost && commandHostLoading) {
     try { commandHost = await commandHostLoading; } catch {}
   }
@@ -90,6 +118,7 @@ const stop = async () => {
 process.stdout.on("error", () => { void stop(); });
 input.on("close", () => {
   inputClosed = true;
+  radius?.stop();
   // A vanished parent must not leave an interactive login child alive forever.
   if (pending) setTimeout(() => { void stop(); }, 40000).unref();
   finish();

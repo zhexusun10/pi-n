@@ -449,6 +449,12 @@ static COMMANDS: &[Command] = &[
         }
         Ok(result)
     }),
+    json("conversation_catalog", Primary, READ, Input::Empty, Shape::ConversationCatalog, |r| {
+        let root = service_data_root(r.service).map_err(ApiError::internal)?;
+        let catalog = crate::store::conversation_summaries(&root.join("events.sqlite"))
+            .map_err(ApiError::internal)?;
+        value(catalog.conversations)
+    }),
     json(
         "conversation_revisions",
         Primary,
@@ -539,7 +545,8 @@ static COMMANDS: &[Command] = &[
     json("edit_node", ExplicitRun, MUTATE, Input::NodeEdit, Shape::Snapshot, |r| {
         let edit = r.branch_edit()?;
         let node = r.arg("node")?;
-        let images = r.arg("images")?;
+        let images: Option<Vec<ImageAttachment>> = r.arg("images")?;
+        validate_message_images(images.as_deref())?;
         let target = match (r.arg("executionId")?, r.arg("pendingSequence")?, r.arg("userTurnOffset")?) {
             (Some(execution_id), None, user_turn_offset) =>
                 EditTarget::Node { node, execution_id, images, user_turn_offset },
@@ -628,6 +635,8 @@ static COMMANDS: &[Command] = &[
         operation("send_queued", MUTATE, Input::SendQueued, Shape::SentQueue),
     ]),
     json("provider_auth", Primary, BOUNDED, Input::RequiresOperation, Shape::RequiresOperation, provider_auth).operations(&[
+        operation("radius_settings", READ, Input::Provider, Shape::RadiusSettings),
+        inherit("configure_radius", Input::RadiusConfig, Shape::RadiusSettings),
         operation("a2a_settings", READ, Input::Provider, Shape::A2aSettings),
         inherit("configure_a2a", Input::A2aConfig, Shape::A2aSettings),
         operation("acp_settings", READ, Input::Provider, Shape::AcpSettings),

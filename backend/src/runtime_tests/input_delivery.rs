@@ -658,6 +658,46 @@ fn provider_switch_replays_unread_input_and_edits_the_original_claim() {
 }
 
 #[test]
+fn direct_edit_requires_the_exact_active_turn_at_the_dispatch_boundary() {
+    let (_temp, mut rt, file) = direct();
+    let prior = fs::read_to_string(&file).unwrap();
+    let parent: serde_json::Value = serde_json::from_str(prior.lines().last().unwrap()).unwrap();
+    let text = rt.state.original_goal.clone();
+    rt.intervene("task", &text).unwrap();
+    let job = rt.jobs().unwrap().remove(0);
+    finish_retained_turn(&mut rt, &job);
+    rt.jobs().unwrap();
+    rt.state = rt.store.load(&rt.state.run_id).unwrap();
+    let valid = fs::read_to_string(&file).unwrap();
+    let id = job.turn_id().unwrap();
+    let untagged = json!({"type":"message","id":"decoy","parentId":parent["id"],
+        "message":{"role":"user","content":text,"timestamp":job.execution.started_at}});
+    let duplicate = json!({"type":"message","id":"duplicate","parentId":parent["id"],
+        "message":{"role":"user","content":text,"piNTurnId":id,"timestamp":job.execution.started_at}});
+    let leaf = json!({"type":"session_info","id":"other","parentId":parent["id"]});
+    let edit = |rt: &mut Runtime| rt.edit_node_message("task", &job.execution.id, &text, "replacement", None);
+    let cursor = rt.state.event_cursor();
+    for changed in [
+        valid.replace(id, "wrong"),
+        valid.replace("piNTurnId", "piNFeedbackId"),
+        valid.replacen(&prior, &format!("{prior}{untagged}\n"), 1),
+        format!("{valid}{duplicate}\n"),
+        format!("{valid}{leaf}\n"),
+    ] {
+        fs::write(&file, &changed).unwrap();
+        assert!(edit(&mut rt).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), changed);
+        assert_eq!(rt.state.event_cursor(), cursor);
+    }
+    fs::write(&file, valid).unwrap();
+    edit(&mut rt).unwrap();
+    assert_eq!(rt.state.original_goal, text);
+    let history = fs::read_to_string(file).unwrap();
+    let marker: serde_json::Value = serde_json::from_str(history.lines().last().unwrap()).unwrap();
+    assert_eq!(marker["parentId"], parent["id"]);
+}
+
+#[test]
 fn editing_an_unread_rejection_keeps_the_exact_previous_tip() {
     let (_temp, mut rt, file) = direct();
     let history = fs::read_to_string(&file).unwrap();

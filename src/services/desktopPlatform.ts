@@ -54,6 +54,13 @@ export function isTauriDesktop(target?: unknown): boolean {
   return host?.isTauri === true || invokeReceiver(host) !== null;
 }
 
+// Presentation only. Actual remote authorization is enforced by the relay
+// and Rust, independently of which hostname the browser displays.
+export function isRemoteWorkbench() {
+  return typeof window !== "undefined" && !isTauriDesktop() &&
+    window.location.protocol === "https:" && !["localhost", "127.0.0.1"].includes(window.location.hostname);
+}
+
 export function isWindowsAutostart(): boolean {
   return getTauriGlobal()?.__PI_N_WINDOWS_AUTOSTART__ === true;
 }

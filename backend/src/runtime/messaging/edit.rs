@@ -24,6 +24,7 @@ struct Source<'a> {
     anchor: &'a Execution,
     delivery: &'a Execution,
     lookup_text: &'a str,
+    dispatch: Option<session_branch::DispatchSelector>,
     task_only: bool,
 }
 
@@ -140,7 +141,22 @@ impl Runtime {
                 }
             }
         }
-        Ok(Source { anchor: selected, delivery, lookup_text: request.old_text, task_only: false })
+        // The Direct action outside the transcript edits the submitted turn.
+        // A Steer in the same execution has its own raw log cursor. Never
+        // substitute it for this input, even if Pi rewrote the opening.
+        let dispatch = if self.state.is_direct() && request.offset.is_none() {
+            self.node_input_binding(&delivery.id).filter(|input| input.prepared)
+                .map(|input| {
+                    if input.channel != NodeChannel::User || input.text.trim() != request.old_text.trim() {
+                        return Err(NOT_RETAINED);
+                    }
+                    Ok(session_branch::DispatchSelector {
+                        turn_id: input.turn_id,
+                        cursor: input.session_bytes.ok_or(NOT_RETAINED)?,
+                    })
+                }).transpose()?
+        } else { None };
+        Ok(Source { anchor: selected, delivery, lookup_text: request.old_text, dispatch, task_only: false })
     }
 
     /// The task card knows only the graph task. Recover the exact Pi user
@@ -173,6 +189,7 @@ impl Runtime {
             anchor: first,
             delivery,
             lookup_text: binding.text,
+            dispatch: None,
             task_only: true,
         })
     }
@@ -250,11 +267,13 @@ impl Runtime {
         row: Option<&ExecutionUser>,
     ) -> Result<Option<UserBranch>, String> {
         let delivery = source.delivery;
-        let selector = row.map(|row| {
-            let mut selector = row.selector(&evidence.users);
+        let mut selector = row.map(|row| row.selector(&evidence.users));
+        if let Some(dispatch) = source.dispatch {
+            selector.get_or_insert_default().dispatch = Some(dispatch);
+        }
+        if let Some(selector) = &mut selector {
             selector.node_entry_end = evidence.entry_end;
-            selector
-        });
+        }
         let lookup_text = row.map_or(source.lookup_text, ExecutionUser::session_text);
         // Never locate an unlogged failed follow-up by text in an earlier
         // delivery, even if the two attempts share a millisecond.
@@ -506,6 +525,15 @@ impl TurnEvidence<'_> {
         source: &Source<'_>,
         request: &EditRequest<'_>,
     ) -> Result<Option<&ExecutionUser>, String> {
+        if source.dispatch.is_some() {
+            // This row supplies the output cut, not the authority to edit.
+            // The session reader verifies the dispatch at its writer boundary.
+            let row = self.users.first();
+            if row.is_some_and(|user| user.request_id.is_some()) || (self.retained && row.is_none()) {
+                return Err(NOT_RETAINED.into());
+            }
+            return Ok(row);
+        }
         let row = ExecutionUser::select(&self.users, request.offset, source.lookup_text, |id| {
             self.steers.by_id.get(id).is_some_and(|(_, text)| text.trim() == source.lookup_text.trim())
         })?;

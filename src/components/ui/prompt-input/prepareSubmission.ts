@@ -18,6 +18,20 @@ interface Submission {
   upload: typeof attachmentApi.writeWorkspaceFile;
 }
 
+// The preview, gallery and outgoing turn must agree on image numbers.
+// Recalled messages append to the visible draft, including its local files.
+export function composerAttachments(attachments: readonly ComposerDraftAttachment[], restoredImages: readonly ImageAttachment[]) {
+  const files: ComposerDraftAttachment[] = [];
+  const images: ({ item: ComposerDraftAttachment; mimeType: string } | { image: ImageAttachment })[] = [];
+  for (const item of attachments) {
+    const mimeType = visionImageMimeType(item.file);
+    if (mimeType) images.push({ item, mimeType });
+    else files.push(item);
+  }
+  for (const image of restoredImages) images.push({ image });
+  return { files, images };
+}
+
 type ImageInput = { image: ImageAttachment } | {
   file: File;
   mimeType: string;
@@ -37,8 +51,9 @@ export async function prepareImages(items: readonly ImageInput[], runId: string 
     remainingBytes -= item.image.data.length;
     return [];
   });
-  if (!pending.length) return images;
   const tooLarge = () => new Error(t('图片总大小超过单次请求限制，请减少图片数量后重试。'));
+  if (remainingBytes < 0) throw tooLarge();
+  if (!pending.length) return images;
   const { computePerImageBase64Budget, prepareVisionImageAttachment } = await import('../../../utils/imageCompress');
   const total = pending.reduce((sum, { file }) => sum + Math.ceil(file.size / 3) * 4, 0);
   const overflow = total > remainingBytes;
@@ -73,7 +88,7 @@ export async function prepareImages(items: readonly ImageInput[], runId: string 
  * draft may receive upload receipts; acceptance/removal stays with the caller. */
 export async function prepareSubmission({ attachments, restoredImages, repository, runId, target,
   drafts, key, isCurrent, upload }: Submission) {
-  const images: ImageInput[] = restoredImages.map(image => ({ image }));
+  const { files, images } = composerAttachments(attachments, restoredImages);
   const externalFiles: File[] = [];
   const fileMentions: string[] = [];
 
@@ -87,28 +102,28 @@ export async function prepareSubmission({ attachments, restoredImages, repositor
     return path;
   }
 
-  for (const item of attachments) {
+  for (const item of files) {
     if (!isCurrent()) return;
-    const mime = visionImageMimeType(item.file);
-    if (!mime) {
-      if (item.file.size > MAX_EXTERNAL_ATTACHMENT_BYTES) throw new Error(t('文件「{0}」超过 22 MB 上限。', item.file.name));
-      const path = await persist(item, target);
-      if (path === undefined) return;
-      externalFiles.push(item.file);
-      fileMentions.push(fileMention(path));
-      continue;
-    }
-    images.push({
-      file: item.file, mimeType: mime, src: item.imagePreview,
+    if (item.file.size > MAX_EXTERNAL_ATTACHMENT_BYTES) throw new Error(t('文件「{0}」超过 22 MB 上限。', item.file.name));
+    const path = await persist(item, target);
+    if (path === undefined) return;
+    externalFiles.push(item.file);
+    fileMentions.push(fileMention(path));
+  }
+  const inputs = images.map((entry): ImageInput => {
+    if ('image' in entry) return entry;
+    const { item, mimeType } = entry;
+    return {
+      file: item.file, mimeType, src: item.imagePreview,
       persist: () => {
         if (item.uploadedPath && item.uploadedContext?.repository === repository && item.uploadedContext?.runId === runId) {
           return item.uploadedPath;
         }
         return persist(item);
       },
-    });
-  }
-  const structuredImages = await prepareImages(images, runId, isCurrent);
+    };
+  });
+  const structuredImages = await prepareImages(inputs, runId, isCurrent);
   if (!structuredImages || !isCurrent()) return;
   return { structuredImages, externalFiles, fileMentions };
 }

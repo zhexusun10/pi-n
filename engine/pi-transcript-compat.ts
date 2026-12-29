@@ -180,6 +180,9 @@ export function readAcpTranscript(file: string, id: string, cwd: string) {
       userMessageIds.push(message.piNAcpMessageId);
     }
   }
-  return { file, model, thinkingLevel, userMessageIds,
-    messages: snapshot.getBranch().filter(entry => entry.type === 'message') };
+  // Detached results are display records too. Preserve branch order; the
+  // adapter matches them to their receipts, never to a model notification.
+  const messages = snapshot.getBranch().filter(entry => entry.type === 'message' ||
+    (entry.type === 'custom' && (entry.customType === SESSION.terminal || entry.customType === SESSION.stop)));
+  return { file, model, thinkingLevel, userMessageIds, messages };
 }

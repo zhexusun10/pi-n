@@ -59,13 +59,14 @@ async function app(handler, projects = [{ id: repository, path: repository, name
     for (const [key, value] of Object.entries(storageHints)) localStorage.setItem(scoped(key), JSON.stringify(value));
     if (connectedEvents) {
       // Connected but silent: only watchdog reads can discover durable changes.
-      window.EventSource = class {
+      window.EventSource = class extends EventTarget {
         static CLOSED = 2;
         constructor() {
+          super();
+          window.runtimeEvents = this;
           this.readyState = 0;
           setTimeout(() => { this.readyState = 1; this.onopen?.({}); }, 0);
         }
-        addEventListener() {}
         close() { this.readyState = 2; }
       };
     }
@@ -76,7 +77,7 @@ async function app(handler, projects = [{ id: repository, path: repository, name
     calls.push({ command, body });
     if (await handler(route, command, body)) return;
     const defaults = { bootstrap, history: fast, snapshot: fast, load_run: fast, snapshot_if_changed: fixturePoll(body, fast),
-      conversation_revisions: body.runIds?.map(() => 1),
+      conversation_catalog: bootstrap.conversations, conversation_revisions: body.runIds?.map(() => 1),
       get_execution_output: { runId: body.runId, executionId: body.executionId, content: "", startOffset: 0,
         nextOffset: 0, totalBytes: 0, complete: true, status: "completed" },
       get_file_changes: fixtureFileChanges(body),
@@ -379,6 +380,169 @@ async function integrationsPage(handleA2a, reducedMotion = 'reduce') {
   return { ...ui, card, setup };
 }
 
+test("Radius phone uses the slot left of the host without adding a toolbar or moving the slogan", { timeout: 35_000 }, async () => {
+  const { page, context } = await app(async () => false);
+  try {
+    await page.setViewportSize({ width: 390, height: 820 });
+    await context.route("https://workbench.invalid/**", async route => {
+      const { pathname, search } = new URL(route.request().url());
+      if (pathname.startsWith("/api/")) return route.fallback();
+      const response = await route.fetch({ url: origin + pathname + search });
+      await route.fulfill({ response });
+    });
+    await context.route("https://radius.earendil.com/test", route => route.fulfill({
+      contentType: "text/html",
+      body: `<!DOCTYPE html><style>body{margin:0}iframe{width:100vw;height:100vh;border:none}
+          header{position:fixed;inset:0 0 auto 48px;height:56px;background:white;z-index:1}</style>
+        <header>Piⁿ - Studio</header>
+        <script>
+          window.onmessage = e => {
+            if (e.data?.message?.kind !== "hello") return;
+            let sequence = 0;
+            window.layout = x => {
+              document.querySelector('header').style.left = x + 'px';
+              e.source.postMessage({ channel: "pi-host", message: {
+                kind: sequence ? "values" : "hello", version: 1, sequence: ++sequence,
+                values: { titlebarArea: { x: 164, y: 8, height: 48, width: 108 }, insets: { top: 56 },
+                  linkBase: location.origin + '/pi/test/server',
+                  regions: x ? [{ id: "pi-phone-switcher", x, y: 18, width: 108, height: 28 }] : [] },
+              } }, e.origin);
+            };
+            window.layout(48);
+          };
+        </script><iframe src="https://workbench.invalid/"></iframe>`,
+    }));
+    await page.goto("https://radius.earendil.com/test", { waitUntil: "domcontentloaded" });
+    const frame = page.frameLocator("iframe");
+    await frame.locator(".landing-screen .prompt-box-model-trigger-name").first().waitFor();
+    await frame.locator('html[data-radius-shell]').waitFor({ state: 'attached' });
+    await until(async () => await frame.locator('html').evaluate(el => el.style.getPropertyValue('--radius-top')) === '56px');
+    const toggle = frame.locator(".radius-sidebar-toggle");
+    for (const width of [320, 390, 430, 600]) {
+      await page.setViewportSize({ width, height: 820 });
+      await frame.locator(".landing-screen .prompt-box-model-trigger-name").first()
+        .evaluate(el => { el.textContent = "GPT-6.3 Astra extra long name"; });
+      const button = await toggle.boundingBox();
+      assert.deepEqual(button, { x: 8, y: 16, width: 32, height: 32 });
+      assert.equal((await frame.locator('.landing-screen').boundingBox()).y, 56);
+      const offsets = await frame.locator('.landing-title-copy').evaluate(copy =>
+        [...copy.querySelectorAll('.landing-title, .landing-subtitle')].map(line =>
+          line.getBoundingClientRect().left - copy.getBoundingClientRect().left));
+      assert.deepEqual(offsets, [0, 2, 2.5], 'preserve the original left-aligned slogan');
+      const controls = await frame.locator(".landing-screen .prompt-box-actions-row").evaluate(row =>
+        [".prompt-box-left-actions", ".prompt-box-mode-selector", ".prompt-box-send-btn"].map(key => {
+          const rect = row.querySelector(key).getBoundingClientRect();
+          return { mid: rect.top + rect.height / 2, right: rect.right };
+        }));
+      assert.ok(controls.every(c => Math.abs(c.mid - controls[0].mid) < 2 && c.right <= width));
+    }
+    await toggle.click();
+    await frame.locator('[data-run-id="fast"]').click();
+    const pane = frame.locator(".conversation-pane");
+    await pane.waitFor();
+    assert.equal((await pane.boundingBox()).y, 56);
+    assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+    await page.evaluate(() => window.layout(95));
+    await until(async () => (await toggle.boundingBox())?.x === 55);
+    await toggle.click();
+    await frame.locator('[data-run-id="fast"]').waitFor();
+    await toggle.click();
+    assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+    await page.evaluate(() => window.layout(0));
+    await toggle.waitFor({ state: "hidden" });
+    await frame.locator(".sidebar-expand").click();
+    await frame.locator('[data-run-id="fast"]').waitFor();
+  } finally { await context.close(); }
+});
+
+test("a new remote conversation appears without reloading or replacing the local draft", async () => {
+  let rows = bootstrap.conversations;
+  const { context, page, errors, calls } = await app(async (route, command) => {
+    if (command !== "conversation_catalog") return false;
+    await route.fulfill({ json: { result: rows } });
+    return true;
+  }, undefined, undefined, true);
+  try {
+    await page.locator('[data-run-id="fast"]').waitFor();
+    const composer = page.locator('.landing-screen textarea:visible').first();
+    await composer.fill('Keep this draft');
+    await until(() => calls.some(c => c.command === 'conversation_catalog'));
+    rows = [{ ...summary(fast), runId: 'phone', title: 'Sent from another client' }, ...rows];
+    await page.evaluate(() => window.runtimeEvents.dispatchEvent(new MessageEvent('snapshot_changed', {
+      data: JSON.stringify({ runId: 'phone', version: '1' }),
+    })));
+    await page.locator('[data-run-id="phone"]').waitFor();
+    assert.equal(await composer.inputValue(), 'Keep this draft');
+    assert.equal(calls.filter(c => c.command === 'bootstrap').length, 1);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("Radius login opens the shared OAuth panel without enabling remote access", async () => {
+  const { context, page, calls } = await app(async (route, command, body) => {
+    if (command !== 'provider_auth') return false;
+    let result;
+    if (body.operation === 'catalog') result = { ...catalog, providers: [...catalog.providers,
+      { id: 'radius', name: 'Radius', configured: false, methods: [{ id: 'oauth', name: 'OAuth' }] }] };
+    else if (body.operation === 'radius_settings') result = { enabled: false, status: 'off' };
+    else if (['login', 'poll'].includes(body.operation)) result = {
+      id: 'radius-test', provider: 'radius', status: 'pending', events: [], error: null,
+      prompt: { id: 'method', type: 'select', message: 'Choose Radius sign-in', options: [{ id: 'browser', label: 'Browser' }] },
+    };
+    else return false;
+    await route.fulfill({ json: { result } });
+    return true;
+  });
+  try {
+    await openSettings(page);
+    await page.getByRole('navigation').getByRole('button', { name: 'Integrations', exact: true }).click();
+    await page.getByRole('button', { name: 'Sign in to Radius', exact: true }).click();
+    await page.getByText('Choose Radius sign-in', { exact: true }).first().waitFor();
+    const withinDialog = () => page.locator('.settings-modal').evaluate(dialog => {
+      const box = dialog.getBoundingClientRect();
+      const header = dialog.querySelector('header').getBoundingClientRect();
+      const footer = dialog.querySelector('footer').getBoundingClientRect();
+      return header.top >= box.top && Math.abs(box.bottom - footer.bottom) < 3;
+    });
+    await until(withinDialog);
+    await page.getByRole('navigation').getByRole('button', { name: 'Integrations', exact: true }).click();
+    assert.equal(await withinDialog(), true);
+    assert.deepEqual(calls.find(c => c.body.operation === 'login').body,
+      { version: 1, operation: 'login', provider: 'radius', method: 'oauth' });
+    assert.ok(!calls.some(c => c.body.operation === 'configure_radius'));
+  } finally { await context.close(); }
+});
+
+test("Radius access uses the Provider login and only enables the current workbench on request", async () => {
+  let enabled = false;
+  const url = "https://radius.earendil.com/pi/test/owner";
+  const { context, page, calls, errors } = await app(async (route, command, body) => {
+    if (command !== 'provider_auth') return false;
+    if (body.operation === 'configure_radius') enabled = body.enabled;
+    const result = body.operation === 'catalog' ? { ...catalog, providers: [...catalog.providers,
+      { id: 'radius', name: 'Radius', authType: 'oauth', configured: true, methods: [{ id: 'oauth', name: 'OAuth' }] }] }
+      : body.operation === 'radius_settings' || body.operation === 'configure_radius'
+        ? enabled ? { enabled, status: 'online', url } : { enabled, status: 'off' } : null;
+    if (!result) return false;
+    await route.fulfill({ json: { result } });
+    return true;
+  });
+  try {
+    await openSettings(page);
+    await page.getByRole('navigation').getByRole('button', { name: 'Integrations', exact: true }).click();
+    const toggle = page.getByRole('checkbox', { name: 'Radius remote access' });
+    await toggle.waitFor();
+    assert.equal(enabled, false);
+    await toggle.click();
+    await page.getByText(url, { exact: true }).waitFor();
+    await toggle.click();
+    await page.getByText(url, { exact: true }).waitFor({ state: 'hidden' });
+    assert.deepEqual(calls.filter(c => c.body.operation === 'configure_radius').map(c => c.body),
+      [true, false].map(enabled => ({ version: 1, operation: 'configure_radius', enabled })));
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("A2A setup separates directions, copies setup values and stays independent of ACP", async () => {
   let enabled = false;
   const { context, page, errors, calls, card, setup } = await integrationsPage((route, body) => {
@@ -400,7 +564,7 @@ test("A2A setup separates directions, copies setup values and stays independent 
       const title = row.querySelector('strong');
       return [row.offsetHeight, title.getBoundingClientRect().left, getComputedStyle(title).fontSize];
     }));
-    assert.equal(rows.length, 2);
+    assert.equal(rows.length, 3);
     assert.deepEqual(rows[1], rows[0], 'A2A and ACP use the same compact row and title alignment');
     await setup.click();
     await card.getByText('reviewer', { exact: true }).waitFor();
@@ -659,6 +823,15 @@ test("Integrations enables optional ACP without installing T3, copies the comman
   } } } };
   const idleSave = Promise.withResolvers();
   const { context, page, errors, calls } = await app(async (route, command, body) => {
+    if (command === 'provider_auth' && body.operation === 'catalog') {
+      await route.fulfill({ json: { result: { ...catalog, providers: [...catalog.providers,
+        { id: 'radius', name: 'Radius', configured: true, authType: 'oauth', methods: [{ id: 'oauth', name: 'OAuth' }] }] } } });
+      return true;
+    }
+    if (command === 'provider_auth' && body.operation === 'radius_settings') {
+      await route.fulfill({ json: { result: { enabled: false, status: 'off' } } });
+      return true;
+    }
     if (command !== 'provider_auth' || !['acp_settings', 'configure_acp'].includes(body.operation)) return false;
     if (body.operation === 'configure_acp') {
       if (body.change.idleMinutes === 1) await idleSave.promise;
@@ -757,7 +930,7 @@ test('Integrations adds T3 only on click and offers a single executable in deskt
     await add.waitFor();
     await page.clock.fastForward(6000);
     assert.equal(statuses.length, 3, 'polling must not touch T3');
-    assert.equal(await card.getByRole('checkbox').count(), 2, 'only ACP and A2A access are visible; trust is advanced');
+    assert.equal(await card.getByRole('checkbox').count(), 3, 'ACP, A2A and Radius are visible; trust is advanced');
     await add.click();
     await card.getByText(/Open T3 Code once/).waitFor();
     await add.click();
@@ -949,6 +1122,48 @@ test("Harness offers four Code Mode options and persists the OpenAI override ind
   } finally { refresh.resolve(); reopen.resolve(); await context.close(); }
 });
 
+test("Fast and Web Search fade and scale in both directions and release focus on exit", async () => {
+  const extensions = [{ id: "pi-n:fast", name: "Fast" }, { id: "npm:pi-better-web-search", name: "Web Search" }]
+    .map(entry => ({ ...entry, bundled: true, enabled: true, required: false, source: "fixture", path: "test" }));
+  const { context, page } = await app(async (route, command, body) => {
+    if (command !== "pi_extensions" || body.operation === "mcp_catalog") return false;
+    const result = body.operation === "catalog" ? { extensions, globalDirectory: "test" }
+      : { providers: [], blocked: false, locked: null, publicAllowed: false, search: null, fetch: null };
+    await route.fulfill({ json: { result } });
+    return true;
+  }, undefined, undefined, false, "no-preference");
+  try {
+    await openSettings(page);
+    for (const { name } of extensions) {
+      const configure = page.getByRole("button", { name: "Configure " + name });
+      await configure.focus();
+      const frames = await configure.evaluate(async button => {
+        const sample = async closing => {
+          for (let i = 0; i < 30; i++) {
+            await new Promise(requestAnimationFrame);
+            const backdrop = document.querySelector(".extension-config-backdrop");
+            if (!backdrop || backdrop.inert !== closing) continue;
+            const opacity = Number(getComputedStyle(backdrop).opacity);
+            const dialog = backdrop.querySelector('[role="dialog"]');
+            const scale = dialog.getBoundingClientRect().width / dialog.offsetWidth;
+            if (opacity > 0 && opacity < 1 && scale < 0.9999) return true;
+          }
+          return false;
+        };
+        button.click();
+        const entered = await sample(false);
+        const close = document.querySelector(".extension-config-close");
+        const backdrop = close.closest(".extension-config-backdrop");
+        for (let i = 0; i < 30 && getComputedStyle(backdrop).opacity !== "1"; i++) await new Promise(requestAnimationFrame);
+        close.click();
+        return [entered, await sample(true), document.activeElement === button];
+      });
+      assert.deepEqual(frames, [true, true, true], name);
+      await page.locator(".extension-config-backdrop").waitFor({ state: "detached" });
+    }
+  } finally { await context.close(); }
+});
+
 test("Fast uses the standard extension actions and configures scope separately from Add", async () => {
   const entry = { id: "pi-n:fast", name: "pi-n-fast", source: "pi-n:fast", path: "fast.ts", required: false, bundled: true, enabled: false, fastScope: "session" };
   const writes = [];
@@ -1032,6 +1247,53 @@ test("Web Search dropdown skips unavailable routes and stays clickable above the
     assert.deepEqual(changes[1], { action: "preferred_provider", value: null });
     assert.equal(await field.innerText(), "Auto");
     await page.getByText(/Exa handles search and fetch exclusively/).waitFor();
+  } finally { await context.close(); }
+});
+
+test("Web Search distinguishes public access from local keys and confirms removal on narrow screens", async () => {
+  const extension = { id: "npm:pi-better-web-search", name: "Web Search", source: "npm", path: "search.ts", required: false, bundled: true, enabled: true };
+  const changes = [];
+  let publicAllowed = true, local = false;
+  const { context, page } = await app(async (route, command, body) => {
+    if (command !== "pi_extensions" || body.operation === "mcp_catalog") return false;
+    if (body.operation === "configure_web_search") {
+      changes.push(body.change);
+      if (body.change.action === "public") publicAllowed = body.change.value;
+      else local = body.change.action === "save_key";
+    }
+    const provider = { id: "keenable", name: "Keenable", enabled: true, fetch: true, available: publicAllowed || local,
+      selectable: publicAllowed || local, public: publicAllowed && !local, source: local ? "local" : null };
+    const result = body.operation === "catalog" ? { extensions: [extension], globalDirectory: "test" }
+      : { providers: [provider], publicAllowed, blocked: false, locked: null, search: null, fetch: null };
+    await route.fulfill({ json: { result } });
+    return true;
+  });
+  try {
+    await openSettings(page);
+    await page.getByRole("button", { name: "Configure Web Search" }).click();
+    await page.setViewportSize({ width: 360, height: 640 });
+    const dialog = page.getByRole("dialog", { name: "Web Search settings" });
+    const button = name => dialog.getByRole("button", { name, exact: true });
+    await dialog.getByText("Public endpoint", { exact: true }).waitFor();
+    await dialog.getByRole("checkbox", { name: "Allow the public endpoint" }).uncheck();
+    await dialog.getByText("0 of 1 available").waitFor();
+    await button("Enter key").click();
+    assert.ok(await button("Save").isDisabled());
+    const input = dialog.getByLabel("Keenable API Key");
+    assert.equal(await input.getAttribute("type"), "password");
+    await input.fill("fixture-key");
+    await button("Save").click();
+    await dialog.getByText("1 of 1 available").waitFor();
+    await button("Remove local key for Keenable").click();
+    assert.equal(changes.length, 2);
+    assert.ok(await dialog.locator(".extension-config-body").evaluate(el => el.scrollWidth <= el.clientWidth));
+    await button("Confirm removal").click();
+    await dialog.getByText("0 of 1 available").waitFor();
+    assert.deepEqual(changes, [
+      { action: "public", value: false },
+      { action: "save_key", provider: "keenable", value: "fixture-key" },
+      { action: "remove_key", provider: "keenable" },
+    ]);
   } finally { await context.close(); }
 });
 
@@ -1874,7 +2136,7 @@ test("paused sidebar cards stop pulsing after writers drain even with dirty desc
 });
 
 test("an unavailable card stays dormant until opened and then reports live publication phases", { timeout: 30_000 }, async () => {
-  const restored = { ...fast, ...runFixture("damaged", 1, { live: true, active: true, activity: ["publishing"] }), planType: "graph", phase: "publishing", approved: true,
+  const restored = { ...fast, ...runFixture("damaged", 1, { live: true, active: true, activity: ["publishing"], workbench: { publication: "publishing" } }), planType: "graph", phase: "publishing", approved: true,
     originalGoal: "Publish", graph: { nodes: [{ id: "task", task: "Publish" }], edges: [] },
     nodes: { task: { status: "completed", revision: 1 } },
     publication: { repository, heads: ["task"], status: "publishing", startedAt: 1 } };

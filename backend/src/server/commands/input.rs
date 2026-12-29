@@ -168,6 +168,7 @@ inputs! {
     ComposerExecute { runId: Id, instance: Id, commandId: Uuid, text: Text; node: Node, executionId: Id, planningId: Id }
     ComposerAnswer { runId: Id, instance: Id, commandId: Uuid, response: Object; node: Node, executionId: Id, planningId: Id }
     Provider { version: Version; }
+    RadiusConfig { version: Version, enabled: Bool; }
     A2aConfig { version: Version, enabled: Bool; }
     AcpConfig { version: Version, change: Object; }
     ProviderCatalog { version: Version; refresh: Bool }

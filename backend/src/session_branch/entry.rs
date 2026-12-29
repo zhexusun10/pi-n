@@ -132,6 +132,10 @@ impl<'a> Row<'a> {
         self.message.as_ref()?.role.as_deref()
     }
 
+    pub(super) fn startup_metadata(&self) -> bool {
+        !self.input.starts_turn() && super::is_startup_metadata(&self.kind, self.custom_type.as_deref(), self.role())
+    }
+
     pub(super) fn completed_reply(&self) -> bool {
         self.role() == Some("assistant") && !matches!(
             self.message.as_ref().and_then(|m| m.stop_reason.as_deref()),

@@ -189,7 +189,12 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
         // rejection can restore the draft or report a send failure.
         if (delivery.outcome === "unknown") return true;
         const { receipt, sent: accepted, recovered } = delivery;
-        if (recovered && kind !== "continue") return true;
+        // A read-back can prove the exact intervention even when the write
+        // reply was lost. Only a retained new turn can release the original
+        // pause; a queued message or a steer cannot authorize a resume.
+        const intervention = kind === "intervene" && accepted?.type === "invalidated" && accepted.human &&
+          !receipt.executionHistory?.removedInputSequences.includes(accepted.sequence);
+        if (recovered && kind !== "continue" && !intervention) return true;
         if (bindTiming) {
           const next = [...receipt.executions].reverse().find(item => item.node === node);
           if (next && !state.executions.some(item => item.id === next.id)) bindTiming(receipt.runId, next.id);
@@ -212,7 +217,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
           const latest = latestMergerFor(current, target.executionId);
           if (accepted && accepted.execution_id !== latest?.id) return true;
         }
-        const resume = kind === "continue" || (accepted && accepted.type !== "node_messaged");
+        const resume = kind === "continue" || intervention || (kind === "steer" && accepted);
         const snapshot = resume && cursor.resume && cursor.recoverySequence
           ? await resumeAcceptedConversation(receipt, generation, { runId, recoverySequence: cursor.recoverySequence }, cursor.resume) : receipt;
         if (kind === "continue" && isCurrent() && selectedMergerId === target.executionId) {
@@ -276,7 +281,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
   };
 
   const { handleEditMessageSubmit, retryPlannerReplacement } = useConversationEdits({
-    conversation, state, routeType, setSelectedMergerId, sessionEntries, effectiveMessages,
+    conversation, connection: snapshots.connection, state, routeType, setSelectedMergerId, sessionEntries, effectiveMessages,
     ownsEdit: (session, cursor) => {
       const view = snapshots.getView();
       if (runNavigation.pendingId !== null || view.runId !== session.runId || snapshots.isDeleted(session.runId)) return false;

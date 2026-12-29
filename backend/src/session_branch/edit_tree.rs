@@ -77,6 +77,7 @@ pub(super) struct EditTree {
 
 pub(super) enum ReadFor<'a> {
     Selection(&'a str, bool),
+    Dispatch(&'a str, DispatchSelector),
     Followup(&'a [ExecutionUser], &'a [u8; 20]),
     /// The dispatch cursor proved the prompt unread. Keep the exact
     /// failure-time leaf, including any prior edits or inherited history.
@@ -249,6 +250,8 @@ impl EditTree {
         let mut hash = Sha1::new();
         let mut index = WriterIndex::default();
         let mut selection = None;
+        let mut dispatch = None;
+        let mut bound = false;
         let mut followup = None;
         let mut pending = None;
         let mut allow_empty = false;
@@ -256,6 +259,10 @@ impl EditTree {
         let mut retry = None;
         match purpose {
             ReadFor::Selection(text, planner) => selection = Some((text, planner)),
+            ReadFor::Dispatch(text, target) => {
+                selection = Some((text, false));
+                dispatch = Some((target.cursor, target.turn_id.to_string()));
+            }
             ReadFor::Followup(delivered, seal) => {
                 if delivered.is_empty() || file.parent.is_some() || file.inherited_count.is_some() {
                     return Err(CHANGED.into());
@@ -306,11 +313,22 @@ impl EditTree {
             let row = Row::parse(&line, projection)?;
             let position = index.topology.entries.len();
             index.topology.push(&row)?;
+            // Verify the receipt in the same file pass that pins the cut.
+            let selected = if let Some((cursor, id)) = &dispatch {
+                let end = len - file.header_len;
+                let at_input = TurnReceipt::Node(id).select_for_edit(
+                    &row, *cursor, end - size as u64, end, bound,
+                )?;
+                bound |= at_input;
+                at_input
+            } else {
+                row.input.user_message()
+            };
             if let Some((delivered, _)) = &mut followup {
                 if row.input.persisted_user() {
                     row.message.ok_or(CHANGED)?.verify_delivery(&row.id, delivered)?;
                 }
-            } else if let Some((text, planner)) = selection.filter(|_| row.input.user_message()) {
+            } else if let Some((text, planner)) = selection.filter(|_| selected) {
                 users.insert(position, row.message.ok_or(CHANGED)?.project(text, planner));
             }
             index.leaf_timestamp.clear();

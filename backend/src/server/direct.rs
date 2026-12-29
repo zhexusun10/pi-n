@@ -48,19 +48,7 @@ fn preflight(input: &DirectRequest) -> ApiResult<()> {
     if config.engine != "pi" || config.pi_command.trim().is_empty() {
         return Err(ApiError::invalid("Direct requires a configured Pi engine"));
     }
-    for image in input.images.iter().flatten() {
-        let bytes = crate::codec::decode_base64(
-            &image.data, false, crate::attachment_inputs::MAX_ATTACHMENT_IMAGE_BYTES as usize,
-        ).map_err(|_| ApiError::invalid("Invalid or oversized image"))?;
-        // A prepared Pi call binds the exact MIME spelling and bytes.
-        // The preview renderer's raster formats do not define this contract.
-        if image.r#type != "image" || bytes.is_empty()
-            || !image.mime_type.split_once('/').is_some_and(|(kind, subtype)|
-                kind.eq_ignore_ascii_case("image") && !subtype.trim().is_empty())
-        {
-            return Err(ApiError::invalid("Invalid image input"));
-        }
-    }
+    validate_message_images(input.images.as_deref())?;
     crate::workspace::validate_binding(std::path::Path::new(&config.repository))?;
     validate_models(&ExecutionConfig::from(config), opening::provider_catalog)?;
     Ok(())

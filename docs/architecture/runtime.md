@@ -758,9 +758,13 @@ on the current path. It cannot stand in for a later Planner dispatch.
 A node edit has three distinct owners:
 
 1. **History.** `runtime/messaging/edit.rs` resolves the user in the original
-   delivery log and Pi tree. `ConversationEdited.from_execution_id` owns
-   the cut. A retry may have delivered the original claim, but its byte
-   cursor cannot address the earlier log. The exclusive Pi entry index,
+   delivery log and Pi tree. For a prepared Direct turn, an edit without
+   a log offset addresses the bound dispatch. The Pi reader checks its exact
+   turn ID at the recorded session byte boundary. A Steer in that execution
+   has a separate log offset, even when both inputs have empty text.
+   `ConversationEdited.from_execution_id` owns the cut. A retry may have
+   delivered the original claim, but its byte cursor cannot address the
+   earlier log. The exclusive Pi entry index,
    log end and retained Steer sequences bound later edits. Subsequent cuts
    cannot restore discarded receipts.
 2. **Writer.** `Snapshot::node_edit_writer` selects the authorized attempt.

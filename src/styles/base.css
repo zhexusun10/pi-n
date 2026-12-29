@@ -420,6 +420,20 @@ h3 {
   flex-direction: column;
 }
 
+/* The Radius frame spans the whole viewport, underneath its own controls.
+   Inset the shell once; do not pad individual messages or scroll anchors. */
+:root[data-radius-shell] {
+  --radius-top: 48px;
+  --radius-right: 0px;
+  --radius-bottom: 0px;
+  --radius-left: 0px;
+  --desktop-titlebar-inset: var(--radius-top);
+}
+
+:root[data-radius-shell] .app-background-root {
+  padding: var(--radius-top) var(--radius-right) var(--radius-bottom) var(--radius-left);
+}
+
 /* Expose the native material only after both Mica and its tint are ready. */
 :root[data-windows-titlebar-mica][data-windows-theme-ready],
 :where(html[data-windows-titlebar-mica][data-windows-theme-ready]) body,

@@ -119,6 +119,40 @@ export class ConversationIndex {
     }, { stored: cache });
   }
 
+  // Other pages can start Runs without publishing a local opening. Only
+  // insert unseen cards: a catalog read must not replace optimistic drafts,
+  // local order, user labels, or the current conversation.
+  discover(summaries: ConversationSummary[], since: number) {
+    if (!this.snapshots.connected(since)) return [];
+    const current = this.state;
+    const known = new Set(Object.values(current.workspaceRuns).flat());
+    const added = summaries.filter(({ runId, repository }) => {
+      if (!runId || runId.startsWith("pending-") || known.has(runId) || this.snapshots.isDeleted(runId)) return false;
+      const owner = workspaceKey(repository);
+      if (!owner || owner === "default") return false;
+      known.add(runId);
+      return true;
+    });
+    if (!added.length) return added;
+    const pinned = new Set(Object.keys(current.pinnedRuns));
+    const { runs } = reconcileWorkspaceConversations(added);
+    const workspaceRuns = { ...current.workspaceRuns };
+    for (const [owner, ids] of Object.entries(runs)) {
+      workspaceRuns[owner] = partitionRunsByPinned([...ids, ...(current.workspaceRuns[owner] ?? [])], pinned);
+    }
+    const runLabels = { ...current.runLabels };
+    const runModes = { ...current.runModes };
+    const runUpdatedAt = { ...current.runUpdatedAt };
+    for (const { runId, title, planType, updatedAt } of added) {
+      runLabels[runId] = truncateRunLabel(title);
+      if (planType === "serial" || planType === "graph") runModes[runId] = planType;
+      if (updatedAt) runUpdatedAt[runId] = updatedAt;
+    }
+    this.snapshots.seedSummaries(added, since);
+    this.commit({ ...this.ordered(workspaceRuns), runLabels, runModes, runUpdatedAt });
+    return added;
+  }
+
   // Normal sends only maintain existing custom order. An explicit drag or
   // pin starts custom order even if the card is already in the right slot.
   private ordered(workspaceRuns: WorkspaceRuns, forceOwner?: string) {
@@ -205,7 +239,9 @@ export class ConversationIndex {
   syncSnapshotLabel = (snapshot: Snapshot) => {
     if (!snapshot.runId || snapshot.runId.startsWith("pending-")) return;
     const label = snapshot.title?.trim() || snapshot.originalGoal;
-    if (label) this.setLabel(snapshot.runId, truncateRunLabel(label));
+    // An empty opening is authoritative too: an edit can remove the caption
+    // while retaining the images. Never keep the previous branch's text.
+    this.setLabel(snapshot.runId, truncateRunLabel(label));
   };
 
   rememberMode = (id: string, mode: PlanMode) => {

@@ -212,7 +212,7 @@
   display: flex;
   flex-direction: column;
   padding: 0;
-  overflow: hidden;
+  overflow: clip;
   background: var(--bg-canvas);
 }
 
@@ -1523,6 +1523,19 @@
   padding: 8px 12px;
   font-size: 12px;
 }
+.radius-settings { margin-top: 10px; }
+.radius-settings .acp-command {
+  padding: 8px 16px;
+  border-top: var(--border-width) solid var(--border-subtle);
+}
+.radius-settings .acp-command code {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.radius-settings .settings-toggle-row { cursor: default; }
+.radius-settings .radius-login { display: flex; justify-content: flex-end; padding: 0 16px 12px; }
+.radius-settings button { flex-shrink: 0; }
 .acp-command + .acp-command { border-top: var(--border-width) solid var(--border-subtle); }
 .acp-command > span { flex: 0 0 72px; color: var(--text-secondary); }
 .acp-command code { flex: 1; overflow-wrap: anywhere; min-width: 0; user-select: text; }

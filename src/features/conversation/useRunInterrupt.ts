@@ -1,6 +1,7 @@
 import { latestMergerFor } from "../../lib/graphNodeIdentity";
 import { useCallback } from "react";
 import { captureDecision, currentObservation, sameVisit } from "../../lib/runCapabilities";
+import { readConfirmedRun } from "./application/runPublication";
 import { directStopTarget, openingStop } from "../../services/runControls";
 import type { RunForeground } from "../../hooks/useRunForeground";
 import type { Snapshot } from "../../types";
@@ -21,7 +22,7 @@ interface PlannerInterrupt {
 /** Resolve a click against the submitted opening or its observed writer.
  * Planner cancellation additionally owns the live stream for its attempt. */
 export function useRunInterrupt(state: Snapshot, workbench: Pick<ConversationWorkbench, "starts" | "routeType">, snapshots: RunSnapshotStore,
-  conversation: Pick<ConversationPort, "control">, foreground: Pick<RunForeground, "foregroundGeneration" | "setError">,
+  conversation: Pick<ConversationPort, "control" | "snapshotForRun">, foreground: Pick<RunForeground, "foregroundGeneration" | "setError">,
   planner?: PlannerInterrupt) {
   const { starts, routeType } = workbench;
   const { attached, pendingStarts } = starts;
@@ -65,6 +66,13 @@ export function useRunInterrupt(state: Snapshot, workbench: Pick<ConversationWor
         // Each Stop names a dispatch, writer or Planner attempt. An unrelated
         // commit does not change that address or authorize a replacement.
         if (!sameVisit(observed, view, foregroundGeneration.current) || !currentObservation(view, snapshots.latest(runId))) return;
+        // Only a confirmed Stop can start draft recovery. A background
+        // refresh alone cannot return the stopped queue to this click.
+        const connection = snapshots.connection;
+        const readStopped = (error: unknown) => {
+          if (snapshots.isDeleted(runId)) throw error;
+          return readConfirmedRun(error, conversation, runId, connection);
+        };
         if (targetNode) {
           if (!executionId) return;
           const writer = kind === "merger"
@@ -72,8 +80,7 @@ export function useRunInterrupt(state: Snapshot, workbench: Pick<ConversationWor
             : view.executions.filter(item => item.node === targetNode).at(-1);
           if (writer?.id !== executionId || writer.node !== targetNode || writer.status !== "running" || writer.completedAt != null) return;
           const fields = { runId, node: targetNode, executionId };
-          stoppedSnapshot = kind === "merger" ? await conversation.control("stop_merger", fields)
-            : await conversation.control("stop", fields);
+          stoppedSnapshot = await conversation.control(kind === "merger" ? "stop_merger" : "stop", fields).catch(readStopped);
         } else if (turn) {
           const target = turn.target(view);
           if (!target) return;
@@ -81,7 +88,7 @@ export function useRunInterrupt(state: Snapshot, workbench: Pick<ConversationWor
         } else {
           const target = directStopTarget(state);
           if (!target) return;
-          stoppedSnapshot = await conversation.control("stop", { runId, ...target });
+          stoppedSnapshot = await conversation.control("stop", { runId, ...target }).catch(readStopped);
         }
       }
       // Keep the stream attached if the service rejects a stale Stop.

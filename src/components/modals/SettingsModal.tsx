@@ -424,6 +424,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
       window.removeEventListener("focus", syncPermission);
     };
   }, [isOpen]);
+  const oauthRef = useRef<(id: string) => void>(null);
+  const radius = catalog?.providers.find(provider => provider.id === "radius");
   const [catalogBusy, setCatalogBusy] = useState(() => !providerAuth.getCachedCatalog());
   const usageOptions = [
     ["codex", t("显示 Codex 剩余额度"), t("登录 OpenAI Codex 后，在侧栏底部显示额度环。仅支持Codex登陆，OpenAI登陆不支持。")],
@@ -698,7 +700,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
 
             <div className="settings-sections" ref={sectionsRef}>
             <section className="settings-card" aria-labelledby="provider-settings-title">
-              <ProviderSettings onCatalogChange={setCatalog} onBusyChange={setCatalogBusy} />
+              <ProviderSettings oauthRef={oauthRef} onCatalogChange={setCatalog} onBusyChange={setCatalogBusy} />
             </section>
 
             <section className="settings-card" aria-labelledby="role-model-settings-title">
@@ -1495,7 +1497,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
               <AutostartSettings disabled={saving} active={isOpen} />
             </section>
 
-            <AcpIntegrationSettings disabled={saving} />
+            <AcpIntegrationSettings disabled={saving} radius={{
+              signedIn: radius?.configured === true && radius.authType === "oauth",
+              start: !catalogBusy && radius?.methods.some(method => method.id === "oauth")
+                ? () => oauthRef.current?.("radius") : undefined,
+            }} />
 
             <UpdateSettings disabled={saving} focusUpdate={focusUpdate} />
 

@@ -390,6 +390,14 @@ pub(super) fn handle_http_request_with_options(
                 return;
             }
         };
+        // A relayed browser can use the workbench, but only a local page
+        // can enable remote access. This marker only restricts permissions.
+        if command == "provider_auth" && body["operation"] == "configure_radius"
+            && request.headers().iter().any(|h| h.field.equiv("X-Pi-N-Relay"))
+        {
+            respond_closed(request, 403, &[], b"Local configuration only");
+            return;
+        }
         // Looking up the owner can attach a lazy registry. Reject malformed
         // identity envelopes before that step, even on a cold connection.
         let Ok(receipts) = receipt_owner(service) else {

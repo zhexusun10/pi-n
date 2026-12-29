@@ -24,6 +24,17 @@ function workerEnvironment(cwd) {
     PI_N_ORIGINAL_ROOT: cwd, PI_N_WORKSPACE_ROOT: cwd, PI_N_SOURCE_ALIAS: cwd };
 }
 
+// On Windows, V8's delayed Wasm cache task (also used by fetch) can wake
+// the event loop after Node closes its async handle. Use threshold-only
+// caching, as in Node 22, until nodejs/node#61999 (24.20 and 26.7).
+function workerNodeArgs() {
+  if (process.platform !== 'win32') return [];
+  const [major, minor] = process.versions.node.split('.').map(Number);
+  const affected = major === 23 || (major === 24 && minor < 20) ||
+    major === 25 || (major === 26 && minor < 7);
+  return affected ? ['--wasm-caching-timeout-ms=0'] : [];
+}
+
 export class PiRpc {
   pending = new Map();
   sequence = 0;
@@ -32,7 +43,7 @@ export class PiRpc {
     const session = a2a === 'catalog'
       ? ['--no-session', ...(model ? ['--model', model] : [])]
       : ['--session-dir', directory, ...(file ? ['--session', file] : ['--session-id', id])];
-    const child = this.child = spawn(process.execPath, [entry, '--pi-n-acp-worker', '--mode', 'rpc',
+    const child = this.child = spawn(process.execPath, [...workerNodeArgs(), entry, '--pi-n-acp-worker', '--mode', 'rpc',
       ...session, trusted ? '--approve' : '--no-approve', '--no-themes'], {
       cwd, env: workerEnvironment(cwd), stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
     });

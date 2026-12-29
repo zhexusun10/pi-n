@@ -52,6 +52,7 @@ impl Input {
             _ => return Err("Invalid steer request ID".into()),
         };
         let images = request.images.filter(|items| !items.is_empty());
+        validate_message_images(images.as_deref())?;
         let instruction = request.instruction.as_deref()
             .or_else(|| (action == ControlAction::Intervene).then_some(""))
             .map(str::trim)

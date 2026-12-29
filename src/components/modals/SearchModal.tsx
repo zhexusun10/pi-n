@@ -8,7 +8,7 @@ import { usesAppleShortcuts } from "../../services/desktopPlatform";
 import { historyApi } from "../../services/backend/history";
 import type { ConversationSearchMatch } from "../../services/apiContract.generated";
 import { useDialogFocus } from "../../hooks/useDialogFocus";
-import { formatManagedAttachmentDisplayLabel } from "../../utils/attachmentPath";
+import { conversationTitle } from "../../features/conversation/domain/conversationTitle";
 import { sidebarScrollbarProps } from "../ui/edgeScrollbar";
 import { dialogVeilMotion, largeDialogMotion } from "./dialogMotion";
 
@@ -16,7 +16,6 @@ export interface SearchModalProps {
   repository: string;
   currentRunId?: string;
   archivedRunIds?: ReadonlySet<string>;
-  runLabels?: Record<string, string>;
   onClose: () => void;
   onSelectMatch: (match: ConversationSearchMatch) => void;
 }
@@ -27,7 +26,6 @@ export function SearchModal({
   repository,
   currentRunId,
   archivedRunIds,
-  runLabels,
   onClose,
   onSelectMatch,
 }: SearchModalProps) {
@@ -294,10 +292,7 @@ export function SearchModal({
                 const isActive = index === activeIndex;
                 const isCurrent = Boolean(currentRunId && match.runId === currentRunId);
                 const isArchived = Boolean(archivedRunIds?.has(match.runId));
-                const rawTitle = match.conversationTitle || runLabels?.[match.runId] || "";
-                const title = rawTitle
-                  ? formatManagedAttachmentDisplayLabel(rawTitle)
-                  : `Graph ${match.runId.slice(0, 8)}`;
+                const title = conversationTitle(match.runId, match.conversationTitle, match.planType);
 
                 return (
                   <button

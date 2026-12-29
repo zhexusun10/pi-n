@@ -279,9 +279,8 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       return () => clearTimeout(timer);
     }, [value]);
 
-    // Clear the visible input as soon as submission begins, without discarding
-    // its rollback draft (or notifying the draft owner of acceptance) early.
-    // Rejection reveals the exact draft again; identity changes invalidate it.
+    // The submission owns its rollback copy. Hide it while this composer
+    // awaits acceptance; another visit can already own the next draft.
     const draftText = value !== undefined && onChange ? value : internalValue;
     const currentText = isAwaitingAcceptance ? "" : draftText;
     const hasText = currentText.trim().length > 0;
@@ -313,8 +312,8 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     const typedSlash = typedSlashKey === (draftKey ?? "");
     const commandText = typedSlash && !draftOnly ? currentText : "";
     useLayoutEffect(() => {
-      if (!draftText.startsWith("/")) setTypedSlashKey(null);
-    }, [draftText]);
+      if (!isAwaitingAcceptance && !draftText.startsWith("/")) setTypedSlashKey(null);
+    }, [draftText, isAwaitingAcceptance]);
     const commands = useComposerCommands({ text: commandText, repository, runId, node, nodeSessionId, isMerger, planMode, liveOwner,
       conversationModel, draftKey: key, setText: setCommandText });
     const canReceive = !draftOnly && !isSubmitting && !isBusy && !disabled && !isTogglingFast && liveOwner === undefined && !!onSubmit;
@@ -561,7 +560,8 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         interrupt: interrupt && !!liveOwner,
         mode: liveOwner ? (interrupt ? "steer" as const : streamingBehavior) : undefined,
       }, isCurrent, captureView);
-      const clearSubmitted = submitDrafts.captureSubmission(submitKey);
+      const runDraft = runId && draftStore ? draftStore.captureSubmission(submitKey) : undefined;
+      const dispatchDraft = runDraft?.dispatch ?? ((send: () => Promise<boolean>) => send());
       const parsed = parseSlashCommand(currentText);
       const slash = typedSlash || (parsed?.args && commands.taskCandidate(parsed.name)) ? parsed : null;
       let literal = !slash;
@@ -576,13 +576,13 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
                   ((runId || node) && destination?.kind !== "intervene" && destination?.kind !== "revision")) return false;
               setIsAwaitingAcceptance(true);
               try {
-                return await submission.dispatch(request => {
+                return await dispatchDraft(() => submission.dispatch(request => {
                   const options = commandSubmission(request, opening, runId, ref);
                   // Pi already ran this slash handler. Retire only its still-current
                   // invocation; a refusal retries the held call, never its arguments.
                   if (ref) setCommandText("");
                   return onSubmit(opening.goal, options);
-                });
+                }));
               } finally {
                 if (isCurrent()) setIsAwaitingAcceptance(false);
               }
@@ -592,7 +592,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
           promptCommand = result === "prompt" || literal;
           if (result === "handled" || result === "submitted") {
             if (isDraftCurrent()) setCommandText("");
-            else if (result === "submitted" && !isCurrent() && runId) clearSubmitted();
+            else if (result === "submitted" && !isCurrent()) runDraft?.accept();
           }
         } catch (error) {
           if (isCurrent()) setCommandError(errorMessage(error));
@@ -615,7 +615,7 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
       let externalFiles: File[] = [];
       let fileMentions: string[] = [];
 
-      if (liveOwner !== null && submittedAttachments.length > 0) {
+      if (liveOwner !== null && hasAttachment) {
         setIsPreparing(true);
         try {
           const prepared = await prepareSubmission({ attachments: submittedAttachments, restoredImages,
@@ -649,23 +649,23 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
         if (onSubmit) {
           setIsAwaitingAcceptance(true);
           if (wasExpandedBeforeSubmit) changeExpanded(false);
-          const accepted = await submission.dispatch(request => onSubmit(combinedPrompt, {
+          const accepted = await dispatchDraft(() => submission.dispatch(request => onSubmit(combinedPrompt, {
             ...request,
             files: externalFiles,
             images: combinedImages,
             rawText: trimmed,
             literalSlash: literal && combinedPrompt.startsWith("/") ? true : undefined,
             displayText,
-          }));
+          })));
           if (accepted === false) {
             if (wasExpandedBeforeSubmit && isCurrent()) changeExpanded(true);
             return;
           }
         }
+        // A Run claim already moved the composer to its next draft. Clearing
+        // it here would discard a recall that overtook the HTTP response.
+        if (runDraft && onSubmit) return;
         submitDrafts.acceptAttachments(submitKey, slot);
-        // Run drafts outlive this composer. Only acceptance can retire
-        // the submitted copy; a recall or newer edit owns the next one.
-        if (runId && onSubmit && !clearSubmitted()) return;
         if (!isCurrent()) return;
 
         animateSendArrowRef.current = false;

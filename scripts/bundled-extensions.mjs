@@ -2,19 +2,19 @@
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { acpPackages, declarations, privatePackages } from '../engine/extension-manifest.mjs';
+import { publicPackages, declarations, privatePackages } from '../engine/extension-manifest.mjs';
 
-// A2A runs in private Graph copies too. Only public launchers need ACP.
+// A2A runs in private Graph copies too. Only public launchers need ACP and Radius.
 export const bundledExtensions = declarations.filter(item => item.npm);
 export const bundledExtensionNames = [...bundledExtensions.map(item => item.name), ...privatePackages];
-export { acpPackages };
+export { publicPackages };
 
 export function missingBundledExtensions(root, { publicLauncher = false } = {}) {
   const project = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
   const { packages } = JSON.parse(readFileSync(join(root, 'package-lock.json'), 'utf8'));
   // Transport dependencies can be transitive (jose). Check the lock without
   // resolving package exports or importing any entry point.
-  const transports = publicLauncher ? [...privatePackages, ...acpPackages] : privatePackages;
+  const transports = publicLauncher ? [...privatePackages, ...publicPackages] : privatePackages;
   const inputs = [...declarations, ...transports.map(name => ({ name, npm: true }))];
   return inputs.filter(({ name, entry, npm }) => {
     try {

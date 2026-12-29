@@ -52,6 +52,7 @@ export class ComposerDrafts {
   private storageKey?: string;
   private readonly lifetime = new AbortController();
   private readonly stopRecoveries = new Map<string, { id: string; active: boolean }>();
+  private readonly claims = new Map<string, symbol>();
 
   static viewKey(selected = "", mergerId = "") {
     return JSON.stringify([selected, mergerId]);
@@ -81,14 +82,23 @@ export class ComposerDrafts {
   set(key: string, text: string) {
     // Re-mounting a recalled draft can echo its current text via onChange.
     if (this.get(key) === text) return;
+    this.claims.delete(key);
+    this.writeText(key, text);
+  }
+
+  private writeText(key: string, text: string, automatic = false) {
+    const previous = this.get(key);
     this.texts.set(key, { text });
-    // Save at mutation time, including recalled messages. Desktop shutdown
-    // need not deliver an unload event or run React effect cleanups.
-    if (this.storageKey) updateDraftTexts(this.storageKey, drafts => { drafts[key] = text; });
+    // A background recovery must not overwrite a newer draft from another window.
+    if (this.storageKey) updateDraftTexts(this.storageKey, drafts => {
+      if (automatic && drafts[key] !== previous) return false;
+      drafts[key] = text;
+    });
   }
   delete(key: string) {
     const previous = this.get(key);
     if (!this.texts.delete(key)) return;
+    this.claims.delete(key);
     // A different window may have edited this composer since we last saw it.
     if (this.storageKey) updateDraftTexts(this.storageKey, drafts => {
       if (drafts[key] !== previous) return false;
@@ -96,17 +106,52 @@ export class ComposerDrafts {
     });
   }
 
-  // Retyping the same text after navigation creates a different draft.
-  // No additional write or persisted marker is needed to fence its receipt.
+  // Capture before preparation, claim at dispatch. A remounted composer or a
+  // Stop recovery must see the next draft, not a copy of the submitted input.
   captureSubmission(key: string) {
     const draft = this.texts.get(key);
     const images = this.recall(key).images;
-    return () => {
+    const slot = this.attachmentSlot(key);
+    const take = () => {
       const current = this.recall(key);
-      if (this.texts.get(key) !== draft || current.images !== images) return false;
+      const files = this.attachmentSlot(key);
+      if (this.lifetime.signal.aborted || this.texts.get(key) !== draft || current.images !== images ||
+          files.generation !== slot.generation || files.items.length !== slot.items.length ||
+          files.items.some((item, i) => item.attachmentId !== slot.items[i].attachmentId)) return;
+      const claim = Symbol();
       this.delete(key);
+      this.replaceSlot(key, []);
+      this.claims.set(key, claim);
       this.update(key, { images: [], revision: current.revision + 1 });
-      return true;
+      return (accepted: boolean) => {
+        const owns = this.claims.get(key) === claim;
+        if (owns) this.claims.delete(key);
+        if (accepted || !owns || this.lifetime.signal.aborted) {
+          for (const item of files.items) revokePreview(item);
+          return;
+        }
+        // A definite rejection restores the original before any confirmed
+        // recalls, but never replaces a new edit or a second submission.
+        const latest = this.recall(key);
+        if (draft?.text) this.writeText(key, [draft.text, this.get(key)].filter(Boolean).join("\n\n"), true);
+        if (files.items.length) this.replaceSlot(key, files.items);
+        this.update(key, { images: [...images, ...latest.images], revision: latest.revision + 1 });
+      };
+    };
+    return {
+      // A local command can report that it consumed the draft after navigation.
+      accept() { take()?.(true); },
+      async dispatch(send: () => Promise<boolean>) {
+        const finish = take();
+        if (!finish) return false;
+        let accepted = false;
+        try {
+          accepted = await send();
+          return accepted;
+        } finally {
+          finish(accepted);
+        }
+      },
     };
   }
 
@@ -116,6 +161,7 @@ export class ComposerDrafts {
   private attachmentSlots = new Map<string, AttachmentSlot>();
   private generation = 0;
   private replaceSlot(key: string, items: readonly ComposerDraftAttachment[]) {
+    this.claims.delete(key);
     if (items.length) this.attachmentSlots.set(key, { generation: ++this.generation, items });
     else this.attachmentSlots.delete(key);
   }
@@ -143,7 +189,10 @@ export class ComposerDrafts {
     this.recalls.set(key, { ...this.recall(key), ...patch });
     this.notify();
   }
-  setImages(key: string, images: ImageAttachment[]) { this.update(key, { images }); }
+  setImages(key: string, images: ImageAttachment[]) {
+    this.claims.delete(key);
+    this.update(key, { images });
+  }
   setAttachments(key: string, next: readonly ComposerDraftAttachment[], options?: { revokeReplaced?: boolean }) {
     const prev = this.attachments(key);
     const shouldRevoke = options?.revokeReplaced !== false;
@@ -261,7 +310,7 @@ export class ComposerDrafts {
       const summary = ambientHookSummary(message.text);
       return summary === message.text ? summary : `/ambienthook ${summary}`;
     }).filter(Boolean).join("\n\n");
-    this.set(key, [this.get(key) ?? "", text].filter(Boolean).join("\n\n"));
+    if (text) this.writeText(key, [this.get(key), text].filter(Boolean).join("\n\n"), true);
     this.update(key, { ...patch, revision: current.revision + 1,
       images: [...current.images, ...messages.flatMap(message => message.images ?? [])] });
   }

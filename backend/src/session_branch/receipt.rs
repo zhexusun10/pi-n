@@ -1,7 +1,7 @@
 //! One proof for every Pi writer. Prefix entries prove parent links, never
 //! delivery. Only the exact, unique receipt in the bound dispatch can
 //! authorize continuation, and it must still be an ancestor of the tip.
-use super::{entry::Input, read_session_entry, topology::Topology};
+use super::{entry::{Input, Row}, read_session_entry, topology::Topology};
 use crate::model::{PlannerChannel, PlannerDispatch};
 use std::{io::BufRead, sync::Arc};
 
@@ -22,6 +22,29 @@ impl<'a> TurnReceipt<'a> {
         }
     }
 
+    /// An edit can target an old turn. Later dispatches may have receipts
+    /// of their own, but cannot supply or repeat this turn's identity.
+    pub(super) fn select_for_edit(
+        self, row: &Row<'_>, cursor: u64, start: u64, end: u64, found: bool,
+    ) -> Result<bool, String> {
+        if !at_or_after_cursor(start, end, cursor)? { return Ok(false); }
+        let receipt = row.receipt_id()?;
+        if found {
+            if receipt == Some(self.id()) { return Err("Duplicate Pi turn receipt".into()); }
+            return Ok(false);
+        }
+        if receipt.is_none() && row.startup_metadata() { return Ok(false); }
+        self.verify(receipt, row.input)?;
+        Ok(true)
+    }
+
+    fn verify(self, receipt: Option<&str>, input: Input) -> Result<(), String> {
+        if receipt != Some(self.id()) || !self.accepts(input) {
+            return Err("Pi receipt does not match the bound turn".into());
+        }
+        Ok(())
+    }
+
     fn accepts(self, input: Input) -> bool {
         matches!((self, input),
             (Self::NativeNode(_) | Self::Planner(_, PlannerChannel::Prepared), Input::Native | Input::User)
@@ -30,6 +53,13 @@ impl<'a> TurnReceipt<'a> {
             | (Self::Planner(_, PlannerChannel::Review), Input::Review)
             | (Self::Feedback(_), Input::Feedback))
     }
+}
+
+// Inherited entries are not receipts for this dispatch, even when a copied
+// branch contains an equal tag. A cursor can never split a JSONL entry.
+fn at_or_after_cursor(start: u64, end: u64, cursor: u64) -> Result<bool, String> {
+    if start < cursor && cursor < end { return Err("Invalid Pi input boundary".into()); }
+    Ok(start >= cursor)
 }
 
 pub(crate) fn turn_receipt(
@@ -99,12 +129,7 @@ fn inspect(
         let start = offset;
         offset = offset.checked_add(bytes as u64).ok_or("Invalid Pi input boundary")?;
         let receipt = row.receipt_id()?;
-        if start < cursor {
-            if offset > cursor { return Err("Invalid Pi input boundary".into()); }
-            // Inherited entries are not receipts for this dispatch, even
-            // when a copied branch contains an equal tag.
-            continue;
-        }
+        if !at_or_after_cursor(start, offset, cursor)? { continue; }
         if transfer.is_some_and(|(_, count)| (position as u64) < count) {
             return Err("Planner input overlaps inherited history".into());
         }
@@ -116,16 +141,12 @@ fn inspect(
             }
             pending = Some(dispatch);
         }
-        if receipt.is_none() && !row.input.starts_turn()
-            && super::is_startup_metadata(&row.kind, row.custom_type.as_deref(), row.role())
-        {
+        if receipt.is_none() && row.startup_metadata() {
             continue;
         }
         let Some(expected) = expected else { return Ok(true) };
         if opening.is_none() {
-            if receipt != Some(expected.id()) || !expected.accepts(row.input) {
-                return Err("Pi receipt does not match the bound turn".into());
-            }
+            expected.verify(receipt, row.input)?;
             opening = Some(position);
         } else if let Some(id) = receipt {
             let dispatch = pending.take().ok_or("Multiple Pi opening receipts after the input boundary")?;

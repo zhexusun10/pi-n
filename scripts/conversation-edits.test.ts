@@ -132,7 +132,7 @@ function fixture(overrides: Partial<Options>) {
   const errors: string[] = [], effects: string[] = [];
   function Harness() {
     actions = useConversationEdits({
-      conversation: conversationApi, state, routeType: "serial", ownsEdit: () => true, sessionEntries: [message], effectiveMessages: [message],
+      conversation: conversationApi, connection: new AbortController().signal, state, routeType: "serial", ownsEdit: () => true, sessionEntries: [message], effectiveMessages: [message],
       isBootstrapReady: true, repository: "/project", repositoryBlocked: false, plannerRunning: false, active: false,
       foregroundGeneration: { current: 0 },
       setSelectedMergerId: () => { effects.push("merger"); },
@@ -385,6 +385,52 @@ test("retrying the opening Direct message uses the accepted edit time", async t 
   assert.equal(await actions.handleEditMessageSubmit(original, original.text, bodyEdit()), true);
   assert.equal(entries[0].timestamp, 2000);
   assert.equal(original.timestamp, 1000);
+});
+
+test("Direct reads back a confirmed edit once and resumes only the original pause", async t => {
+  const first = executionFixture({ id: "stopped", status: "failed" });
+  const before = { ...state, ...directObserved(2, true), paused: true, phase: "paused" as const,
+    executions: [first], events: [...state.events, { sequence: 2, timestamp: 1, type: "started", execution: first }] };
+  const cut = { type: "conversation_edited", sequence: 3, timestamp: 2, target: "task", nodes: ["task"],
+    from_execution_id: first.id, first_turn: true, instruction: "Replacement" };
+  const receipt = { ...before, ...directObserved(3, true), originalGoal: cut.instruction, events: [...before.events, cut] };
+  const edit = t.mock.method(conversationApi, "editNode", async () => { throw new CompletedWithoutResultError(); });
+  const read = t.mock.method(conversationApi, "snapshotForRun", async (runId: string) => {
+    assert.equal(runId, before.runId);
+    return receipt;
+  });
+  const resumed: number[] = [];
+  const { actions, effects } = fixture({ state: before, resumeAcceptedConversation: async (view, _, target) => {
+    resumed.push(target.recoverySequence);
+    return view;
+  } });
+  assert.equal(await actions.handleEditMessageSubmit(message, cut.instruction, bodyEdit()), true);
+  assert.equal(edit.mock.callCount(), 1);
+  assert.equal(read.mock.callCount(), 1);
+  assert.deepEqual(resumed, [2]);
+  assert.deepEqual(effects, ["run", "repository", "snapshot", "goal", "messages", "cancel"]);
+});
+
+test("an uncertain Direct edit or a read across reconnect cannot authorize a replacement", async t => {
+  const before = { ...state, executions: [executionFixture({ id: "first" })] };
+  const connection = new AbortController();
+  const edit = t.mock.method(conversationApi, "editNode", async () => {
+    throw Object.assign(new Error("unknown outcome"), { outcomeUnknown: true });
+  });
+  const read = t.mock.method(conversationApi, "snapshotForRun", async () => {
+    connection.abort();
+    return { ...before, ...directObserved(2), events: [...before.events, {
+      sequence: 2, timestamp: 2, type: "conversation_edited", target: "task", instruction: "Replacement",
+    }] };
+  });
+  const { actions, effects } = fixture({ state: before, connection: connection.signal });
+  const submit = () => actions.handleEditMessageSubmit(message, "Replacement", bodyEdit());
+  assert.equal(await submit(), false);
+  assert.equal(read.mock.callCount(), 0);
+  edit.mock.mockImplementation(async () => { throw new CompletedWithoutResultError(); });
+  assert.equal(await submit(), false);
+  assert.equal(read.mock.callCount(), 1);
+  assert.deepEqual(effects, ["run", "repository", "run", "repository"]);
 });
 
 test("Direct edits a stopped Run's unclaimed follow-up by sequence, not the previous Pi writer", async t => {

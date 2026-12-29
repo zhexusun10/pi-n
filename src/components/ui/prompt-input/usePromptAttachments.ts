@@ -11,6 +11,7 @@ import {
   resolveOriginalImagePath,
 } from "../../../services/originalImagePreview";
 import { createUuid } from "../../../lib/uuid";
+import { composerAttachments } from "./prepareSubmission";
 import type { PreviewImageItem } from "../../modals/ImagePreviewModal";
 import type { ImageAttachment } from "../../../types";
 import {
@@ -77,12 +78,13 @@ export function usePromptAttachments({
     restoredImageStartIndex,
   } = useMemo(() => {
     const visionItems: ComposerDraftAttachment[] = [];
-    const fileItems: ComposerDraftAttachment[] = [];
+    const { files, images } = composerAttachments(draftAttachments, restoredImages);
     const previewItems: PreviewImageItem[] = [];
     const indexById = new Map<string, number>();
 
-    for (const item of draftAttachments) {
-      if (visionImageMimeType(item.file)) {
+    for (const entry of images) {
+      if ("item" in entry) {
+        const { item } = entry;
         visionItems.push(item);
         if (item.imagePreview) {
           indexById.set(item.attachmentId, previewItems.length);
@@ -92,13 +94,9 @@ export function usePromptAttachments({
             name: item.file.name,
           });
         }
-      } else {
-        fileItems.push(item);
+        continue;
       }
-    }
-
-    const restoredStart = previewItems.length;
-    for (const image of restoredImages) {
+      const { image } = entry;
       previewItems.push({
         src: `data:${image.mimeType};base64,${image.data}`,
         runId,
@@ -111,10 +109,10 @@ export function usePromptAttachments({
 
     return {
       visionDraftAttachments: visionItems,
-      fileDraftAttachments: fileItems,
+      fileDraftAttachments: files,
       composerPreviewImages: previewItems,
       previewIndexByAttachmentId: indexById,
-      restoredImageStartIndex: restoredStart,
+      restoredImageStartIndex: previewItems.length - restoredImages.length,
     };
   }, [draftAttachments, restoredImages, runId]);
 

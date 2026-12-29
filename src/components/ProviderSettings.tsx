@@ -1,6 +1,6 @@
 import { t, localizeError } from "../i18n";
 import { resolveExternalHttpUrl, copyTextToClipboard } from "../services/externalLink";
-import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useImperativeHandle, useRef, useState, type ReactNode, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence, useIsPresent, useReducedMotion } from "motion/react";
 import {
@@ -84,7 +84,8 @@ function LoginPanelReveal({ children }: { children: ReactNode }) {
   );
 }
 
-export function ProviderSettings({ onCatalogChange, onBusyChange }: {
+export function ProviderSettings({ onCatalogChange, onBusyChange, oauthRef }: {
+  oauthRef?: Ref<(id: string) => void>;
   onCatalogChange: (catalog: ProviderCatalog | undefined) => void;
   onBusyChange: (busy: boolean) => void;
 }) {
@@ -202,6 +203,18 @@ export function ProviderSettings({ onCatalogChange, onBusyChange }: {
     setLoginAnchor(anchor);
     void auth.start(p.id, method);
   }
+
+  useImperativeHandle(oauthRef, () => (id: string) => {
+    const provider = catalog?.providers.find(item => item.id === id);
+    if (!provider?.methods.some(method => method.id === "oauth") || pending || busy) return;
+    setSearchQuery(id);
+    setProvidersExpanded(true);
+    // Scroll only the form, never the enclosing dialog (its header and
+    // footer must stay fixed when a login is launched from Integrations).
+    const pane = searchInput.current?.closest(".settings-sections");
+    if (pane) pane.scrollTop = 0;
+    startLogin(provider, "oauth", "providers");
+  });
 
   function respond() {
     if (!login?.prompt || !answer.trim() || auth.busy || credentialInputError) return;

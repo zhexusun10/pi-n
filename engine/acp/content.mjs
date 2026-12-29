@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { jobTerminal } from '../execution-host.ts';
+import { launchId, recordedJobs } from '../job-events.ts';
 import { ExecutionTurn } from '../headless/turn.mjs';
 import { RequestError } from '@agentclientprotocol/sdk/unstable';
 import { resolveToCwd } from '../pi-storage-compat.ts';
@@ -65,6 +67,12 @@ function toolResult(toolCallId, result, status, call) {
     ...(Number.isInteger(details?.exitCode) ? { rawOutput: { exitCode: details.exitCode } } : {}) };
 }
 
+function backgroundResult(id, terminal, v2) {
+  if (!terminal) return toolResult(id, undefined, 'failed');
+  const status = v2 && terminal.status === 'stopped' ? 'cancelled' : terminal.isError ? 'failed' : 'completed';
+  return toolResult(id, { content: [text(terminal.text)], details: { exitCode: terminal.exitCode } }, status);
+}
+
 // An extension can replace the displayed body after the execution verdict.
 // Do not report another terminal transition, live or on replay.
 function replacementBody(message) {
@@ -100,7 +108,14 @@ function* replayNested(cwd, message, parentId) {
 // Do not re-run commands, approvals or tools while importing a thread.
 export function* replay(cwd, messages, v2 = false) {
   const calls = new Map();
-  for (const { id: entryId, message } of messages) {
+  const jobs = recordedJobs(messages);
+  const pending = new Map();
+  for (const [index, entry] of messages.entries()) {
+    const { id: entryId, message } = entry;
+    if (entry.type === 'custom') {
+      if (pending.has(index)) yield pending.get(index);
+      continue;
+    }
     const id = message.piNAcpMessageId ?? entryId;
     if (message.role === 'toolResult') {
       if (message.piNResultBody) {
@@ -116,9 +131,20 @@ export function* replay(cwd, messages, v2 = false) {
       }
       const parentId = call?.toolCallId ?? message.toolCallId;
       yield* replayNested(cwd, message, parentId);
+      calls.delete(message.toolCallId);
+      const jobId = launchId(message);
+      if (jobId) {
+        const job = jobs.get(jobId);
+        if (job?.receipt !== message) continue;
+        // Keep the launch's display alias even if another reply reuses its
+        // raw ID before this job finishes.
+        const result = backgroundResult(parentId, job.terminal, v2);
+        if (job.endIndex > index) pending.set(job.endIndex, result);
+        else yield result;
+        continue;
+      }
       const status = v2 && message.piNAcpCancelled ? 'cancelled' : message.isError ? 'failed' : 'completed';
       yield toolResult(parentId, message, status, call);
-      calls.delete(message.toolCallId);
       continue;
     }
     if (!['user', 'assistant'].includes(message.role)) continue;
@@ -145,9 +171,16 @@ export class Turn extends ExecutionTurn {
   streamed = new Set();
   calls = new Map();
 
-  *finishCalls() {
-    for (const id of this.calls.keys()) yield toolResult(id, undefined, 'failed');
-    this.calls.clear();
+  // The worker registers a job before either the launch receipt or the
+  // terminal arrives. Keep its identity even if the receipt arrives last.
+  jobs = new Map();
+
+  *finishCalls(intermediate = false) {
+    for (const [id, call] of this.calls) {
+      if (intermediate && this.backgroundActive && call.started) continue;
+      this.calls.delete(id);
+      yield toolResult(id, undefined, 'failed');
+    }
   }
 
   *updates(cwd, event) {
@@ -186,14 +219,22 @@ export class Turn extends ExecutionTurn {
       yield { sessionUpdate, status: 'in_progress', ...call };
     } else if (type === 'tool_execution_update') {
       yield toolResult(toolCallId, event.partialResult, 'in_progress');
+    } else if (type === 'pi_n_bash_jobs' && event.jobId && this.calls.get(toolCallId)?.name === event.toolName) {
+      this.jobs.set(toolCallId, event.jobId);
+    } else if (type === 'pi_n_bash_result') {
+      const terminal = jobTerminal(event);
+      if (!terminal || this.jobs.get(toolCallId) !== terminal.jobId || this.calls.get(toolCallId)?.name !== terminal.toolName) return;
+      this.calls.delete(toolCallId);
+      yield backgroundResult(toolCallId, terminal, false);
     } else if (type === 'tool_execution_end') {
+      if (this.jobs.has(toolCallId)) return;
       yield toolResult(toolCallId, event.result, event.isError ? 'failed' : 'completed', this.calls.get(toolCallId));
       this.calls.delete(toolCallId);
     } else if (type === 'extension_ui_request' && event.method === 'notify') {
       yield messageChunk('agent_message', randomUUID(), text(event.message));
     } else if (type === 'turn_end' || type === 'agent_settled') {
       // Aborted or retried streams need not reach tool_execution_start/end.
-      yield* this.finishCalls();
+      yield* this.finishCalls(true);
     }
   }
 }

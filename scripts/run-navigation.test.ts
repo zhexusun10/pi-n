@@ -558,7 +558,8 @@ test("Direct Stop keeps the clicked slot across a rename and Started", async () 
   let stop!: RunInterrupt;
   function Harness() {
     stop = useRunInterrupt(initial, { starts: createRunStarts(), routeType: "serial" }, store,
-      { control: async (action, fields) => { sent.push([action, fields]); return store.getView(); } },
+      { control: async (action, fields) => { sent.push([action, fields]); return store.getView(); },
+        snapshotForRun: async () => assert.fail("Stop already returned its projection") },
       { ...foreground, setError: error => assert.fail(String(error)) });
     return null;
   }
@@ -593,7 +594,8 @@ test("Compile Stop survives unrelated progress but never follows a replacement w
   let stop!: RunInterrupt;
   function Harness() {
     stop = useRunInterrupt(initial, { starts: createRunStarts(), routeType: "graph" }, store,
-      { control: async (action, fields) => { sent.push([action, fields]); return store.getView(); } },
+      { control: async (action, fields) => { sent.push([action, fields]); return store.getView(); },
+        snapshotForRun: async () => assert.fail("Stop already returned its projection") },
       { ...foreground, setError: error => assert.fail(String(error)) });
     return null;
   }

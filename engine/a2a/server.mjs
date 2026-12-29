@@ -10,7 +10,7 @@ import { DefaultRequestHandler, JsonRpcTransportHandler, ServerCallContext, vali
 import pkg from '../../package.json' with { type: 'json' };
 import { Executor } from './executor.mjs';
 import { TaskStore } from './store.mjs';
-import { defaultPort } from './settings.mjs';
+import { defaultPort, maxResponseBytes } from './settings.mjs';
 
 function agentCard(origin, mode, names = []) {
   const name = mode === 'compile' ? 'Compile' : 'Direct';
@@ -183,7 +183,7 @@ async function dispatch(req, res, url, card, handler, transport, enabled, store)
         }
       }
       if (!res.headersSent) res.writeHead(200, SSE_HEADERS);
-      if (!res.write(formatSSEEvent(event)) && res.writableLength > 1024 * 1024) res.destroy();
+      if (!res.write(formatSSEEvent(event)) && res.writableLength > maxResponseBytes) res.destroy();
     }
     res.end();
   } catch (error) {

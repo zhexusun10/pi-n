@@ -237,6 +237,30 @@
   opacity: 1;
 }
 
+.radius-sidebar-toggle { display: none; }
+
+/* The slot is in viewport coordinates, outside the clipped workbench. */
+@media (max-width: 720px) {
+  :root[data-radius-phone-menu] .radius-sidebar-toggle {
+    position: fixed;
+    z-index: 15;
+    top: var(--radius-menu-y);
+    left: var(--radius-menu-x);
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    color: var(--text-primary);
+    background: transparent;
+    border: 0;
+    border-radius: var(--radius-compact);
+  }
+
+  :root[data-radius-shell] .radius-sidebar-toggle:active { background: var(--bg-surface-hover); }
+  :root[data-radius-phone-menu] .sidebar-expand { display: none; }
+}
+
 /* The tab is small, but the transparent click target is easy to hit. */
 .sidebar-expand {
   left: 100%;

@@ -61,7 +61,7 @@ export function assertDirectStorage(db, runId, expected) {
   return opened;
 }
 
-export function scenario(name, run, afterRestart, { timeout = 120_000, trace = false, createGraph = false, createGraphAt = 1, rejectCustomOnce = false } = {}) {
+export function scenario(name, run, afterRestart, { timeout = 120_000, trace = false, createGraph = false, createGraphAt = 1, rejectCustomOnce = false, holdFirst = false } = {}) {
   test(name, { timeout }, async t => {
     const home = await realpath(await mkdtemp(join(tmpdir(), 'pi-n-first-turn-')));
     const source = join(home, 'source'), agent = join(home, 'agent');
@@ -113,7 +113,7 @@ export function scenario(name, run, afterRestart, { timeout = 120_000, trace = f
         res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'explicit validation failure' } }));
         return;
       }
-      if (JSON.stringify(body.messages).includes('hold-provider')) {
+      if ((holdFirst && requests.length === 1) || JSON.stringify(body.messages).includes('hold-provider')) {
         entered.resolve(res);
         await release.promise;
       }

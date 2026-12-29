@@ -526,6 +526,25 @@ fn load_run(run_id: String, service: &Arc<Service>) -> ApiResult<CapturedSnapsho
     Ok(snapshot)
 }
 
+/// Validate incoming turns before they can reserve a writer, interrupt Pi or
+/// replace an existing input. Persisted history is not a new submission.
+fn validate_message_images(images: Option<&[ImageAttachment]>) -> ApiResult<()> {
+    for image in images.unwrap_or_default() {
+        let bytes = crate::codec::decode_base64(
+            &image.data, false, crate::attachment_inputs::MAX_ATTACHMENT_IMAGE_BYTES as usize,
+        ).map_err(|_| ApiError::invalid("Invalid or oversized image"))?;
+        // A prepared Pi call binds the exact MIME spelling and bytes.
+        // The preview renderer's raster formats do not define this contract.
+        if image.r#type != "image" || bytes.is_empty()
+            || !image.mime_type.split_once('/').is_some_and(|(kind, subtype)|
+                kind.eq_ignore_ascii_case("image") && !subtype.trim().is_empty())
+        {
+            return Err(ApiError::invalid("Invalid image input"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn decode_base64(input: &str) -> Option<Vec<u8>> {
     crate::codec::decode_base64(input, false, usize::MAX).ok()
 }
@@ -945,6 +964,7 @@ pub fn run_with_options(options: ServerOptions) -> Result<(), String> {
     let server = Arc::new(bind_http(requested_port)?);
     let bound_port = bound_server_port(&server)?;
     let _bound_port_guard = BoundPortGuard::set(bound_port);
+    crate::provider_auth::bind_workbench(&root, bound_port);
     if root.join("ambient-hooks.sqlite").is_file() {
         if let Err(error) = ambient_hooks::restore(&root, bound_port) {
             eprintln!("Cannot restore project Hooks: {error}");

@@ -47,6 +47,37 @@ function fixture(t: TestContext) {
   return { index: new ConversationIndex(snapshots), snapshots, writes, values };
 }
 
+test("a fresh remote browser opens the most recent host project without replacing an existing selection", t => {
+  fixture(t);
+  const workspace = new WorkspaceStore();
+  const history = [{ repository: "/other", updatedAt: 1 }, { repository: "/latest", updatedAt: 9 }];
+  const cwd = { path: "/installation", name: "Installation" };
+  assert.equal(workspace.restore(cwd, cwd.path, history).repository, "/latest");
+  workspace.open({ path: "/chosen", name: "Chosen" });
+  assert.equal(new WorkspaceStore().restore(cwd, cwd.path, history).repository, "/chosen");
+});
+
+test("other devices add missing workspaces and conversations without stealing the active draft", t => {
+  const { index, snapshots } = fixture(t);
+  const workspace = new WorkspaceStore();
+  workspace.open({ name: "Local", path: "/local" });
+  const first = { repository: "/local", runId: "local", title: "Local" };
+  index.restore([first], [], snapshots.capture());
+  index.recordRunToWorkspace("pending-message", "/local", "Waiting");
+  const incoming = [
+    { repository: "/other", runId: "other", title: "New project" },
+    { repository: "/local", runId: "remote", title: "Phone" },
+    { ...first, title: "Stale" },
+  ];
+  workspace.includeOwners(index.discover(incoming, snapshots.capture()));
+  assert.equal(workspace.preferredProject()?.path, "/local");
+  assert.equal(workspace.findProject("/other")?.name, "other");
+  assert.deepEqual(index.getSnapshot().workspaceRuns["/local"], ["remote", "pending-message", "local"]);
+  assert.deepEqual(index.getSnapshot().workspaceRuns["/other"], ["other"]);
+  assert.equal(index.getSnapshot().runLabels.local, "Local");
+  assert.deepEqual(index.discover(incoming, snapshots.capture()), []);
+});
+
 test("Hook wakes date new and existing cards without refreshing history on reconnect", t => {
   const { index, snapshots } = fixture(t);
   const today = new Date(2026, 2, 10).getTime();
@@ -206,6 +237,20 @@ test("empty sidebar sections survive reload and deletion only detaches members i
   assert.deepEqual(restored.getSnapshot().workspaceSections["/repo"], ["First"]);
   restored.deleteSection("/repo", "First");
   assert.deepEqual(readStorageJson(STORAGE_KEYS.workspaceSections)?.["/repo"], []);
+});
+
+test("an image-only Direct opening replaces its old sidebar caption but not an explicit name", t => {
+  const { index } = fixture(t);
+  index.recordRunToWorkspace("a", "/repo", "Removed caption", "serial");
+  const imageOnly = { ...emptySnapshot, runId: "a", planType: "serial" as const, originalGoal: "",
+    events: [{ type: "direct_opened" as const, sequence: 1, timestamp: 1 },
+      { type: "conversation_edited" as const, sequence: 2, timestamp: 2, target: "task", first_turn: true, instruction: "",
+        images: [{ type: "image" as const, mimeType: "image/png", data: "AAAA" }] }] };
+  index.syncSnapshotLabel(imageOnly);
+  assert.equal(index.getSnapshot().runLabels.a, "");
+  assert.equal(readStorageJson(STORAGE_KEYS.runLabels)?.a, "");
+  index.syncSnapshotLabel({ ...imageOnly, title: "My conversation" });
+  assert.equal(index.getSnapshot().runLabels.a, "My conversation");
 });
 
 test("a provisional card cannot overwrite a newer cached title from another window", t => {

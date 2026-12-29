@@ -15,12 +15,12 @@ const unique = (values, pattern) => Array.isArray(values) && new Set(values).siz
 
 if (manifest.schema !== 1 || manifest.extensions?.trim?.id !== 'npm:pi-trim' ||
     !manifest.extensions.trim.required || !manifest.extensions.trim.defaultEnabled ||
-    !unique(manifest.privatePackages, packageName) || !unique(manifest.acpPackages, packageName) ||
-    !unique([...manifest.privatePackages, ...manifest.acpPackages], packageName)) {
+    !unique(manifest.privatePackages, packageName) || !unique(manifest.publicPackages, packageName) ||
+    !unique([...manifest.privatePackages, ...manifest.publicPackages], packageName)) {
   throw new Error('Invalid bundled Pi extension manifest');
 }
 
-const names = new Set([...manifest.privatePackages, ...manifest.acpPackages]);
+const names = new Set([...manifest.privatePackages, ...manifest.publicPackages]);
 const ids = new Set();
 const commands = new Set(['compact', 'reload', 'mcp']);
 const paths = new Set();
@@ -50,7 +50,7 @@ export const bundled = Object.freeze(Object.fromEntries(Object.entries(manifest.
   .map(([key, item]) => [key, declaration(key, item)])));
 export const declarations = Object.freeze(Object.values(bundled));
 export const privatePackages = Object.freeze(manifest.privatePackages);
-export const acpPackages = Object.freeze(manifest.acpPackages);
+export const publicPackages = Object.freeze(manifest.publicPackages);
 
 // Only code identity belongs to the runtime. Agent preferences are sampled
 // separately on each bind, never baked into the shared Graph cache.

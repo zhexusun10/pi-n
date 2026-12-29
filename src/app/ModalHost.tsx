@@ -20,12 +20,11 @@ const EditorModal = lazyDialog("EditorModal", () => import("../components/modals
 const SearchModal = lazyDialog("SearchModal", () => import("../components/modals/SearchModal"));
 const AmbientHookManager = lazyDialog("AmbientHookManager", () => import("../components/ambient-hook/AmbientHookManager"));
 
-// Search needs live archive badges and labels, but only while it is open.
+// Search results own their titles; only archive badges need a live subscription.
 function ConversationSearch({ index, ...props }: ComponentProps<typeof SearchModal> & { index: ConversationIndex }) {
-  const runLabels = useSyncExternalStore(index.subscribe, () => index.getSnapshot().runLabels);
   const archivedRuns = useSyncExternalStore(index.subscribe, () => index.getSnapshot().archivedRuns);
   const archivedRunIds = useMemo(() => new Set(archivedRuns), [archivedRuns]);
-  return <SearchModal {...props} archivedRunIds={archivedRunIds} runLabels={runLabels} />;
+  return <SearchModal {...props} archivedRunIds={archivedRunIds} />;
 }
 
 export type WorkbenchModal = "settings" | "editor" | "approval" | "search" | "hooks" | null;

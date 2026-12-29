@@ -642,6 +642,50 @@ test(`an image edit cannot resume a later pause observed during conversion (init
   assert.deepEqual(errors, []);
 });
 
+for (const outcome of ["accepted", "queued", "replaced"]) test(
+  `a lost Direct intervention reply resumes only a confirmed new turn (${outcome})`, async t => {
+    const { current, page, open, composer, draft, event, controls, errors } = await stopFixture(t, { direct: true });
+    const [writer] = current.executions;
+    Object.assign(writer, { status: "paused", failureKind: "user_paused", completedAt: 2 });
+    Object.assign(current.nodes.task, { status: "paused", failureKind: "user_paused", canResume: true });
+    event("failed", { execution_id: writer.id, node: "task", error: "Execution paused by user" });
+    const seen = event("paused", { paused: true }).sequence;
+    Object.assign(current, runFixture(current.runId, seen, { direct: "resume", canResume: true, allow: ["resume"] }),
+      { paused: true, phase: "paused" });
+    await page.route("**/api/operation_status", route => {
+      const { operationId } = route.request().postDataJSON();
+      return route.fulfill({ json: { result: { operationId, state: "unknown", response: null } } });
+    });
+    await open();
+    await composer.fill("Continue with this");
+    await composer.press("Enter");
+    await waitFor(() => controls.length === 1);
+    const [{ route, body }] = controls;
+    assert.equal(body.action, "intervene");
+    const input = { instruction: body.instruction, request_id: body.requestId };
+    const sent = outcome === "queued" ? event("node_messaged", { ...input, queued: true, node: "task" })
+      : event("invalidated", { ...input, nodes: ["task"], target: "task", human: true });
+    const pending = outcome === "replaced" ? event("invalidated", { human: true, target: "task", nodes: ["task"],
+      instruction: "From another window", replaces_sequence: sent.sequence }) : sent;
+    current.executionHistory = { retiredIds: [], editSequences: [], prefixes: [],
+      removedInputSequences: outcome === "replaced" ? [sent.sequence] : [] };
+    Object.assign(current.nodes.task, { status: "dirty", pendingMessages: [{ sequence: pending.sequence, instruction: pending.instruction }] });
+    await route.abort("connectionreset");
+    if (outcome === "accepted") {
+      await waitFor(() => controls.length === 2);
+      assert.equal(controls[1].body.action, "resume_after_intervention");
+      assert.equal(controls[1].body.recoverySequence, seen);
+      event("paused", { paused: false });
+      Object.assign(current, runFixture(current.runId, current.eventCursor, { direct: "none" }), { paused: false, phase: "running" });
+      await controls[1].reply(current);
+    }
+    await draft("");
+    assert.equal(controls.length, outcome === "accepted" ? 2 : 1);
+    await page.locator(".chat-message-row.user", { hasText: pending.instruction }).waitFor();
+    assert.equal(await page.locator(".chat-message-row.user", { hasText: body.instruction }).count(), outcome === "replaced" ? 0 : 1);
+    assert.deepEqual(errors, []);
+  });
+
 test("an idle Direct upload keeps its branch when another follow-up finishes first", { timeout: 30_000 }, async t => {
   const { current, page, open, composer, draft, event, controls, errors } = await stopFixture(t, { direct: true });
   const [first] = current.executions;
@@ -1193,6 +1237,58 @@ test("Direct Stop rejection leaves the queue alone; a delayed receipt follows it
   await open();
   await plain.waitFor();
   assert.equal(recoveries.length, 1, "returning to historical Stop evidence must not initiate recovery");
+  assert.deepEqual(errors, []);
+});
+
+test("Direct Stop returns one draft after a confirmed Stop loses its projection", { timeout: 30_000 }, async t => {
+  const { current, open, interrupt, composer, draft, steer, stopped, withdraw, controls, recoveries, errors } =
+    await stopFixture(t, { direct: true });
+  const [worker] = current.executions;
+  const queued = steer(worker, "Unread before Stop");
+  await open();
+  await composer.fill("new typing");
+  await interrupt();
+  await waitFor(() => controls.length === 1);
+  // The command committed, but its response cannot be used as a projection.
+  await controls[0].reply({ ...stopped(worker), phase: "invalid" });
+  await waitFor(() => recoveries.length === 1);
+  assert.equal(recoveries[0].body.executionId, worker.id);
+  await recoveries[0].reply(withdraw(worker, queued));
+  await draft("new typing\n\nUnread before Stop");
+  assert.deepEqual(controls.map(c => c.body.action), ["stop"]);
+  assert.deepEqual(errors, []);
+});
+
+test("Direct Stop returns one draft when recovery overtakes a detached send reply", { timeout: 30_000 }, async t => {
+  const { current, page, open, interrupt, composer, draft, steer, stopped, withdraw, controls, recoveries, errors } =
+    await stopFixture(t, { direct: true });
+  const [worker] = current.executions;
+  await open();
+  const text = "Unread on return";
+  await composer.fill(text);
+  await composer.press("Enter");
+  await waitFor(() => controls.length === 1);
+  const [send] = controls;
+  const queued = steer(worker, text, "queued", send.body.requestId);
+  const sent = structuredClone(current);
+  // The Run has accepted the send, but its HTTP reply is still held.
+  await page.locator('[data-run-id="other"]').click();
+  await page.locator(".chat-messages-stream", { hasText: "Another Run" }).waitFor();
+  await open();
+  await page.locator(".queued-steer-message", { hasText: text }).waitFor();
+  assert.equal(await composer.inputValue(), "", "reopening cannot resubmit the unacknowledged draft");
+  await interrupt();
+  await waitFor(() => controls.length === 2);
+  await controls[1].reply(stopped(worker));
+  await waitFor(() => recoveries.length === 1);
+  await recoveries[0].reply(withdraw(worker, queued));
+  await page.locator(".queued-steer-message", { hasText: text }).waitFor({ state: "detached" });
+  await draft(text);
+  const reply = page.waitForResponse(r => r.url().endsWith("/control"));
+  await send.reply(sent);
+  await (await reply).finished();
+  await draft(text);
+  assert.deepEqual(controls.map(c => c.body.action), ["steer", "stop"]);
   assert.deepEqual(errors, []);
 });
 

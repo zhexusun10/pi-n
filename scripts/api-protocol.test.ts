@@ -1031,7 +1031,10 @@ test('browser v1 identifies each generated command and operation without treatin
     }
   }
   // All inherited variants are callable; operation-only commands have no unnamed entry.
-  assert.deepEqual(counts, { read: 58, connectionToken: 60, businessRequestId: 3 });
+  assert.deepEqual(counts, { read: 60, connectionToken: 61, businessRequestId: 3 });
+  assert.equal(requestPolicy('conversation_catalog', {}).identity, 'read');
+  assert.equal(requestPolicy('provider_auth', { operation: 'radius_settings' }).identity, 'read');
+  assert.equal(requestPolicy('provider_auth', { operation: 'configure_radius' }).identity, 'connectionToken');
   for (const operation of ['open', 'prepare', 'select', 'release', 'abandon'] as const) {
     assert.equal(requestPolicy('workbench_session', { operation }).identity, 'connectionToken');
     assert.equal(COMMAND_CONTRACTS.workbench_session[operation].retry, 'StatusOnly');

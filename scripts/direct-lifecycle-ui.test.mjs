@@ -2,7 +2,7 @@
 // and scheduler are real. Only the model runs on the loopback fixture.
 import assert from 'node:assert/strict';
 import { createServer } from 'vite';
-import { scenario, assertDirectConfig, assertDirectStorage } from './fixtures/direct-scenario.mjs';
+import { scenario, image, assertDirectConfig, assertDirectStorage } from './fixtures/direct-scenario.mjs';
 import { completed } from './fixtures/release-perf.mjs';
 import { connectOrLaunchBrowser } from './fixtures/ui-browser.mjs';
 
@@ -112,6 +112,40 @@ scenario('Direct browser sends, stops before acknowledgement, resumes, follows u
       assert.equal(users.filter(m => m.includes('hold-provider')).length, 1);
       assert.equal(users.filter(m => m.includes('replacement on a new branch')).length, 1);
       assert.equal(users.some(m => m.includes('follow-up from the current branch')), false);
+
+      // No text: Enter must send the picture, not invoke Continue.
+      await page.locator('.pane-bottom-chat input[type="file"]').setInputFiles({
+        name: 'only.png', mimeType: image.mimeType, buffer: Buffer.from(image.data, 'base64'),
+      });
+      await page.locator('.prompt-box-preview-img[alt="only.png"]').waitFor();
+      assert.equal(await followUp.inputValue(), '');
+      await followUp.press('Enter');
+      await ready(5);
+      assert.equal(actions('intervene').at(-1).body.instruction, '');
+      assert.equal(requests.length, 5);
+      const last = requests.at(-1).messages.filter(m => m.role === 'user').at(-1);
+      assert.deepEqual(last.content.filter(p => p.image_url).map(p => p.image_url.url),
+        ['data:image/png;base64,' + image.data]);
+      await page.locator('.chat-message-row.user img.chat-user-img[alt="only.png"]').waitFor();
+
+      // Removing the opening caption must clear it from the sidebar too.
+      const first = page.locator('.chat-message-row.user').first();
+      await first.locator('.chat-user-message-card-wrapper').hover();
+      await first.locator('.chat-message-edit-btn').click();
+      const editor = page.locator('.chat-bubble-edit-textarea');
+      await editor.fill('');
+      await editor.evaluate((element, data) => {
+        const clipboardData = new DataTransfer();
+        clipboardData.items.add(new File([Uint8Array.from(atob(data), c => c.charCodeAt(0))],
+          'replacement.png', { type: 'image/png' }));
+        element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+      }, image.data);
+      await first.locator('img[alt="replacement.png"]').waitFor();
+      await editor.press('Enter');
+      await ready(6);
+      assert.equal((await api('snapshot', { runId })).originalGoal, '');
+      const card = page.locator(`[data-run-id="${runId}"] .run-title-text`);
+      assert.equal(await card.textContent(), 'Direct ' + runId.slice(0, 8));
       assert.deepEqual(errors, []);
     } finally {
       gate.resolve();

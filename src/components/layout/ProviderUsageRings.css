@@ -82,9 +82,12 @@
 }
 
 .provider-usage-email {
-  margin-right: auto;
+  flex: 1 1 6em;
+  min-width: 0;
   color: var(--text-secondary);
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
   user-select: text;
 }
 

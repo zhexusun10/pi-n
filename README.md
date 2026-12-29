@@ -89,7 +89,7 @@ We deeply respect Pi's discipline in keeping its core minimal—**and that is ex
 - **[Asynchronous Bash and Code Mode](#code-mode)** — Pi<sup>n</sup> can run Bash commands and Code Mode scripts in the background while the model handles new instructions, significantly reducing the time it takes to finish each task.
 - **[Code Mode tuned for OpenAI models](#code-mode)** — Pi<sup>n</sup> replaces the default Lark grammar with Freeform Text, dropping a grammar declaration Code Mode doesn’t need and trimming the tool declaration from 230 to 139 tokens.
 - **Native workbench out of the box** — macOS and Windows installers include the Rust backend, Pi, private Node.js `22.19.0`, and on-demand portable Git. Builds from the current source pin Pi `1.12.0`; published installers use the Pi version pinned for their release. Keep using Pi's OAuth/API keys, `models.json`, MCP, Skills, and extensions. Linux has a prebuilt browser bundle.
-- **[ACP](docs/t3-code.md) and [A2A](docs/a2a.md) integration** — Use **Direct** and **Compile** remotely in T3 Code via ACP v1 or v2 Preview, even with the Piⁿ workbench closed. With A2A 1.0, Piⁿ can delegate tasks to other agents and accept tasks from them through an authenticated service.
+- **[Radius](#radius-continue-a-conversation-on-your-phone), [ACP](docs/t3-code.md) and [A2A](docs/a2a.md)** — **We recommend Radius for remote access.** Open your computer’s Piⁿ workbench in your phone’s browser to check progress and continue the same Direct or Compile conversation. If you prefer working in T3 Code, ACP lets you use Piⁿ without opening the workbench. With A2A, Piⁿ can delegate tasks to other agents and accept tasks from them.
 - **Calm when reading, surgical when inspecting** — Toggle between full tool/reasoning/diff inspection and a quiet one-line minimalist summary in one click, paired with a docked native terminal, swipeable chart decks, and mid-flight steering.
 - **Scale cleanly to `n` Pis (`Compile` mode)** — When work splits into independent tracks (schema, API, UI, workers, tests), compile your goal into a **deterministic** Rust execution graph—**no more lost in translation**, **no Supervisor in the execution loop**.
 - **[Ambient Hook (experimental)](#ambient-hook-experimental)** — Pi can work as an **ambient agent**, not just a coding agent. **It listens in the background and responds to events.** Connect your everyday tools through listener scripts, and Pi can decide what to do when something changes and whether it’s worth interrupting you.
@@ -364,6 +364,23 @@ If you’re signed in to the GitHub CLI (`gh`), try this in a GitHub project:
 > `/ambient hook` Check this repo every five minutes with gh. Whenever someone requests my review on a new PR, open a conversation highlighting the changes most worth my attention and any missing tests. Don’t post comments on GitHub.
 
 The Hook card shows recent activity and lets you edit, pause, or resume the rule. One-shot Hooks can also end automatically: watch a single CI build, send failure logs back to the original conversation, or exit silently on success. [Explore Ambient Hook →](docs/user-guide.md#ambient-hooks)
+
+---
+
+## Radius: Continue a Conversation on Your Phone
+
+Open a **Direct** or **Compile** conversation on your phone, check the results, and send a follow-up. Piⁿ runs on your computer, where the project files and tools stay. Messages appear on both devices.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/readme-radius-dark.webp">
+    <img src="assets/readme-radius.webp" width="680" alt="Phone mockups showing a Piⁿ workspace in Radius: selecting an OAuth conversation and asking for a follow-up after the tests pass.">
+  </picture>
+</p>
+
+In **Settings → Integrations** on your computer, sign in to Radius and turn on **Radius remote access**. Open the link on your phone with the same account and bookmark it. Keep Piⁿ running and your computer awake. No separate Pi Roam installation is needed.
+
+Remote access is off by default. Once enabled, it reconnects on startup until you turn it off. **The signed-in account can modify files and run commands on your computer.** [Setup and access details →](docs/user-guide.md#radius-remote-access)
 
 ---
 

@@ -1,5 +1,6 @@
 import { t } from "../../../i18n";
 import { CompletedWithoutResultError, hasUnknownOutcome } from "../../../services/apiErrors";
+import type { ConversationPort } from "../../../services/conversationCommands";
 import type { RunSnapshotStore } from "../../../services/runSnapshotStore";
 import { projectionReadStart } from "../../../services/observationOrder";
 import { snapshotBelongsToWorkspace } from "../../../services/workspaceConversations";
@@ -20,6 +21,17 @@ export interface RunReceipt {
   missingProjection?: { runId?: string };
   /** Recheck after any await, even when this response initially owned the view. */
   current(): Snapshot | undefined;
+}
+
+/** A confirmed write may lose its projection. Read only the original Run
+ * on the same connection; the caller still verifies the edit or queue.
+ * Never substitute a snapshot for an unconfirmed write. */
+export async function readConfirmedRun(error: unknown, conversation: Pick<ConversationPort, "snapshotForRun">,
+  runId: string, connection: AbortSignal) {
+  if (!(error instanceof CompletedWithoutResultError) || connection.aborted) throw error;
+  const snapshot = await conversation.snapshotForRun(runId, connection).catch(() => undefined);
+  if (connection.aborted || snapshot?.runId !== runId) throw error;
+  return snapshot;
 }
 
 /** Read back a named Run when the transport cannot supply the projection.

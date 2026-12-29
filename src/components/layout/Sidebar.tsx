@@ -1,5 +1,4 @@
-import { formatManagedAttachmentDisplayLabel } from "../../utils/attachmentPath";
-import { ambientHookSummary } from "../../services/ambientHookMessage";
+import { conversationTitle } from "../../features/conversation/domain/conversationTitle";
 import { t } from "../../i18n";
 import React, { useState } from "react";
 import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/react";
@@ -374,10 +373,8 @@ const WorkspaceItem: React.FC<{
   );
 };
 
-const RunTitle = React.memo(function RunTitle({ id, text, working }: { id: string; text?: string; working: boolean }) {
-  const label = React.useMemo(() => text
-    ? formatManagedAttachmentDisplayLabel(ambientHookSummary(text, true))
-    : `Graph ${id.slice(0, 8)}`, [id, text]);
+const RunTitle = React.memo(function RunTitle({ id, text, mode, working }: { id: string; text?: string; mode?: PlanMode; working: boolean }) {
+  const label = React.useMemo(() => conversationTitle(id, text, mode), [id, text, mode]);
   return <span className="run-title-slot">
     <span key={working ? "active" : "idle"} className={`run-title-text ${text === undefined ? "is-resolving" : ""}`}>
       {label}
@@ -871,7 +868,12 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     if (runsListRef.current) runsListRef.current.scrollTop = 0;
   };
 
+  const closeDrawer = () => {
+    if (initialCollapse() === "auto") setCollapse("auto");
+  };
+
   const handleNewConversationClick = () => {
+    closeDrawer();
     setRunContextMenu(null);
     setArchivedRunsWorkspace(null);
     setSelection(null);
@@ -1148,7 +1150,11 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
         checked={selection?.has(id)}
         canOpenMenu={canOpenMenu}
         disabled={!!selection && id.startsWith("pending-")}
-        onClick={() => selection ? toggleSelection(id) : onLoadRun(id)}
+        onClick={() => {
+          if (selection) return toggleSelection(id);
+          closeDrawer();
+          onLoadRun(id);
+        }}
         onPointerDown={(event) => {
           // Reserve touch swipes for scrolling.
           if (selection || !onReorderRuns || event.pointerType === "touch") return;
@@ -1172,7 +1178,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       >
         <RunStatus pinColor={pinColor} light={light}
           hookTarget={!!hookTargets?.has(id)} reduceMotion={reduceMotion} />
-        <RunTitle id={id} text={labelText} working={light === "working"} />
+        <RunTitle id={id} text={labelText} mode={runModes[id]} working={light === "working"} />
         {selection && (
           <span className="run-selection-mark" aria-hidden="true">{selection.has(id) && <Check size={12} strokeWidth={3} />}</span>
         )}
@@ -1259,7 +1265,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       onClick={() => {
         prefetchLocalChanges(projectContextMenu.project.path);
         setProjectContextMenu(null);
-        if (initialCollapse() === "auto") setCollapse("auto");
+        closeDrawer();
         onOpenLocalChanges(projectContextMenu.project);
       }}
     >
@@ -1554,9 +1560,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       {runContextMenu && !selection && (
         <ContextMenu
           anchor={runContextMenu}
-          label={runLabels[runContextMenu.runId]
-            ? formatManagedAttachmentDisplayLabel(ambientHookSummary(runLabels[runContextMenu.runId], true))
-            : `Graph ${runContextMenu.runId.slice(0, 8)}`}
+          label={conversationTitle(runContextMenu.runId, runLabels[runContextMenu.runId], runModes[runContextMenu.runId])}
           onClose={() => setRunContextMenu(null)}
         >
           <button

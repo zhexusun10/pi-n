@@ -694,9 +694,17 @@ pub(crate) fn prepare_planner_user_branch(
     )
 }
 
+/// Identity of the input bound at Started, independent of the output log.
+#[derive(Clone, Copy)]
+pub(crate) struct DispatchSelector {
+    pub turn_id: Uuid,
+    pub cursor: u64,
+}
+
 /// A durable output row. Only a checked raw cursor supplies an ordinal.
 #[derive(Default)]
 pub struct OutputUserTurn {
+    pub(crate) dispatch: Option<DispatchSelector>,
     occurrence: Option<(usize, usize)>,
     pub(crate) node_entry_end: Option<usize>,
     timestamp: Option<u64>,
@@ -1045,12 +1053,12 @@ fn prepare_user_branch(
     planner: bool,
     selector: Option<&OutputUserTurn>,
 ) -> Result<UserBranch, String> {
-    let mut tree = EditTree::read(
-        session_dir,
-        session_id,
-        cwd,
-        edit_tree::ReadFor::Selection(old_text, planner),
-    )?;
+    let dispatch = selector.and_then(|s| s.dispatch);
+    let purpose = match dispatch {
+        Some(bound) => edit_tree::ReadFor::Dispatch(old_text, bound),
+        None => edit_tree::ReadFor::Selection(old_text, planner),
+    };
+    let mut tree = EditTree::read(session_dir, session_id, cwd, purpose)?;
     let entries = &tree.index.topology.entries;
     let users = &mut tree.users;
     // Count matching rows in the durable tree for edit evidence, but only
@@ -1135,6 +1143,13 @@ fn prepare_user_branch(
                 return Err("Planner cursor and Pi entry identity disagree".into());
             }
             by_id.or(ordinal).ok_or("Cannot align this user with the active Planner path")?
+        } else if dispatch.is_some() {
+            // Only the receipted row was projected as a candidate. A raw
+            // entry ID, if supplied, was already cross-checked above.
+            let [exact] = active.as_slice() else {
+                return Err("The bound Pi input is not on the active branch".into());
+            };
+            *exact
         } else if let Some(candidate) = by_id {
             candidate
         } else if by_time.len() == 1 {

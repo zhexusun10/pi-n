@@ -31,6 +31,10 @@ export function directResult(turn, disposition, aborted) {
   if (disposition === 'handled') return 'end_turn';
   const last = turn.last;
   if (last?.stopReason === 'aborted') return 'cancelled';
+  if (turn.bgStorageFailed || turn.bgDeliveryFailed) {
+    const action = turn.bgStorageFailed ? 'save' : 'deliver';
+    throw turnFailure({ code: 'incomplete' }, `Piⁿ could not ${action} the background job result`);
+  }
   if (last?.stopReason === 'error' || turn.providerFailed) {
     throw turnFailure({ code: 'provider_failed' }, last?.errorMessage || 'Piⁿ provider error');
   }

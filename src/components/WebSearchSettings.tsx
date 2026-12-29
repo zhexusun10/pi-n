@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { Globe } from 'lucide-react';
 import { ExtensionConfigDialog } from './ExtensionConfigDialog';
 import { SettingsSelect } from './ui/SettingsSelect';
 import { t, localizeError } from '../i18n';
@@ -69,11 +68,11 @@ export function SearchSettingsDialog({ onClose, extensionEnabled }: { onClose: (
   };
   const selected = pending?.action === 'preferred_provider' ? pending.value || '' : settings && selectedProvider(settings);
   const options = settings?.providers.filter(p => p.selectable) ?? [];
-  return <ExtensionConfigDialog title={t('Web Search 配置')} icon={Globe} enabled={extensionEnabled} busy={busy} reading={reading} onClose={onClose}>
+  return <ExtensionConfigDialog title={t('Web Search 配置')} enabled={extensionEnabled} busy={busy} reading={reading} onClose={onClose}>
     {error && <p role="alert" className="settings-language-error">{localizeError(error)}{' '}
       <button type="button" className="secondary" disabled={reading} aria-busy={reading} onClick={() => setReading(true)}>{t('重新读取')}</button></p>}
     {settings && <fieldset disabled={busy || reading}>
-      <section className="web-search-preference">
+      <section className={selected === existingRoutes ? 'web-search-preference has-custom-route' : 'web-search-preference'}>
         <label htmlFor="web-search-provider">{t('首选服务商')}</label>
         <SettingsSelect id="web-search-provider" label={t('首选服务商')} value={selected ?? ''} disabled={busy || reading}
           options={[
@@ -83,34 +82,54 @@ export function SearchSettingsDialog({ onClose, extensionEnabled }: { onClose: (
             ...options.map(p => ({ value: p.id, label: p.name })),
           ]}
           onChange={value => void save({ action: 'preferred_provider', value: options.find(p => p.id === value)?.id ?? null })} />
-        <p>{settings.blocked ? t('搜索和抓取已暂停。请恢复服务、重新选择服务商或选择「自动」。')
+        <p role={settings.blocked ? 'alert' : undefined}>{settings.blocked ? t('搜索和抓取已暂停。请恢复服务、重新选择服务商或选择「自动」。')
           : settings.locked ? t('{0} 独占搜索和抓取，失败时不会切换服务商。',
             settings.providers.find(p => p.id === settings.locked)?.name ?? settings.locked)
-          : t('搜索和抓取共用此偏好。选择「自动」会按可用服务路由。')}</p>
+          : t('搜索和抓取共用此设置。')}</p>
       </section>
-      <section><h4>{t('独立搜索服务')}</h4><p>{t('保存 Key 即启用服务。「自动」按下列顺序选择可用服务。')}</p>
-        <ul className="extension-config-options">{settings.providers.map(p => <li key={p.id} data-provider={p.id}>
-          <div className="web-search-provider"><div><strong>{p.name}</strong>
-            <small>{keySource(p.source)} · {p.fetch ? t('搜索与抓取') : t('仅搜索')}{p.source && !p.enabled && ' · ' + t('已停用')}</small></div>
-            <button type="button" className="secondary" onClick={() => edit(p.id)}>{p.source === 'local' ? t('替换 Key') : t('填写 Key')}</button>
-            {p.source === 'local' && <button type="button" className="secondary" onClick={() => { edit(null); setRemoving(p.id); }}>{t('移除')}</button>}
+      <section>
+        <div className="web-search-heading">
+          <h4>{t('独立搜索服务')}</h4>
+          <span>{t('{0} / {1} 可用', settings.providers.filter(p => p.available).length, settings.providers.length)}</span>
+        </div>
+        <p>{t('保存 Key 即启用。「自动」按列表顺序选择可用服务。')}</p>
+        <ul className="web-search-services">{settings.providers.map(p => <li key={p.id} data-provider={p.id}>
+          <div className="web-search-provider">
+            <div>
+              <strong>{p.name}</strong>
+              <small>
+                <span>{p.public ? t('公共端点') : keySource(p.source)}</span>
+                {p.source && !p.enabled && ' · ' + t('已停用')} · {p.fetch ? t('搜索与抓取') : t('仅搜索')}
+              </small>
+            </div>
+            {editing !== p.id && removing !== p.id && <>
+              <button type="button" className="secondary" onClick={() => edit(p.id)}>
+                {p.source === 'local' ? t('替换 Key') : t('填写 Key')}
+              </button>
+              {p.source === 'local' && <button type="button" className="secondary web-search-remove"
+                aria-label={t('移除 {0} 的本地 Key', p.name)} title={t('移除 {0} 的本地 Key', p.name)}
+                onClick={() => { edit(null); setRemoving(p.id); }}>{t('移除')}</button>}
+            </>}
           </div>
-          {p.id === 'keenable' && <div className="web-search-public">
-            <label><input type="checkbox" checked={pending?.action === 'public' ? pending.value : settings.publicAllowed}
-              onChange={e => void save({ action: 'public', value: e.target.checked })} aria-describedby="keenable-public-note"/>
-              {t('允许使用公共端点')}</label>
-            <p id="keenable-public-note">{t('默认开启，免 Key 搜索和抓取。搜索词和网址可能公开，请勿提交敏感内容。')}</p>
-            {settings.publicAllowed && !p.public && <p>{t('当前优先使用带 Key 的 API，不使用公共端点。')}</p>}
-          </div>}
           {editing === p.id && <form className="web-search-editor" onSubmit={e => { e.preventDefault(); if (key.trim()) void save({ action: 'save_key', provider: p.id, value: key }); }}>
             <input type="password" aria-label={p.name + ' API Key'} placeholder={p.name + ' API Key'} value={key} onChange={e => setKey(e.target.value)}
               maxLength={8192} autoComplete="new-password" autoFocus spellCheck={false}/>
             <button className="secondary" type="button" onClick={() => edit(null)}>{t('取消')}</button>
-            <button className="primary-btn" type="submit" disabled={!key.trim()}>{t('保存')}</button>
+            <button className="primary" type="submit" disabled={!key.trim()}>{t('保存')}</button>
           </form>}
           {removing === p.id && <div className="web-search-editor"><span>{t('移除 {0} 的本地 Key？', p.name)}</span>
-            <button type="button" className="secondary" onClick={() => setRemoving(null)}>{t('取消')}</button>
-            <button type="button" className="secondary" onClick={() => void save({ action: 'remove_key', provider: p.id })}>{t('确认移除')}</button></div>}
+            <button type="button" className="secondary" autoFocus onClick={() => setRemoving(null)}>{t('取消')}</button>
+            <button type="button" className="danger-btn" onClick={() => void save({ action: 'remove_key', provider: p.id })}>{t('确认移除')}</button></div>}
+          {p.id === 'keenable' && <label className="settings-toggle-row web-search-public">
+            <span>
+              <strong>{t('允许使用公共端点')}</strong>
+              <small id="keenable-public-note">{t('默认免 Key 搜索和抓取。搜索词和网址可能公开，请勿提交敏感内容。')}</small>
+              {settings.publicAllowed && !p.public && <small>{t('当前优先使用带 Key 的 API，不使用公共端点。')}</small>}
+            </span>
+            <input type="checkbox" checked={pending?.action === 'public' ? pending.value : settings.publicAllowed}
+              onChange={e => void save({ action: 'public', value: e.target.checked })}
+              aria-label={t('允许使用公共端点')} aria-describedby="keenable-public-note"/>
+          </label>}
         </li>)}</ul>
       </section>
     </fieldset>}

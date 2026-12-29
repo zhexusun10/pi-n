@@ -17,7 +17,7 @@ test("Run caches require both the current format and the backend data directory"
   assert.ok(values.has(STORAGE_KEYS.workspaceRuns), "retired cache remains untouched");
 }));
 
-function withStorage(work: (values: Map<string, string>) => void) {
+async function withStorage(work: (values: Map<string, string>) => void | Promise<void>) {
   const original = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const values = new Map<string, string>();
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
@@ -25,7 +25,7 @@ function withStorage(work: (values: Map<string, string>) => void) {
     setItem: (key: string, value: string) => { values.set(key, value); },
     removeItem: (key: string) => { values.delete(key); },
   } });
-  try { work(values); }
+  try { await work(values); }
   finally {
     if (original) Object.defineProperty(globalThis, "localStorage", original);
     else Reflect.deleteProperty(globalThis, "localStorage");
@@ -53,28 +53,47 @@ test("composer drafts follow promotion to a durable Run and stay local to its da
   assert.equal(restored.forRun("other", "/repo").get("main"), "unrelated");
 }));
 
-test("a late acceptance cannot delete newer text in this window or another window", () => withStorage(() => {
+test("a late acceptance cannot delete newer text in this window or another window", () => withStorage(async () => {
   const open = () => new RunComposerDrafts("/data").forRun("run", "/repo");
   const sender = open();
   sender.set("main", "submitted");
-  const clearSent = sender.captureSubmission("main");
+  const clearSent = sender.captureSubmission("main").dispatch(async () => true);
   const other = open();
   other.set("main", "new in another window");
   other.set("node", "another composer");
-  clearSent();
+  assert.ok(await clearSent);
   assert.equal(sender.get("main"), undefined);
   assert.equal(open().get("main"), "new in another window");
   assert.equal(open().get("node"), "another composer");
-  const clearOther = other.captureSubmission("main");
+  const clearOther = other.captureSubmission("main").dispatch(async () => true);
   other.set("main", "new in this window");
-  clearOther();
+  assert.ok(await clearOther);
   assert.equal(other.get("main"), "new in this window");
   assert.equal(open().get("main"), "new in this window");
-  const beforeRetype = other.captureSubmission("main");
+  const beforeRetype = other.captureSubmission("main").dispatch(async () => true);
   other.delete("main");
   other.set("main", "new in this window");
-  beforeRetype();
+  assert.ok(await beforeRetype);
   assert.equal(open().get("main"), "new in this window", "text equality does not identify a submitted draft");
+}));
+
+test("rejected sends restore before recalls without replacing another window's draft", () => withStorage(async () => {
+  const open = () => new RunComposerDrafts("/data").forRun("run", "/repo");
+  const sender = open();
+  const key = "main";
+  const target = { runId: "run", node: "task", executionId: "first" };
+  sender.set(key, "  original  ");
+  const response = Promise.withResolvers<boolean>();
+  const pending = sender.captureSubmission(key).dispatch(() => response.promise);
+  const other = open();
+  assert.equal(other.get(key), undefined);
+  other.set(key, "other window");
+  await sender.recoverStopped(key, target, async () => [{ text: "unread" }], rows => rows);
+  assert.equal(open().get(key), "other window");
+  response.resolve(false);
+  assert.equal(await pending, false);
+  assert.equal(sender.get(key), "  original  \n\nunread");
+  assert.equal(open().get(key), "other window");
 }));
 
 test("deleting a Run removes unopened drafts and late updates cannot recreate them", () => withStorage(values => {

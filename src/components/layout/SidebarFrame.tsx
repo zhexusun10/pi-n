@@ -1,4 +1,7 @@
 import { useCallback, useId, useLayoutEffect, useRef, useState, type CSSProperties, type DOMAttributes, type KeyboardEventHandler, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { PanelLeft } from "lucide-react";
+import { isRemoteWorkbench } from "../../services/desktopPlatform";
 import { t } from "../../i18n";
 import { readStorageString, STORAGE_KEYS, writeStorageString } from "../../services/appStorage";
 
@@ -122,7 +125,13 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
     },
   };
 
-  return (
+  return <>
+    {isRemoteWorkbench() && createPortal(
+      <button type="button" className="radius-sidebar-toggle" onClick={onToggle}
+        aria-label={t("侧边栏")} aria-controls={id} aria-expanded={!collapsed}>
+        <PanelLeft size={20} aria-hidden="true" />
+      </button>, document.body,
+    )}
     <aside className={`sidebar${closed ? " is-collapsed" : ""}${preview !== null ? " is-resizing" : ""}`}
       data-collapse={collapse}
       aria-label={t("侧边栏")}
@@ -150,5 +159,5 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
       )}
       <div className="sidebar-content" id={id} inert={collapsed} onKeyDown={onKeyDown}>{children}</div>
     </aside>
-  );
+  </>;
 }

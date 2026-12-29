@@ -1968,6 +1968,111 @@ scenario('Direct D1 image rollback leaves the exact Home reusable without changi
     assert.equal(requests.length, 1);
   });
 
+function assertUserImages(request, turns) {
+  const users = request.messages.filter(m => m.role === 'user');
+  assert.deepEqual(users.map(m => Array.isArray(m.content)
+    ? m.content.filter(p => p.image_url).map(p => p.image_url.url) : []),
+    turns.map(images => images.map(i => 'data:image/png;base64,' + i.data)));
+}
+
+for (const variant of ['text', 'images', 'retained prefix']) scenario(
+  'Direct D3 editing the opening cannot select an equal steer: ' + variant,
+  async fixture => {
+    const { t, open, select, plan, api, read, entered, release, requests } = fixture;
+    const imageOnly = variant !== 'text';
+    const text = imageOnly ? '' : 'same text';
+    const { runId } = await frames(await plan(await select(await open()), text, imageOnly ? { images: [image] } : {}));
+    await entered;
+    const { executions: [writer] } = await api('snapshot', { runId });
+    const requestId = randomUUID();
+    await read('control', { action: 'steer', node: 'task', runId, executionId: writer.id, requestId,
+      instruction: text, streamingBehavior: 'followUp', ...(imageOnly && { images: [largeImage()] }) });
+    await t.waitFor(async () => {
+      const { events } = await api('snapshot', { runId });
+      assert.ok(events.some(e => e.type === 'node_steer_status' && e.request_id === requestId && e.status === 'queued'));
+    }, { timeout: 10_000 });
+    release();
+    const before = await settled(fixture, runId, 1);
+    assert.equal(requests.length, 2);
+    assertUserImages(requests[1], imageOnly ? [[image], [largeImage()]] : [[], []]);
+    const target = { runId, node: 'task', executionId: writer.id, oldText: text };
+    let current = before;
+    if (variant === 'retained prefix') {
+      const page = await api('get_execution_output', { runId, executionId: writer.id, full: true });
+      const userTurnOffset = page.steerOffsets[requestId];
+      assert.ok(userTurnOffset > 0);
+      await read('edit_node', { ...target, branchSequence: before.eventCursor, userTurnOffset, instruction: 'new steer' });
+      current = await settled(fixture, runId, 2);
+      assert.equal(current.originalGoal, '');
+      assertUserImages(requests.at(-1), [[image], []]);
+    }
+    await read('edit_node', { ...target, branchSequence: current.eventCursor, instruction: 'new opening' });
+    const edited = await settled(fixture, runId, current.executions.length + 1);
+    assert.equal(edited.originalGoal, 'new opening');
+    const cut = edited.events.findLast(e => e.type === 'conversation_edited');
+    assert.equal(cut.first_turn, true);
+    assert.deepEqual(cut.retained_steer_sequences ?? [], []);
+    const users = requests.at(-1).messages.filter(m => m.role === 'user');
+    assert.equal(users.length, 1);
+    assert.match(JSON.stringify(users[0]), /new opening/);
+    assertUserImages(requests.at(-1), [[]]);
+  }, undefined, { holdFirst: true });
+
+scenario('Direct D1 image-only queue withdrawal and resend deliver the batch once in order', async fixture => {
+  const { t, open, select, plan, api, read, entered, release, requests } = fixture;
+  const { runId } = await frames(await plan(await select(await open()), 'hold-provider'));
+  await entered;
+  const live = await api('snapshot', { runId });
+  const target = { runId, node: 'task', executionId: live.executions[0].id };
+  const images = [image, largeImage()];
+  const send = async batch => {
+    const requestId = randomUUID();
+    await read('control', { action: 'steer', ...target, requestId, instruction: '',
+      images: batch, streamingBehavior: 'followUp' });
+    await t.waitFor(async () => {
+      const { events } = await api('snapshot', { runId });
+      assert.ok(events.some(e => e.type === 'node_steer_status' && e.request_id === requestId && e.status === 'queued'));
+    }, { timeout: 10_000 });
+    return requestId;
+  };
+  const queuedMessageId = await send(images);
+  const { messages } = await read('composer_command', { operation: 'withdraw', ...target, queuedMessageId, requestId: randomUUID() });
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].text, '');
+  assert.deepEqual(messages[0].images.map(i => i.data), images.map(i => i.data));
+  await send(messages[0].images);
+  release();
+  await settled(fixture, runId, 1);
+  assert.equal(requests.length, 2);
+  assertUserImages(requests.at(-1), [[], images]);
+});
+
+scenario('Direct D1 image-only follow-ups can be edited after restart without changing the opening',
+  async fixture => {
+    const { open, select, plan, read, requests } = fixture;
+    const { runId } = await frames(await plan(await select(await open()), '', { images: [image] }));
+    const first = await settled(fixture, runId, 1);
+    const images = [largeImage(), image];
+    await read('control', { runId, node: 'task', action: 'intervene', requestId: randomUUID(),
+      branchSequence: first.eventCursor, instruction: '', images });
+    const second = await settled(fixture, runId, 2);
+    assert.equal(requests.length, 2);
+    assertUserImages(requests[1], [[image], images]);
+    return { runId, executionId: second.executions[1].id };
+  }, async (fixture, { runId, executionId }) => {
+    const { read, requests } = fixture;
+    const before = await read('load_run', { runId });
+    const images = [image, largeImage()];
+    await read('edit_node', { runId, node: 'task', branchSequence: before.eventCursor,
+      oldText: '', executionId, instruction: '', images });
+    const edited = await settled(fixture, runId, 3);
+    assertDirect(edited, [image]);
+    assert.equal(edited.originalGoal, '');
+    assert.equal(edited.events.find(e => e.type === 'conversation_edited').first_turn, false);
+    assert.equal(requests.length, 3);
+    assertUserImages(requests[2], [[image], images]);
+  });
+
 scenario('Direct D2 has no Planner writes or approval, regardless of auto approve', async fixture => {
   const { db, open, select, plan, api, read, config, directConfig, post, requests, starts, source } = fixture;
   const preferences = () => db.prepare('SELECT payload FROM settings WHERE id=1').get().payload;

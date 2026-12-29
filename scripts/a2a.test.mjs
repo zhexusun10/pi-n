@@ -11,6 +11,7 @@ import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { Task } from '@a2a-js/sdk';
 import { DirectToolCatalog } from '../engine/a2a/catalog.mjs';
+import { PiRpc } from '../engine/headless/pi-rpc.mjs';
 import { TaskStore } from '../engine/a2a/store.mjs';
 import { compileResult, directResult, turnError } from '../engine/acp/result.mjs';
 import entries from './fixtures/entry-results.json' with { type: 'json' };
@@ -589,14 +590,27 @@ test('non-streaming A2A replies must belong to the requested task and context', 
     reply = { task: reply };
     await assert.rejects(call('send', question), /mismatch/);
   }
+  for (const status of [undefined, {}, { state: 'TASK_STATE_UNSPECIFIED' }, { state: 'unknown' }]) {
+    reply = { ...task, status };
+    await assert.rejects(call('get', question), /Invalid A2A task state/);
+    reply = { tasks: [reply] };
+    await assert.rejects(call('tasks'), /Invalid A2A task state/);
+    reply = { task: { ...task, status } };
+    await assert.rejects(call('send', question), /Invalid A2A task state/);
+  }
   for (const wrong of [{ taskId: 'other' }, { contextId: 'other' }]) {
     reply = { message: { ...agent, ...wrong } };
     await assert.rejects(call('send', question), /mismatch/);
   }
-  for (const wrong of [{ messageId: '' }, { role: 'ROLE_USER' }, { parts: [] }, { parts: [{}] }]) {
+  const file = { url: 'https://peer.invalid/file' };
+  for (const wrong of [{ messageId: '' }, { role: 'ROLE_USER' }, { parts: [] }, { parts: [{}] }, { parts: [file] }]) {
     reply = { message: { ...agent, ...wrong } };
     await assert.rejects(call('send', question), /Invalid A2A agent message/);
   }
+  reply = { ...task, artifacts: [{ artifactId: 'a', parts: [{ text: 'caption' }, file] }] };
+  await assert.rejects(call('get', question), /Invalid A2A text artifact/);
+  reply = { ...task, status: { ...task.status, message: { ...agent, parts: [file] } } };
+  await assert.rejects(call('get', question), /Invalid A2A status message/);
   reply = { tasks: [task, { ...task, id: 'second', contextId: 'other' }] };
   await assert.rejects(call('tasks', { contextId: 'c' }), /mismatch/);
   assert.equal((await call('tasks')).tasks.length, 2);
@@ -633,6 +647,12 @@ test('A2A client rejects empty, interrupted and mismatched SSE but accepts messa
   await assert.rejects(run(working), /incomplete A2A stream/i);
   await assert.rejects(run(working, update('TASK_STATE_COMPLETED', 'other')), /mismatch/i);
   await assert.rejects(run(update('TASK_STATE_COMPLETED')), /first event/i);
+  const done = update('TASK_STATE_COMPLETED');
+  await assert.rejects(run({ task: { id: 't', contextId: 'c' } }, done), /Invalid A2A task state/);
+  await assert.rejects(run(working, update('unknown'), done), /Invalid A2A task state/);
+  const artifact = { artifactId: 'a', parts: [{ data: { key: 'not text' } }] };
+  await assert.rejects(run(working, { artifactUpdate: { taskId: 't', contextId: 'c', artifact } }, done),
+    /Invalid A2A text artifact/);
   await run(working, update('TASK_STATE_INPUT_REQUIRED'));
   await assert.rejects(run({ message: {} }), /Invalid A2A agent message/);
   await assert.rejects(run({ message }), /Invalid A2A agent message/);
@@ -642,6 +662,51 @@ test('A2A client rejects empty, interrupted and mismatched SSE but accepts messa
   await assert.rejects(follow(), /context mismatch/);
   frames[0].message.contextId = 'c';
   await follow();
+});
+
+test('A2A subscription snapshots must match the stream context and terminal outcome', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const origin = 'https://peer.invalid';
+  const call = configure(t, f, origin);
+  const task = { id: 't', contextId: 'c', status: { state: 'TASK_STATE_WORKING' } };
+  const status = { state: 'TASK_STATE_COMPLETED' };
+  const frames = [{ task }, { statusUpdate: { taskId: 't', contextId: 'c', status } }];
+  let snapshot;
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (String(url).includes('.well-known')) return Response.json({
+      name: 'Peer', capabilities: { streaming: true },
+      supportedInterfaces: [{ protocolBinding: 'HTTP+JSON', protocolVersion: '1.0', url: origin }],
+    });
+    if (String(url).endsWith(':subscribe')) return new Response(
+      frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join(''), { headers: { 'Content-Type': 'text/event-stream' } });
+    return Response.json(snapshot);
+  });
+  const subscribe = () => call('subscribe', { taskId: task.id }, { snapshot: true, onEvent() {} });
+  snapshot = { ...task, status, contextId: 'other' };
+  await assert.rejects(subscribe(), /context mismatch/);
+  snapshot = task;
+  await assert.rejects(subscribe(), /state mismatch/);
+  snapshot = { ...task, status };
+  assert.deepEqual(await subscribe(), snapshot);
+  frames[1].statusUpdate.status = { state: 'TASK_STATE_INPUT_REQUIRED' };
+  assert.deepEqual(await subscribe(), snapshot, 'a paused task can finish before GetTask');
+});
+
+test('A2A streams a full 1 MiB answer even when JSON escaping expands the frame', async t => {
+  const f = await fixture();
+  const output = '"'.repeat(1024 * 1024);
+  const server = await serve({ token, port: 0 }, async ({ emit }) => {
+    emit(output);
+    return { stopReason: 'end_turn' };
+  });
+  t.after(async () => { await server.close(); await f.close(); });
+  const call = configure(t, f, server.origin);
+  const events = [];
+  await call('send', { text: 'hello' }, { onEvent: event => events.push(event) });
+  assert.equal(events.at(-1).statusUpdate.status.state, 'TASK_STATE_COMPLETED');
+  const parts = events.flatMap(event => event.artifactUpdate?.artifact.parts ?? []);
+  assert.ok(parts.map(part => part.text).join('') === output);
 });
 
 test('Closing an A2A send stream does not cancel its task or leave empty artifact parts', async t => {
@@ -805,6 +870,34 @@ async function launch(t, f, ...args) {
   }
   assert.fail(stderr);
 }
+
+test('A2A Direct worker exits cleanly after a tool call and follow-up inference', { timeout: 30000 }, async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const settled = Promise.withResolvers();
+  const env = process.env;
+  let rpc;
+  try {
+    // Only the synchronous spawn needs the fixture's isolated home and provider.
+    process.env = f.env;
+    rpc = new PiRpc({ cwd: f.project, directory: f.agent, id: crypto.randomUUID(), mcpServers: [], a2a: 'turn' }, event => {
+      if (event.type === 'extension_ui_request' && event.method === 'confirm' && event.title === 'pi-n:acp:permission') {
+        rpc.send({ type: 'extension_ui_response', id: event.id, confirmed: true });
+      }
+      if (event.type === 'agent_settled') settled.resolve();
+    }, settled.reject);
+  } finally { process.env = env; }
+  f.connections.add(rpc);
+  await rpc.request('set_model', { provider: 'fixture', modelId: 'small' });
+  await Promise.all([rpc.request('prompt', { message: 'write-proof' }), settled.promise]);
+  await rpc.request('get_session_stats');
+  await rpc.close();
+  f.connections.delete(rpc);
+  // The task and transcript can both succeed before Node aborts at shutdown.
+  assert.equal(rpc.child.exitCode, 0);
+  assert.equal(f.requests.length, 2);
+  assert.equal(readFileSync(join(f.project, 'proof.txt'), 'utf8'), 'Piⁿ ACP ✓\n');
+});
 
 test('A2A Direct prioritizes only available core tools on each refresh', () => {
   const catalog = new DirectToolCatalog();

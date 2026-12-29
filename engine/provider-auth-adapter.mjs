@@ -53,10 +53,12 @@ export class ProviderAuthAdapter {
   /**
    * @param {typeof import('./pi-provider-compat.ts').createProviderRuntime} createRuntime
    * @param {{timeoutMs?: number, retentionMs?: number,
+   *   credentialsChanging?: (provider: string, changing: boolean) => void,
    *   getDeviceId?: typeof import('./pi-provider-compat.ts').getProviderDeviceId,
    *   getThinkingCapabilities?: typeof import('./pi-provider-compat.ts').getModelThinkingCapabilities}} [options]
    */
-  constructor(createRuntime, { timeoutMs = 600000, retentionMs = 60000, getDeviceId, getThinkingCapabilities } = {}) {
+  constructor(createRuntime, { timeoutMs = 600000, retentionMs = 60000, getDeviceId, getThinkingCapabilities, credentialsChanging } = {}) {
+    this.credentialsChanging = credentialsChanging;
     this.createRuntime = createRuntime;
     this.timeoutMs = timeoutMs;
     this.retentionMs = retentionMs;
@@ -162,6 +164,7 @@ export class ProviderAuthAdapter {
     }
     const job = { id: randomUUID(), provider, status: "pending", events: [], controller: new AbortController() };
     this.jobs.set(job.id, job);
+    this.credentialsChanging?.(provider, true);
     job.timer = setTimeout(() => job.controller.abort(), this.timeoutMs);
     job.timer.unref?.();
     // Return immediately; interactive upstream login continues while HTTP polls.
@@ -199,6 +202,7 @@ export class ProviderAuthAdapter {
           job.error = "Authentication failed. Check provider configuration and try again.";
         }
       } finally {
+        this.credentialsChanging?.(provider, false);
         clearTimeout(job.timer);
         job.pending?.reject(new Error("Authentication ended"));
         job.prompt = undefined;
@@ -265,16 +269,19 @@ export class ProviderAuthAdapter {
   async logout(provider) {
     if (typeof provider !== "string") throw new Error("Invalid provider.");
     if ([...this.jobs.values()].some(j => j.provider === provider && j.status === "pending")) throw new Error("Cancel the pending login first.");
-    await this.withRuntime({ refreshOnCreate: false, signal: AbortSignal.timeout(25000) }, async runtime => {
-      if (!runtime.getProviders().some(p => p.id === provider)) throw new Error("Unknown provider.");
-      await runtime.logout(provider, { signal: AbortSignal.timeout(25000) });
-    });
-    const disabled = loadDisabledProviders();
-    disabled.add(provider);
-    this.usageCache.clear(provider);
-    saveDisabledProviders(disabled);
-    purgeEnvVarsForProvider(provider);
-    return { loggedOut: true };
+    this.credentialsChanging?.(provider, true);
+    try {
+      await this.withRuntime({ refreshOnCreate: false, signal: AbortSignal.timeout(25000) }, async runtime => {
+        if (!runtime.getProviders().some(p => p.id === provider)) throw new Error("Unknown provider.");
+        await runtime.logout(provider, { signal: AbortSignal.timeout(25000) });
+      });
+      const disabled = loadDisabledProviders();
+      disabled.add(provider);
+      this.usageCache.clear(provider);
+      saveDisabledProviders(disabled);
+      purgeEnvVarsForProvider(provider);
+      return { loggedOut: true };
+    } finally { this.credentialsChanging?.(provider, false); }
   }
 
   async dispatch(request) {

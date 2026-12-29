@@ -17,6 +17,25 @@ use std::{
 
 static TRANSPORT: OnceLock<Transport> = OnceLock::new();
 
+// Only the server that holds the data-directory lease can restore its link.
+// Inject the binding on host activation, never into an unclaimed warm spare.
+pub(crate) fn bind_workbench(root: &Path, port: u16) {
+    let settings = root.join("radius.json");
+    let transport = TRANSPORT.get_or_init(Transport::new);
+    let binding = serde_json::json!({
+        "port": port,
+        "mediaType": crate::api_contract::browser_api_media_type(),
+        "settings": crate::native::host_path(&settings),
+    });
+    if transport.workbench.set(binding).is_ok() && settings.is_file() {
+        thread::spawn(|| {
+            if let Err(error) = request(serde_json::json!({"version":1,"operation":"radius_settings"})) {
+                eprintln!("[Pi^n] Could not restore Radius access: {error}");
+            }
+        });
+    }
+}
+
 // Match verifyBaseline in scripts/pi-baseline.mjs. Packaged runtimes verify
 // their bundled manifest in Node; don't wait for the host Git probe/download
 // before serving their model catalog. Source checkouts still need trusted Git.
@@ -26,6 +45,7 @@ fn uses_bundled_baseline(root: &Path) -> bool {
 }
 
 struct Bridge {
+    workbench_bound: bool,
     child: Child,
     process_tree: crate::process_control::ProcessTree,
     input: mpsc::SyncSender<Vec<u8>>,
@@ -106,6 +126,7 @@ impl Bridge {
             }
         });
         Ok(Self {
+            workbench_bound: false,
             child,
             process_tree,
             input,
@@ -196,6 +217,7 @@ impl Worker for Bridge {
 }
 
 struct Transport {
+    workbench: OnceLock<Value>,
     active: Mutex<Option<Bridge>>,
     // Provider/model discovery is read-only and is shared by startup,
     // Settings and the composer. Keep the last accepted result in the
@@ -212,6 +234,7 @@ struct Transport {
 impl Transport {
     fn new() -> Self {
         Self {
+            workbench: OnceLock::new(),
             active: Mutex::new(None),
             catalog_cache: Mutex::new(None),
             catalog_singleflight: Mutex::new(()),
@@ -282,6 +305,7 @@ impl Transport {
         body: Value,
         start: impl FnOnce() -> Result<Bridge, String>,
     ) -> Result<Value, String> {
+        let mut body = body;
         let operation = body["operation"].as_str().unwrap_or_default();
         if body["version"] != 1
             || !matches!(
@@ -289,6 +313,8 @@ impl Transport {
                 "catalog"
                     | "codex_usage"
                     | "claude_usage"
+                    | "radius_settings"
+                    | "configure_radius"
                     | "a2a_settings"
                     | "configure_a2a"
                     | "acp_settings"
@@ -327,18 +353,22 @@ impl Transport {
                 None => start()?,
             });
         }
-        let response = active
-            .as_mut()
-            .unwrap()
-            .call(&body, Duration::from_secs(40), || {
-                self.stopped.load(Ordering::SeqCst)
-            });
+        let bridge = active.as_mut().unwrap();
+        if !bridge.workbench_bound {
+            if let Some(binding) = self.workbench.get() {
+                body["workbench"] = binding.clone();
+                bridge.workbench_bound = true;
+            }
+        }
+        let response = bridge.call(&body, Duration::from_secs(40), || {
+            self.stopped.load(Ordering::SeqCst)
+        });
         match response {
             Ok(mut value) if value.get("error").is_none() => {
                 // Publish in IPC order, before releasing active. A delayed cold
                 // read must not undo a later explicit refresh or picker edit.
                 let result = value.get_mut("result").map(Value::take).unwrap_or_default();
-                self.accept_result(operation, generation, &result);
+                self.accept_result(body["operation"].as_str().unwrap_or_default(), generation, &result);
                 Ok(result)
             }
             Ok(_) => {

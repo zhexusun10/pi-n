@@ -6,6 +6,7 @@
 
 | 要做什么 | 入口 | 不调用模型的检查 |
 | --- | --- | --- |
+| 比较 Astra 在三套工具中的完整会话 | [四题实测](astra-low-sessions/README.md) · [pytest 功能回溯与盲评](astra-low-sessions/history/README.md) | [离线复算](astra-low-sessions/README.md#offline-reproduction) |
 | 比较 Compile Planner 提示词 | [Astra 单条改写](planner/astra-rephrase.json) · [CARRY 选版](planner/carry/REPORT.md) · [Neon 双向盲评](planner/neon-pairs.json) | [方法与复算](#compile-planner) |
 | 验证 Ambient Hook 从编写到实际交付 | [按问题选夹具、校准和采样](ambient-hook/PROTOCOL.md) · [20 题五版对照](ambient-hook/flex/REPORT.md) | [复算四组历史实验](#ambient-hook) |
 | 比较不同仓库指令对同一修复任务的影响 | [清理与重启实验协议](cleanup-ablation/protocol.md) | [probe.py](cleanup-ablation/probe.py) 校准历史版本 |

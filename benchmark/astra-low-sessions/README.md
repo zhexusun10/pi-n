@@ -126,6 +126,17 @@ The [exporter](export.py) counts each completed assistant response with usage on
 
 The data contains 36 primary sessions, nine clean four-tool Pi sessions and 15 additional settings checks. We [archived a matched block](interrupted.jsonl) from the original three-task run after a WebSocket interruption with missing usage and repeated the entire block. The historical replay uses a corrected absolute Python source path in all nine scored runs. [Preparation and controls](history/README.md) describe how we isolated the merged tests and verified the task.
 
+## Get the tested checkout
+
+The engine ran at [`8eefbb86`](https://github.com/zhexusun10/pi-n/tree/8eefbb86c4f42ba92c8d9e0d2a2f7dfe37823e46). [`1bca3044`](https://github.com/zhexusun10/pi-n/tree/1bca30446b8dee64bf93713fdde605263c19eccb) added the benchmark. The checkout below has the same engine, dependencies and Pi submodule plus the corrected collector, fresh-run instructions and Codex tool records.
+
+```sh
+git clone --no-checkout https://github.com/zhexusun10/pi-n.git pi-n-astra
+cd pi-n-astra
+git switch --detach 2e5793db23caf89df5711dc22a6928c932643cac
+cd benchmark/astra-low-sessions
+```
+
 ## Offline reproduction
 
 Run these commands from `benchmark/astra-low-sessions`. The first three use Python alone to check the counters, blind scores and collector behavior. The last two use Node.js and Git to test the verifier and replay saved small-task work. Follow the [historical instructions](history/README.md) to replay the fourth task with its pinned source and dependencies.
@@ -140,9 +151,10 @@ python3 -B replay.py --archive interrupted.jsonl
 
 ## Fresh measurements
 
-The measured engine revision is `8eefbb86`. The first checkout containing both that engine and the benchmark is [`1bca3044`](https://github.com/zhexusun10/pi-n/tree/1bca30446b8dee64bf93713fdde605263c19eccb). Run from the repository root of the checkout containing this report. Use Node.js 22.19 or later and Python 3.11 or later. Use a disposable environment with fresh ChatGPT logins. The commands execute model-generated code and use model quota. Keep private events outside the checkout.
+Start in the benchmark directory from [the tested checkout](#get-the-tested-checkout). Use Node.js 22.19 or later and Python 3.11 or later. Use a disposable environment with fresh ChatGPT logins. The commands execute model-generated code and use model quota. Keep private events outside the checkout.
 
 ```sh
+cd ../..
 git submodule update --init --recursive
 npm ci --ignore-scripts
 npm run pi:setup

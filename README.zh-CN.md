@@ -69,6 +69,8 @@
 
 </details>
 
+[GPT-6.3 Astra 四题完整会话实测](benchmark/astra-low-sessions/README.md) · [逐场 Token 用量](benchmark/astra-low-sessions/sessions.csv) · [九份 pytest 补丁盲评](benchmark/astra-low-sessions/history/README.md#blind-review)
+
 以下两项独立研究比较的是**上游 Pi** 与其他 Harness，并未直接评测 Pi<sup>n</sup>：
 
 - **[HarnessTax](https://arena.ai/blog/coding-agents-harness-tax)** *（Arena.ai, 2026）* 从 SWE-bench Lite 与 Terminal-Bench 2.0 各随机抽取 30 道题，每题运行 3 次，评测了 Claude Code、Codex CLI 与 Pi 的 21 组模型–Harness 组合：Claude Code 的平均初始上下文超过 Pi 的 **10×**，在任务成功率基本持平的前提下成本高达 Pi 的 **1.5–2.0×**；在 12 组 Anthropic/OpenAI 对比中，非原生 Harness 在 **9 组**里取得了实测最高成功率（例如 GPT-5.6 Sol 在 Terminal-Bench 2.0 上用 Pi 达到 **83.3% vs. Codex 78.9%**，而成本仅约一半）。

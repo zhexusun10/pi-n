@@ -202,6 +202,52 @@ for (const phase of ['setup', 'build']) {
   });
 }
 
+test('denied defaults switch ports for both servers and trust only the selected frontend for this launch', async t => {
+  const f = await fixture(t);
+  const env = { ...f.env, PI_N_ALLOWED_ORIGINS: 'https://example.org' };
+  delete env.PI_N_FRONTEND_PORT;
+  delete env.PI_N_PORT;
+  // Only the fixture backend binds a real port.
+  const backend = Number(f.env.PI_N_PORT);
+  const frontend = backend === 21420 ? 21421 : 21420;
+  f.env.PI_N_FRONTEND_PORT = String(frontend);
+  const replacements = [1421, frontend, backend];
+  const checks = [];
+  const checkPort = async port => {
+    checks.push(port);
+    if (replacements.length && (port === 1420 || port === 1421)) {
+      throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    }
+    return port || replacements.shift();
+  };
+  const spawnProcess = (command, args, options) => {
+    assert.equal(options.env.PI_N_FRONTEND_PORT, String(frontend));
+    assert.equal(options.env.PI_N_ALLOWED_ORIGINS, command === f.binary
+      ? `https://example.org,http://127.0.0.1:${frontend}` : 'https://example.org');
+    return f.options.spawnProcess(command, args, options);
+  };
+  const dev = await f.start({ env, checkPort, spawnProcess });
+  assert.deepEqual(f.phases, ['build', 'backend', 'frontend'], f.logs.join('\n'));
+  assert.deepEqual(checks, [1420, 0, 0, 1421, 0, frontend, backend, frontend]);
+  await dev.stop();
+});
+
+test('denied explicit ports and busy defaults fail before setup', async t => {
+  for (const code of ['EACCES', 'EADDRINUSE']) {
+    const f = await fixture(t);
+    const env = { ...f.env, PI_N_FRONTEND_PORT: '1420' };
+    if (code === 'EADDRINUSE') delete env.PI_N_FRONTEND_PORT;
+    const checks = [];
+    const dev = await f.start({ env, checkPort: async port => {
+      checks.push(port);
+      throw Object.assign(new Error(code), { code });
+    } });
+    assert.equal(await dev.completed, 1);
+    assert.deepEqual(checks, [1420]);
+    assert.deepEqual(f.phases, []);
+  }
+});
+
 test('an occupied port is rejected before setup and its listener is not terminated', async t => {
   const f = await fixture(t);
   const server = createServer((req, res) => res.end('unrelated'));

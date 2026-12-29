@@ -119,6 +119,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `npm run dev` selects a free loopback port when the OS denies a default port (EACCES). Explicit ports stay fixed, and the backend accepts the selected frontend origin for that launch.
 - Desktop startup distinguishes process exits, readiness timeouts and pipe read failures. Diagnostic text in stderr cannot change the retry policy.
 - Tool cards use the tool's truncation flag in live output and history. Printed warnings and short display previews do not count as truncation. Code Mode and MCP still report a cut when saving the full text fails. Bash retains the flag on timeout, even when a result filter replaces the output. Restoring the flag does not restore discarded preview text.
 - Compile rejects positional arrays in Graph IR and unknown or null Planner edit fields instead of silently accepting unintended workspace or edge settings. Planner file-based revisions reject missing or malformed node-removal protection instead of falling back to stale settings.

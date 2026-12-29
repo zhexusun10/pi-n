@@ -13,6 +13,8 @@ import { cleanStaleArtifacts } from './clean-stale-artifacts.mjs';
 
 const DEV_BUILD_STAMP = '.pi-n-dev-build.json';
 const DEV_BUILD_STAMP_VERSION = 1;
+const DEFAULT_FRONTEND_PORT = 1420;
+const DEFAULT_BACKEND_PORT = 1421;
 
 const customBuildEnv = /^(?:CARGO$|CARGO_BUILD_|CARGO_ENCODED_RUSTFLAGS$|CARGO_INCREMENTAL$|CARGO_PROFILE_|CARGO_TARGET_(?!DIR$)|RUSTFLAGS$|RUSTC(?:_|$)|RUSTUP_TOOLCHAIN$|(?:CC|CXX|AR|CFLAGS|CXXFLAGS)(?:_|$)|(?:LIBSQLITE3|SQLITE3)_|LIBGIT2_NO_VENDOR$|SDKROOT$|MACOSX_DEPLOYMENT_TARGET$)/;
 
@@ -152,7 +154,7 @@ export async function prepareDevBackend(installationRoot, env, start, onBuild = 
 export function loadDevEnvironment(installationRoot, base = process.env) {
   const env = Object.create(null);
   const keys = new Set();
-  const launcherKeys = new Set(['PI_N_PORT', 'PI_N_FRONTEND_PORT', 'PI_N_FORCE_BUILD', 'PI_N_BACKEND_BIN',
+  const launcherKeys = new Set(['PI_N_PORT', 'PI_N_FRONTEND_PORT', 'PI_N_ALLOWED_ORIGINS', 'PI_N_FORCE_BUILD', 'PI_N_BACKEND_BIN',
     'PI_N_INSTALLATION_ROOT', 'PI_N_DEV_LAZY_PRIMARY', 'PI_N_DEV_HIDE_BACKEND_URL', 'PI_N_DEV_PIN_ENGINE',
     'PI_N_DESKTOP_DEV', 'USERPROFILE']);
   const setIfMissing = (name, value) => {
@@ -204,8 +206,14 @@ export function devPort(value, fallback, name) {
 export function assertPortAvailable(port) {
   return new Promise((resolve, reject) => {
     const server = createServer();
-    server.once('error', error => reject(new Error(`Port ${port} is unavailable (${error.code}). Stop its owner manually or select a different port; dev will not terminate unrelated processes.`)));
-    server.listen(port, '127.0.0.1', () => server.close(error => error ? reject(error) : resolve()));
+    server.once('error', error => {
+      error.message = `Port ${port} is unavailable (${error.code}). Select a different port; dev will not terminate unrelated processes.`;
+      reject(error);
+    });
+    server.listen(port, '127.0.0.1', () => {
+      const boundPort = server.address().port;
+      server.close(error => error ? reject(error) : resolve(boundPort));
+    });
   });
 }
 
@@ -244,7 +252,7 @@ function terminateChild(child, force = false) {
 // Importable for isolated lifecycle tests; the CLI never accepts custom engine commands.
 export async function runDev({
   installationRoot = root, env: baseEnv = process.env, spawnProcess = spawn,
-  ensureReady = ensureDependencies, startupTimeoutMs = 60_000,
+  ensureReady = ensureDependencies, checkPort = assertPortAvailable, startupTimeoutMs = 60_000,
   cleanStale = cleanStaleArtifacts, queryBackend = execFileSync,
   signals = process, log = console.log, logError = console.error,
 } = {}) {
@@ -280,11 +288,33 @@ export async function runDev({
   const handle = { stop, completed };
   try {
     const env = loadDevEnvironment(installationRoot, baseEnv);
-    const frontendPort = devPort(env.PI_N_FRONTEND_PORT, 1420, 'PI_N_FRONTEND_PORT');
-    const backendPort = devPort(env.PI_N_PORT, 1421, 'PI_N_PORT');
+    let frontendPort = devPort(env.PI_N_FRONTEND_PORT, DEFAULT_FRONTEND_PORT, 'PI_N_FRONTEND_PORT');
+    let backendPort = devPort(env.PI_N_PORT, DEFAULT_BACKEND_PORT, 'PI_N_PORT');
     if (frontendPort === backendPort) throw new Error('Frontend and backend ports must be different.');
-    await assertPortAvailable(frontendPort);
-    await assertPortAvailable(backendPort);
+    // Windows can deny a default port even without a listener (e.g. an outbound
+    // connection). Keep explicit ports and ordinary listener conflicts strict.
+    const selectPort = async (name, port, otherPort) => {
+      try {
+        await checkPort(port);
+        return port;
+      } catch (error) {
+        if (env[name] !== undefined || error.code !== 'EACCES') throw error;
+        // The other server hasn't bound yet, so the OS could offer its port.
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const replacement = await checkPort(0);
+          if (replacement === otherPort) continue;
+          env[name] = String(replacement);
+          log(`[dev] Port ${port} denied (EACCES); using ${name}=${replacement} for this launch.`);
+          return replacement;
+        }
+        throw new Error(`Could not find a separate port for ${name}. Set ${name} explicitly.`);
+      }
+    };
+    const checkPorts = async () => {
+      frontendPort = await selectPort('PI_N_FRONTEND_PORT', frontendPort, backendPort);
+      backendPort = await selectPort('PI_N_PORT', backendPort, frontendPort);
+    };
+    await checkPorts();
     const options = { cwd: installationRoot, env, stdio: 'inherit', detached: process.platform !== 'win32' };
     const start = (command, args, overrides = {}) => {
       controller.signal.throwIfAborted();
@@ -309,8 +339,7 @@ export async function runDev({
     controller.signal.throwIfAborted();
     if (built) {
       // Recheck after the potentially long build without killing a new listener.
-      await assertPortAvailable(frontendPort);
-      await assertPortAvailable(backendPort);
+      await checkPorts();
     }
     const watch = (child, label) => {
       child.once('error', error => {
@@ -324,11 +353,16 @@ export async function runDev({
     const backendEnv = {
       ...env, PI_N_DEV_LAZY_PRIMARY: '1', PI_N_DEV_HIDE_BACKEND_URL: '1', PI_N_DEV_PIN_ENGINE: '1',
     };
+    if (frontendPort !== DEFAULT_FRONTEND_PORT) {
+      // Vite forwards the browser's Origin. Trust only this launch's loopback URL.
+      backendEnv.PI_N_ALLOWED_ORIGINS = [env.PI_N_ALLOWED_ORIGINS, `http://127.0.0.1:${frontendPort}`]
+        .filter(Boolean).join(',');
+    }
     const backend = start(binary, [], { env: backendEnv });
     watch(backend, 'Backend');
     await waitForBackend(backendPort, controller.signal, startupTimeoutMs);
     controller.signal.throwIfAborted();
-    await assertPortAvailable(frontendPort);
+    await checkPort(frontendPort);
     log('[dev] Backend ready. Starting frontend...');
     // Pin the proxy to the exact Cargo artifact for this launch. HMR can
     // change both the generated frontend and the on-disk lock afterwards.

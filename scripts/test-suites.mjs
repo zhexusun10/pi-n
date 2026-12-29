@@ -43,8 +43,36 @@ export const browserGate = {
   'workspace-ui.test.mjs': ['workspace preview loads once per hover', 'new workspace refreshes Git locally'],
   'background-settings-ui.test.mjs': ['Codex quota refreshes on the active and idle clocks'],
 };
-const gatePattern = Object.values(browserGate).flat().map(title =>
+const casePattern = titles => titles.map(title =>
   title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+const gatePattern = casePattern(Object.values(browserGate).flat());
+
+// Keep process ownership, child services, native handoff and restart paths on
+// every desktop push. Full admission coverage runs on Linux and all audits.
+export const desktopAdmission = [
+  'Prepared Home keeps startup UI', 'Direct fences stale bindings',
+  'Direct protects a localhost service', 'Direct history edit preserves the ',
+  'LRU cannot publish a late child', 'Direct failed follow-up preserves an earlier ',
+  'A Direct child server keeps its state', 'Compile protects a ',
+  'Compile source node protects the serving host', 'A stalled resident cancellation',
+  'Saved Direct launch after worker failure', 'Only a retired source parent',
+  'Compile keeps the sibling launch pinned', 'Native image openings keep their exact input',
+  'Direct edit restart after retirement', 'Direct D2 a lost response is recovered',
+];
+
+function prewarmSteps(admission) {
+  // Native processes compete for disk and startup budgets. Run serially,
+  // and scope the filter to first-turn tests, never the other host suites.
+  return [
+    cargo('test', '--no-default-features', '--lib', 'prewarm', '--', '--include-ignored', '--test-threads=1'),
+    productionBuild,
+    ['--test', '--test-concurrency=1', ...files([
+      'prewarm-http.test.mjs', 'prepared-host.test.mjs', 'probe-prewarm.test.mjs', 'shared-native-runtime.test.mjs',
+    ])],
+    ['--test', '--test-concurrency=1', ...(admission ? ['--test-name-pattern=' + casePattern(admission)] : []),
+      'scripts/first-turn-admission.test.mjs'],
+  ];
+}
 
 // Each array is passed directly to the current Node executable, without a shell.
 // A { suite } entry reuses another suite's steps without duplicating its list.
@@ -188,17 +216,11 @@ export const suites = {
   },
   prewarm: {
     description: 'Ignored Rust prewarm tests, headless backend build and HTTP/native acceptance.',
-    steps: [
-      cargo('test', '--no-default-features', '--lib', 'prewarm', '--', '--include-ignored', '--test-threads=1'),
-      productionBuild,
-      // Serialize heavy multi-process/disk-I/O prewarm acceptance files (matching
-      // Rust `--test-threads=1`) so shared-engine preparation and process pools do
-      // not starve each other's startup budgets on CI runners.
-      ['--test', '--test-concurrency=1', ...files([
-        'prewarm-http.test.mjs', 'first-turn-admission.test.mjs', 'prepared-host.test.mjs', 'probe-prewarm.test.mjs',
-        'shared-native-runtime.test.mjs',
-      ])],
-    ],
+    steps: prewarmSteps(),
+  },
+  'prewarm:desktop': {
+    description: 'Desktop prewarm and native lifecycle checks for pushes and pull requests.',
+    steps: prewarmSteps(desktopAdmission),
   },
   'planner-bash': {
     description: 'Cross-platform Planner Bash semantics with the real host shell.',

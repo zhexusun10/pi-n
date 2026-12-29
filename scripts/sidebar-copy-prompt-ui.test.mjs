@@ -3966,7 +3966,13 @@ function hookDraft(currentMode, root = "/data") {
 const hookBootstrap = { config, snapshot: empty, dataPath: "/data", supportsAmbientHooks: true,
   runs: ["a", "b"], conversations: ["a", "b"].map(runId => ({ runId, repository, title: runId, phase: "completed", planType: "serial" })) };
 
-test("ambienthook manager opens beside the disclosure, filters by Hook and preserves the group", async () => {
+async function expectHookActionAligned(page, manage) {
+  const more = await manage.locator("svg").boundingBox();
+  const add = await page.locator(".runs-label .sidebar-add-btn").boundingBox();
+  assert.ok(Math.abs(more.x + more.width / 2 - (add.x + add.width / 2)) < 1);
+}
+
+test("ambienthook manager aligns with Add, filters by Hook and preserves the group", async () => {
   const hooks = [
     { id: "review", name: "Review PR", status: "active", authorRunId: "b", activity: [
       { event: "review.requested", at: 1705000000, status: "submitted", runId: "a" },
@@ -3995,9 +4001,7 @@ test("ambienthook manager opens beside the disclosure, filters by Hook and prese
     await expect(manage).toHaveCSS("opacity", "0");
     await toggle.hover();
     await expect(manage).toHaveCSS("opacity", "1");
-    const arrow = await toggle.locator("svg").boundingBox();
-    const more = await manage.boundingBox();
-    assert.ok(more.x >= arrow.x + arrow.width && more.x < arrow.x + arrow.width + 8);
+    await expectHookActionAligned(page, manage);
     await toggle.click();
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
     assert.ok(!calls.some(call => call.command === "ambient_hook_list"));
@@ -4125,6 +4129,7 @@ test("ambienthook manager keeps orphaned Hooks reachable, slides between filters
   }, "en", "no-preference");
   try {
     const manage = page.getByRole("button", { name: "Manage Ambient Hooks" });
+    await expectHookActionAligned(page, manage);
     await manage.click();
     const dialog = page.getByRole("dialog", { name: "Manage Ambient Hooks" });
     const orphan = dialog.getByRole("region", { name: "Review" });

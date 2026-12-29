@@ -10,7 +10,7 @@ import test from 'node:test';
 import { watchLibtestProgress } from './cargo.mjs';
 import { compileRuntime } from '../engine/headless/native-runtime.mjs';
 import { checkInventory, root, runSteps, sanitizedTestEnv } from './test.mjs';
-import { browserGate, suiteSteps } from './test-suites.mjs';
+import { browserGate, desktopAdmission, suiteSteps } from './test-suites.mjs';
 
 function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'pi-n-tests-中文 space-'));
@@ -43,7 +43,7 @@ test('every script test has an executable suite and every suite has an npm entry
 
 test('production acceptance suites share one Cargo build without fixture features', async () => {
   const build = ['scripts/cargo.mjs', 'build', '--manifest-path', 'backend/Cargo.toml', '--bin', 'pi-n'];
-  for (const suite of ['hardening', 'extensions', 'bindings', 'prewarm', 'merger', 'windows-native',
+  for (const suite of ['hardening', 'extensions', 'bindings', 'prewarm', 'prewarm:desktop', 'merger', 'windows-native',
     'macos-browser', 'graph-workspace', 'acp-compile', 'desktop']) {
     const builds = suiteSteps(suite).filter(([runner, cmd]) => runner === 'scripts/cargo.mjs' && cmd === 'build');
     assert.deepEqual(builds, [build], suite);
@@ -76,6 +76,24 @@ test('production acceptance suites share one Cargo build without fixture feature
     assert.ok(titles.length, `No native Compile tests found in ${file}`);
     if (pattern) for (const title of titles) assert.match(title, new RegExp(pattern), file);
   }
+});
+
+test('desktop prewarm filters only admission and every selected scenario exists', () => {
+  const full = suiteSteps('prewarm');
+  const desktop = suiteSteps('prewarm:desktop');
+  const admission = 'scripts/first-turn-admission.test.mjs';
+  const step = desktop.find(args => args.includes(admission));
+  const flag = step.find(arg => arg.startsWith('--test-name-pattern='));
+  assert.deepEqual(full.find(args => args.includes(admission)), ['--test', '--test-concurrency=1', admission]);
+  assert.deepEqual(desktop.map(args => args.filter(arg => arg !== flag)), full);
+  const filter = new RegExp(flag.slice('--test-name-pattern='.length));
+  const titles = [...readFileSync(join(root, admission), 'utf8').matchAll(/\bscenario\('([^'\n]+)'/g)]
+    .map(match => match[1]);
+  for (const selector of desktopAdmission) {
+    assert.ok(titles.some(title => title.includes(selector)), `Stale admission selector: ${selector}`);
+    assert.match(selector, filter);
+  }
+  assert.ok(titles.some(title => !filter.test(title)));
 });
 
 test('headless Compile uses only the selected source build or the installed runtime', t => {

@@ -475,8 +475,11 @@
   border-radius: 3px;
 }
 
-.run-group-heading:has([aria-haspopup="dialog"]) .run-group-toggle { flex: 0 1 auto; }
-.run-group-more[aria-haspopup="dialog"] { width: 20px; margin-left: 3px; }
+.run-group-toggle[aria-haspopup="dialog"] svg {
+  margin-left: auto;
+  width: 26px;
+  flex-shrink: 0;
+}
 
 .run-group-more {
   height: 16px;

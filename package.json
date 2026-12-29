@@ -31,6 +31,7 @@
     "test:filesystem": "node scripts/test.mjs filesystem",
     "test:compile-scheduling": "node scripts/test.mjs compile-scheduling",
     "test:prewarm": "node scripts/test.mjs prewarm",
+    "test:prewarm:desktop": "node scripts/test.mjs prewarm:desktop",
     "probe:prewarm": "node scripts/probe-prewarm.mjs",
     "probe:frontend-performance": "node scripts/node-ts.mjs scripts/probe-frontend-performance.ts",
     "test:merger": "node scripts/test.mjs merger",

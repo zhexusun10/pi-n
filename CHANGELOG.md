@@ -40,9 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Set the sidebar divider shadow to 5% opacity in both themes, using white in dark mode.
-- Refreshed the English and Chinese README screenshots for macOS and Windows in both themes, including examples of collapsed and expanded tool cards. The screenshot script can also generate Radius phone previews.
+- Refreshed the English and Chinese README screenshots for macOS and Windows in both themes, including examples of collapsed and expanded tool cards. Updated the Radius phone previews and added support for generating them with the screenshot script.
 - On phones, the Radius sidebar omits the Piⁿ logo and keeps the usual spacing above Workspace.
 - Simplified the Fast scope selector and Web Search settings. Both dialogs fade and scale on open and close unless reduced motion is enabled. Web Search now shows service availability and distinguishes public access from API keys.
+- On pushes and pull requests, Linux runs the full first-turn suite and mocked browser checks. Windows and macOS focus on native process and session lifecycles. Weekly and manual runs retain full first-turn coverage on all three platforms.
 - The full browser suites now run in the separate Browser Audit workflow every Tuesday or on demand. Pushes and pull requests still run the focused browser checks.
 - In light mode, the Windows Mica titlebar brightens slightly toward the white workspace while keeping the wallpaper tint visible. The Windows gallery shows the updated titlebar in both languages.
 - Both built-in Planner prompts now clarify that nodes do not inherit the conversation and cannot communicate directly with the Planner.
@@ -139,6 +140,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The Ambient Hook menu now aligns with other sidebar group actions, even when the group has no conversations.
 - Updated `tiny_http`, `zbus`, `domutils` and `sanitize-html` to address security advisories in the HTTP server, desktop dependencies and HTML handling.
 - If the backend confirms a Direct Stop or edit but the reply lacks a usable snapshot, the workbench reads the same Run without repeating the command. It can now return unread messages to the draft after Stop and resume the original pause after an edit.
 - Fixed a Windows Node.js shutdown crash in ACP and A2A Direct workers after a successful tool call.

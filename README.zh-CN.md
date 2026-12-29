@@ -86,7 +86,7 @@
 
 - **[原生兼容 Pi 插件生态](#pi-插件生态)** — 把你在 Pi 里用惯的插件原样带进图形工作台。从自定义工具、会话钩子到快捷键和交互式界面，插件都能沿用 Pi 的扩展 API。
 - **[五款插件默认启用](#内置插件)** — `pi-trim` 精简系统提示词，`pi-simple-timeout` 和 `pi-continuity` 负责命令超时与中断续跑，`pi-better-web-search` 提供联网检索。使用 `/goal` 时，`pi-goal-rail` 会在模型首次声明完成后，驱动它按原始目标逐项复查。
-- **[Bash 和 Code Mode 异步执行](#code-mode)** — Pi<sup>n</sup> 让 Bash 命令和 Code Mode 脚本都能在后台运行，模型可以同时异步处理新指令。完成每个任务的速度显著提升。
+- **[Bash 和 Code Mode 异步执行](#code-mode)** — Pi<sup>n</sup> 让 Bash 命令和 Code Mode 脚本都能在后台运行，模型可以同时异步处理新指令。完成每个任务的速度显著提升。比如，测试还在跑时，你就能用 **Steer** 让 Agent 先查另一个问题，获得类似 Codex 的实时转向体验。
 - **[专为 OpenAI 模型打磨的 Code Mode](#code-mode)** — Pi<sup>n</sup> 用 Freeform Text 替代官方默认的 Lark 语法，省去对 Code Mode 而言多余的语法声明，将工具声明从 230 tokens 精简到 139 tokens。
 - **原生桌面端，开箱即用** — macOS / Windows 安装包内置 Rust 后端、Pi 和私有 Node.js `22.19.0`，并按需提供便携 Git。当前源码锁定 Pi `1.12.0`，已发布的安装包仍使用各自发布时的 Pi 版本。沿用 Pi 的 OAuth / API Key、`models.json`、MCP、Skills 与外部扩展。Linux 提供免编译浏览器发布包。
 - **[Radius](#radius在手机上继续电脑里的对话)、[ACP](docs/t3-code.zh-CN.md) 和 [A2A](docs/a2a.zh-CN.md) 集成** — **远程使用首选 Radius**：用手机浏览器打开电脑上的 Piⁿ 工作台，查看进度，在原来的 Direct 或 Compile 对话中追问。如果你习惯使用 T3 Code，可以通过 ACP 接入，无需打开 Piⁿ 工作台。通过 A2A，Piⁿ 可以和其他 Agent 互相委派任务。
@@ -130,7 +130,7 @@
 
 以下改进适用于所有支持 Pi 内置 Code Mode 的模型：
 
-- **后台执行。** 模型可以主动在后台运行脚本。你用 Steer 追加指令时，Pi<sup>n</sup> 也能把正在运行的脚本转到后台，无需中断或重启。脚本完成后，Pi<sup>n</sup> 自动送回结果，必要时唤醒空闲的模型。
+- **后台执行。** 模型可以主动在后台运行脚本。你用 **Steer** 追加指令时，Pi<sup>n</sup> 也会把正在运行的 Code Mode 脚本或支持后台执行的 Bash 命令转到后台，无需重启。为了让短调用直接返回完整结果，而不是先通知启动、再通知完成，Pi<sup>n</sup> 从任务启动时起留出 **500 ms**。如果你发送 Steer 时任务已运行超过 500 ms，就立即转入后台。任务完成后，结果会自动送回，必要时唤醒空闲的模型。
 - **按需查询工具。** Pi 原版提示词用 `Before first use`（首次使用前）介绍 `api()`。我们多次观察到，即使提示词中已有非延迟加载（non-deferred）工具的完整声明，Agent 仍会调用 `api()` 查询这些工具，导致同一份声明重复占用上下文。Pi<sup>n</sup> 将这段措辞改为 `To discover tools`（用于发现工具），引导 Agent 在信息充足时直接调用工具，只在缺少信息时查询。
 
 #### OpenAI Responses：精简工具声明

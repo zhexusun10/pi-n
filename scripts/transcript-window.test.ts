@@ -355,9 +355,10 @@ test("expanded summaries remap by child overlap before using a stale ordinal", (
   assert.equal(matched, target, "new groups must not redirect an expanded strip to the old ordinal's row");
 });
 
-test("summarizeActivityGroup retains legacy and Parallel search details", () => {
+test("summarizeActivityGroup retains search queries, batches and Parallel objectives", () => {
   for (const args of [
     { query: "Find official documentation" },
+    { query: ["Find official documentation", "API examples"] },
     { objective: "Find official\ndocumentation", search_queries: ["official API documentation"] },
     { objective: "Find official documentation", urls: ["https://example.com"] },
   ]) {

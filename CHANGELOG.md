@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.0] - 2026-12-29
+
 ### Upgrade notice
 
 **Piⁿ 3.0.0 no longer loads earlier conversations or Run history.** The new storage format uses a separate database. Your original data stays on disk, and you stay signed in to your providers. Check your settings before your first Run: **Auto Approve is on by default**. If you want a backup, copy your data directory before upgrading.
@@ -100,6 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 #### Tools and integrations
 
 - Each Pi extension runner gets its own UI context. Reloading or failing to start releases the old editor and screens so delayed callbacks cannot repaint over a new session.
+- Updated `pi-better-web-search` to 2.0.0. Octen, Perplexity, Parallel, Keenable and Exa each handle both search and fetch without fallback. Select **Auto** to clear a pin. Code Mode now returns `search_status` instead of `searchStatus`. Exa searches require both `query` and `objective`. Tool cards and activity summaries display Perplexity query batches.
 - **Web Search** uses Keenable’s free public endpoint by default when no enabled dedicated retrieval key is available. **Queries and URLs sent there may be public.** Disable it in **Settings → Extensions → pi-better-web-search → Configure → Keenable**. Explicit opt-outs are respected, and unreadable preferences do not enable public access.
 - In **Code Mode only**, OpenAI Responses models can emit JavaScript without grammar constraints. Piⁿ requests one top-level tool call at a time; scripts can still run operations in parallel. Gateways can reject either feature independently.
 - Bash and Code Mode share six-digit background job IDs for `/bg stop`. Stopping a job keeps reviewed partial output without waking the agent. Activating Code Mode disables new background Bash requests without stopping existing jobs. A successful script with failed tool calls is labeled **Contains errors**.
@@ -130,6 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- If a queue recall cannot be confirmed, Piⁿ quietly refreshes the conversation without changing the draft or clearing the queue again.
 - On Windows, the embedded terminal keeps the launcher's PATH order. Windows PowerShell opens the selected directory even when its name contains brackets or backticks.
 - Git Bash now handles Cygwin drive paths and extended Windows paths in the active workspace. Markdown file links recognize Windows relative paths, and overlapping tools no longer both claim a change to the same file under different capitalization.
 - Windows development and packaging scripts run through directory junctions. The packaged launcher starts its own executable even when the package path contains `!` or the current directory is excluded from executable search.
@@ -3127,7 +3131,8 @@ Baseline release. The changelog is restarted from the current codebase at v1.1.0
   - **Configurable**: Can be toggled on/off in Settings (`postTaskReview`, enabled by default).
   - **Loop engineering**: When combined with Auto Approve, creates a robust, closed-loop engineering cycle that autonomously plans, executes, verifies, and iterates until the Planner concludes.
 
-[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v2.9.1...HEAD
+[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/zhexusun10/pi-n/compare/v2.9.1...v3.0.0
 [2.9.1]: https://github.com/zhexusun10/pi-n/compare/v2.9.0...v2.9.1
 [2.9.0]: https://github.com/zhexusun10/pi-n/compare/v2.8.9...v2.9.0
 [2.8.9]: https://github.com/zhexusun10/pi-n/compare/v2.8.8...v2.8.9

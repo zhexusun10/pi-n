@@ -2,7 +2,7 @@ import { t } from "../i18n";
 import { ownsStoppedDraft } from "../lib/steerDelivery";
 import { createUuid } from "../lib/uuid";
 import type { PlanMode, ReplyCheckpoint } from "../types";
-import { WithdrawalUnconfirmed, type QueueOwner, type QueuedMessageSelection } from "./composerDrafts";
+import type { QueueOwner, QueuedMessageSelection } from "./composerDrafts";
 import { ApiRequestError, CompletedWithoutResultError, hasUnknownOutcome, isTransientReadError } from "./apiErrors";
 import { RequestTimeoutError, withRequestTimeout, throwIfAborted } from "./requestTimeout";
 import { validDirectConfig } from "./configFields";
@@ -63,7 +63,9 @@ export function createConversationCommands(request: Send) {
             break;
           } catch (failure) {
             if (failure instanceof ApiRequestError && failure.code === "OPERATION_OUTCOME_UNKNOWN") {
-              throw new WithdrawalUnconfirmed(t("请先检查对话，下一次撤回将针对当前队列。"), { cause: failure });
+              // The backend fenced this request without a usable receipt.
+              // Only a new user action may address the queue again.
+              return { snapshot: null, messages: [] };
             }
             if (attempt >= 2 || !(hasUnknownOutcome(failure) || isTransientReadError(failure))) throw failure;
             await new Promise(resolve => setTimeout(resolve, 200 * (attempt + 1)));

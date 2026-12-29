@@ -78,6 +78,10 @@
   - 原版：无
   - 改后：`3-6 keywords per query. Name the topic in each; vary angles. No sentences, instructions or site: operators.`
 
+- Keenable 的检索目标用于排序，不应包含隐私信息。
+  - 原版：无
+  - 改后：`Always provide with query. In 2-3 sentences, describe the task context, evidence needed, preferred sources and remaining gaps. Never guess or share private data. For ranking only.`
+
 ### `node_modules/pi-better-web-search/lib/format.ts`
 
 - 搜索错误超长时，在保留的文本末尾标记截断。

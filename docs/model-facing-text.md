@@ -78,6 +78,10 @@
   - Upstream: None.
   - Piⁿ: `3-6 keywords per query. Name the topic in each; vary angles. No sentences, instructions or site: operators.`
 
+- Keenable uses the objective for ranking and warns against sharing private data.
+  - Upstream: None.
+  - Piⁿ: `Always provide with query. In 2-3 sentences, describe the task context, evidence needed, preferred sources and remaining gaps. Never guess or share private data. For ranking only.`
+
 ### `node_modules/pi-better-web-search/lib/format.ts`
 
 - Mark the end of the retained text when a long search error is truncated.

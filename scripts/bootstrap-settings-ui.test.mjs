@@ -993,14 +993,15 @@ test("Fast uses the standard extension actions and configures scope separately f
 
 test("Web Search dropdown skips unavailable routes and stays clickable above the extension dialog", async () => {
   const extension = { id: "npm:pi-better-web-search", name: "Web Search", source: "npm", path: "search.ts", required: false, bundled: true, enabled: true };
-  const settings = { providers: [{ id: "exa", name: "Exa", available: true, enabled: true, fetch: true }],
-    search: "exa", fetch: "keenable", locked: null, publicAllowed: false };
+  const settings = { providers: [{ id: "exa", name: "Exa", available: true, selectable: true, enabled: true, fetch: true }],
+    search: "exa", fetch: "keenable", locked: "exa", blocked: true, publicAllowed: false };
   const changes = [];
   const { context, page } = await app(async (route, command, body) => {
     if (command !== "pi_extensions" || body.operation === "mcp_catalog") return false;
     if (body.operation === "configure_web_search") {
       changes.push(body.change);
       settings.search = settings.fetch = body.change.value;
+      settings.blocked = false;
     }
     const result = body.operation === "catalog" ? { extensions: [extension], globalDirectory: "test" } : settings;
     await route.fulfill({ json: { result } });
@@ -1024,9 +1025,13 @@ test("Web Search dropdown skips unavailable routes and stays clickable above the
     assert.equal(await field.innerText(), "Exa");
     await page.keyboard.press("Escape");
     await field.waitFor({ state: "detached" });
-    settings.locked = "exa";
     await configure.click();
-    assert.ok(await field.isDisabled());
+    await field.click();
+    await menu.getByRole("option", { name: "Auto", exact: true }).click();
+    await until(async () => changes.length === 2 && await field.isEnabled());
+    assert.deepEqual(changes[1], { action: "preferred_provider", value: null });
+    assert.equal(await field.innerText(), "Auto");
+    await page.getByText(/Exa handles search and fetch exclusively/).waitFor();
   } finally { await context.close(); }
 });
 

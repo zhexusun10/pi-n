@@ -55,8 +55,14 @@ function inlineFilePath(item: TranscriptItem): string | undefined {
   return path.length > MAX_INLINE_DETAIL_CHARS ? `${path.slice(0, MAX_INLINE_DETAIL_CHARS)}…` : path;
 }
 
+export function webSearchQuery(args: Record<string, unknown>): string | undefined {
+  const values = Array.isArray(args.query) ? args.query : [args.query];
+  return values.filter((v): v is string => typeof v === "string" && !!v.trim()).join(" · ")
+    || (typeof args.objective === "string" ? args.objective : undefined);
+}
+
 function webSearchDetail(args: Record<string, unknown>): string | undefined {
-  const query = compactText(args.query) || compactText(args.objective);
+  const query = compactText(webSearchQuery(args));
   if (query) return query;
   if (Array.isArray(args.urls)) {
     const firstUrl = args.urls.map(compactText).find((url): url is string => Boolean(url));

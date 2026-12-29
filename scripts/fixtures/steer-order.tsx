@@ -97,6 +97,7 @@ function Fixture() {
     effectiveMessages={messages} isPlanning={false} composerDrafts={drafts.current}
     onWithdrawMessages={async (owner, requestId, queued) => {
       const result = await conversationApi.withdrawMessages(owner, requestId, queued);
+      if (!result.snapshot) return result.messages;
       if (!result.snapshot.eventCursor) throw new Error("Missing withdrawal observation");
       setCursor(result.snapshot.eventCursor);
       setEvents(result.snapshot.events);

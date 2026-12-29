@@ -105,9 +105,10 @@ for (const mode of ["serial", "graph"]) {
             execution_id: "exec", request_id: events[2].request_id, status: "withdrawn" }], 5) } } });
       }
       if (body?.operation === "recover_withdrawal") {
-        // The receipt lookup can report a conflict, never a second Pi action.
         lookups.push(body);
         assert.equal(route.request().headers()["x-pi-n-operation"], undefined);
+        if (lookups.length === 1) return route.fulfill({ status: 409,
+          json: { errorInfo: { code: "OPERATION_OUTCOME_UNKNOWN", retryable: false } } });
         return route.fulfill({ status: 409, json: { error: "Cannot withdraw",
           errorInfo: { code: "CONFLICT", message: "Cannot withdraw", retryable: false } } });
       }
@@ -149,9 +150,17 @@ for (const mode of ["serial", "graph"]) {
       await expect(input).toHaveValue("EXISTING DRAFT\n\nSAME");
       fail = true;
       await input.press("Alt+q");
-      await page.getByText("Cannot withdraw", { exact: true }).waitFor();
+      await expect.poll(() => lookups.length).toBe(1);
+      await expect(input).toBeEnabled();
+      await expect(page.locator(".prompt-command-notice.is-error")).toHaveCount(0);
       assert.equal(withdrawals, 3, "an uncertain withdrawal is never resubmitted");
       assert.deepEqual(lookups, [{ ...failedRequest, operation: "recover_withdrawal" }]);
+      await expect(input).toHaveValue("EXISTING DRAFT\n\nSAME");
+      // A new explicit action still reports a definite conflict.
+      await input.press("Alt+q");
+      await page.getByText("Cannot withdraw", { exact: true }).waitFor();
+      assert.equal(withdrawals, 4);
+      assert.notEqual(lookups[1].requestId, lookups[0].requestId);
       await expect(input).toHaveValue("EXISTING DRAFT\n\nSAME");
       await expect(bubbles).toHaveCount(1);
       await input.fill("");

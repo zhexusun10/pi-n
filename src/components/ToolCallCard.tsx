@@ -27,6 +27,7 @@ import {
   Check,
 } from "lucide-react";
 import { TranscriptItem } from "../types";
+import { webSearchQuery } from "../services/activitySummary";
 import { codeModeActivity, hasCallIssue } from "../services/codeModeGroups";
 import { formatToolDuration } from "../utils/toolTiming";
 import { copyTextToClipboard } from "../services/externalLink";
@@ -58,7 +59,7 @@ function compactText(value: unknown): string | undefined {
 
 /** One-line summary for the bundled web_search extension tool. */
 function webSearchSummary(args: Record<string, any>): string {
-  const query = compactText(args.query) || compactText(args.objective);
+  const query = compactText(webSearchQuery(args));
   const urls = Array.isArray(args.urls)
     ? args.urls.map(compactText).filter((url): url is string => url !== undefined)
     : [];

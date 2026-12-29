@@ -8,11 +8,13 @@ export interface SearchProvider {
   source: 'local' | 'environment' | 'global' | null;
   enabled: boolean;
   available: boolean;
+  selectable: boolean;
   public: boolean;
 }
 export interface WebSearchSettings {
   providers: SearchProvider[];
   locked: SearchProviderId | null;
+  blocked: boolean;
   publicAllowed: boolean;
   search: string | null;
   fetch: string | null;

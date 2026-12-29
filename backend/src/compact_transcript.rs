@@ -576,21 +576,23 @@ fn compact_args_for(args: Option<&Value>, projection: TranscriptProjection) -> (
             out.insert("url".into(), Value::String(compact));
         }
     }
-    if let Some(urls) = map.get("urls").and_then(Value::as_array) {
+    // Perplexity accepts a batch of queries. Bound previews just like URL lists.
+    for key in ["query", "urls"] {
+        let Some(values) = map.get(key).and_then(Value::as_array) else {
+            continue;
+        };
         kept_keys += 1;
-        if urls.len() > 2 {
-            omitted = true;
-        }
         let mut kept = Vec::new();
-        for u in urls.iter().filter_map(Value::as_str).take(2) {
-            let (compact, cut) = truncate_inline(u, MAX_COMPACT_ARG_CHARS);
+        for value in values.iter().take(2).filter_map(Value::as_str) {
+            let (compact, cut) = truncate_inline(value, MAX_COMPACT_ARG_CHARS);
             omitted |= cut;
             if !compact.is_empty() {
                 kept.push(Value::String(compact));
             }
         }
+        omitted |= kept.len() != values.len();
         if !kept.is_empty() {
-            out.insert("urls".into(), Value::Array(kept));
+            out.insert(key.into(), Value::Array(kept));
         }
     }
     if let Some(plan_type) = map.get("plan_type").and_then(Value::as_str) {
@@ -2794,6 +2796,18 @@ mod tests {
         assert!(!compacted.contains("DROP_ME"));
         assert!(compacted.contains(r#""cache_warm""#));
         assert!(!compacted.contains(r#""customType""#));
+    }
+
+    #[test]
+    fn summary_projection_bounds_web_search_query_batches() {
+        let args = json!({"query": ["one", "two", "three"]});
+        let (preview, omitted) = compact_args_for(Some(&args), TranscriptProjection::Summary);
+        assert_eq!(preview, json!({"query": ["one", "two"]}));
+        assert!(omitted);
+        assert_eq!(
+            compact_args_for(Some(&preview), TranscriptProjection::Summary),
+            (preview, false)
+        );
     }
 
     #[test]

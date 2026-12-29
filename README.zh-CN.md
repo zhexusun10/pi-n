@@ -273,7 +273,7 @@ Piⁿ 将 [Pi 原生终端界面（TUI）](docs/architecture/extension-commands.
 | **[`pi-continuity`](https://github.com/zhexusun10/pi-continuity)** | 默认启用 | 触及 output limit、流式中断或瞬时失败时直接报错，无法优雅断点续跑 | 通过 Pi 公共会话边界自动恢复输出截断、流式断连、冷却等待、额度轮询、空回复与工具调用尾挂，绝不注入伪造的 `"Continue"` 提示词。 |
 | **[`pi-goal-rail`](https://github.com/zhexusun10/pi-goal-rail)** | 默认启用 | 模型可能在验证结果之前就停下 | `/goal <任务>` 让模型在首次声明完成后，对照原始目标复查。默认连续确认两次或达到 6 轮时结束。作用于 Direct 和 Compile Planner。 |
 | **[`pi-simple-timeout`](https://github.com/zhexusun10/pi-timeout)** | 默认启用 | 模型漏写超时参数时，测试或命令行可能无限挂起卡死整个任务 | 前台 `bash` 命令默认 **120 秒**超时。`/timeout` 修改当前会话的超时和新会话的默认值，其他已有会话保持不变。未激活 Code Mode 时，Direct、Planner 和图节点均支持后台 Bash 任务。在 Direct 或 Planner 输入框用 `/bg` 查看、`/bg stop <id>` 停止，`/bg on` 和 `/bg off` 设置新会话的默认值。 |
-| **[`pi-better-web-search`](https://github.com/zhexusun10/pi-better-web-search)** | 默认启用 | 出厂不带 `web_search`，无法检索最新文档、规范与报错信息 | 统一的 `web_search` 与网页抓取工具，支持 **Parallel、Octen、Keenable、Exa、Perplexity、DeepSeek**；Parallel 和 Octen 使用独立 schema 且不跨源回退，其他路由支持自动回退。Keenable 免费公共端点默认开启，发送到该端点的搜索词和网址可能公开。可在**设置 → 扩展 → pi-better-web-search → 配置**的 Keenable 行关闭，也可在此管理 Key、为搜索与抓取选择同一个首选服务商。 |
+| **[`pi-better-web-search`](https://github.com/zhexusun10/pi-better-web-search)** | 默认启用 | 出厂不带 `web_search`，无法检索最新文档、规范与报错信息 | 「自动」依次检查 **Octen、Perplexity、Parallel、Keenable、Exa、DeepSeek**。前五家各自独占 `web_search` 搜索和网页抓取，失败时不会切换服务商；手动选择其中一家可覆盖自动顺序。Keenable 免费公共端点默认开启，发送到该端点的搜索词和网址可能公开。可在**设置 → 扩展 → pi-better-web-search → 配置**的 Keenable 行关闭，也可在此管理 Key、为搜索与抓取选择同一个首选服务商。 |
 | **`pi-n-fast`** | 默认不挂载 | 按会话请求加速档位 | 使用 `/fast` 或在支持的接口上用 `/ultra`。`openai` 和 `openai-codex` 还可点击模型名左侧的闪电切换 Fast。是否支持及如何计费取决于服务商。选择「全局」后，新会话默认开启 Fast。 |
 
 ---

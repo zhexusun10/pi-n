@@ -90,6 +90,16 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
       : latest?.id === destination.previousId;
   });
 
+  // A lost response permits a scoped refresh, never a second write.
+  const readBack = async (runId: string, generation: number) => {
+    try {
+      const snapshot = await conversation.snapshotForRun(runId);
+      if (snapshot.runId !== runId) return;
+      publishRunReceipt(snapshot, { runId, generation }, { mode: "composer" });
+      return snapshot;
+    } catch { return; }
+  };
+
   const handleSendMessage = (val: string, options?: ComposerSubmission): boolean | Promise<boolean> => {
     const sentAt = options?.sentAt ?? performance.now();
     const text = val.trim();
@@ -158,16 +168,6 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
       if (cached) messagesByRunRef.current.set(runId, update(cached));
       if (runId === snapshots.getView().runId) setSessionEntries(update);
     };
-    // A lost response can race admission. Read back once, never resubmit;
-    // absence from this snapshot is not proof that the writer rejected it.
-    const readBack = async () => {
-      try {
-        const snapshot = await conversation.snapshotForRun(runId);
-        if (snapshot.runId !== runId) return;
-        publishRunReceipt(snapshot, { runId, generation }, { mode: "composer" });
-        return snapshot;
-      } catch { return; }
-    };
     if (kind !== "planner") return run(async () => {
       const { node } = target;
       const startsWork = kind === "continue" || (kind === "intervene" && state.nodes[node]?.intervention === "start");
@@ -179,7 +179,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
         const bindTiming = startsWork && kind === "intervene"
           ? dispatchTiming(routeType === "serial" ? "direct" : "node", sentAt) : undefined;
         const delivery = await deliverExecutionInput(conversation, destination, message, options,
-          async () => await readBack() ?? snapshots.latest(runId));
+          async () => await readBack(runId, generation) ?? snapshots.latest(runId));
         if (delivery.outcome === "rejected") {
           updateBridge("remove");
           if (isCurrent()) setError(delivery.message);
@@ -252,7 +252,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
           reject();
           throw error;
         }
-        snapshot = await readBack();
+        snapshot = await readBack(runId, generation);
       }
       const latest = plannerSteerReceipt(snapshots.latest(runId), target, id);
       const receipt = latest.recorded ? latest : plannerSteerReceipt(snapshot, target, id);
@@ -311,7 +311,8 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
     }
     const generation = foregroundGeneration.current;
     const result = await conversation.withdrawMessages(owner, requestId, queued);
-    publishRunReceipt(result.snapshot, { runId: owner.runId, generation }, { mode: "composer" });
+    if (result.snapshot) publishRunReceipt(result.snapshot, { runId: owner.runId, generation }, { mode: "composer" });
+    else void readBack(owner.runId, generation);
     return result.messages;
   };
 

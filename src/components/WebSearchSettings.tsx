@@ -12,14 +12,14 @@ import { configureSearch, readSearchSettings, type SearchChange, type SearchProv
 const existingRoutes = '__existing_routes__';
 
 function selectedProvider(settings: WebSearchSettings) {
-  if (settings.locked) return settings.locked;
-  const { search, fetch } = settings;
-  if (search === fetch) return search || '';
-  if (search && !fetch && settings.providers.some(p => p.id === search && !p.fetch)) return search;
-  return existingRoutes;
+  const { locked, search, fetch } = settings;
+  if (settings.blocked) return existingRoutes;
+  if (locked) return locked === search || locked === fetch ? locked : '';
+  return search === fetch ? search || '' : existingRoutes;
 }
 
 export function preferredProviderLabel(settings: WebSearchSettings) {
+  if (settings.blocked) return t('服务商不可用或设置冲突');
   const selected = selectedProvider(settings);
   if (selected === existingRoutes) return t('沿用已有的搜索与抓取设置');
   return settings.providers.find(p => p.id === selected)?.name || selected || t('自动');
@@ -68,14 +68,14 @@ export function SearchSettingsDialog({ onClose, extensionEnabled }: { onClose: (
     finally { setPending(null); }
   };
   const selected = pending?.action === 'preferred_provider' ? pending.value || '' : settings && selectedProvider(settings);
-  const options = settings?.providers.filter(p => p.available) ?? [];
+  const options = settings?.providers.filter(p => p.selectable) ?? [];
   return <ExtensionConfigDialog title={t('Web Search 配置')} icon={Globe} enabled={extensionEnabled} busy={busy} reading={reading} onClose={onClose}>
     {error && <p role="alert" className="settings-language-error">{localizeError(error)}{' '}
       <button type="button" className="secondary" disabled={reading} aria-busy={reading} onClick={() => setReading(true)}>{t('重新读取')}</button></p>}
     {settings && <fieldset disabled={busy || reading}>
       <section className="web-search-preference">
         <label htmlFor="web-search-provider">{t('首选服务商')}</label>
-        <SettingsSelect id="web-search-provider" label={t('首选服务商')} value={selected ?? ''} disabled={busy || reading || !!settings.locked}
+        <SettingsSelect id="web-search-provider" label={t('首选服务商')} value={selected ?? ''} disabled={busy || reading}
           options={[
             { value: '', label: t('自动') },
             ...(selected && !options.some(p => p.id === selected)
@@ -83,11 +83,12 @@ export function SearchSettingsDialog({ onClose, extensionEnabled }: { onClose: (
             ...options.map(p => ({ value: p.id, label: p.name })),
           ]}
           onChange={value => void save({ action: 'preferred_provider', value: options.find(p => p.id === value)?.id ?? null })} />
-        <p>{settings.locked ? t('{0} 独占搜索和抓取，失败时不会切换服务商。停用所有独占服务后会恢复原有偏好。', preferredProviderLabel(settings))
-          : selected === 'perplexity' ? t('Perplexity 仅支持搜索，网页抓取将自动选择可用服务。')
+        <p>{settings.blocked ? t('搜索和抓取已暂停。请恢复服务、重新选择服务商或选择「自动」。')
+          : settings.locked ? t('{0} 独占搜索和抓取，失败时不会切换服务商。',
+            settings.providers.find(p => p.id === settings.locked)?.name ?? settings.locked)
           : t('搜索和抓取共用此偏好。选择「自动」会按可用服务路由。')}</p>
       </section>
-      <section><h4>{t('独立搜索服务')}</h4><p>{t('保存 Key 即启用服务。Parallel 和 Octen 会独占搜索和抓取，Parallel 优先。')}</p>
+      <section><h4>{t('独立搜索服务')}</h4><p>{t('保存 Key 即启用服务。「自动」按下列顺序选择可用服务。')}</p>
         <ul className="extension-config-options">{settings.providers.map(p => <li key={p.id} data-provider={p.id}>
           <div className="web-search-provider"><div><strong>{p.name}</strong>
             <small>{keySource(p.source)} · {p.fetch ? t('搜索与抓取') : t('仅搜索')}{p.source && !p.enabled && ' · ' + t('已停用')}</small></div>

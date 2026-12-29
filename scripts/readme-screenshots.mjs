@@ -1113,7 +1113,7 @@ try {
       globalDirectory: paths.join(home, '.pi', 'agent'),
       codeMode: 'auto',
       openaiCodeModeOnly: true,
-      searchSettings: { providers: [], locked: null, publicAllowed: true, search: null, fetch: null },
+      searchSettings: { providers: [], locked: null, blocked: false, publicAllowed: true, search: null, fetch: null },
       // The example operator has explicitly added global Fast.
       extensions: declarations.map(({ id, name, required, defaultEnabled }) => ({
         id, name, source: id, path: `bundled/${name}`, bundled: true, required,

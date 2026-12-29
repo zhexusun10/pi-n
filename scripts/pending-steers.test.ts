@@ -3,7 +3,7 @@ import test from "node:test";
 import { executionWithdrawals, inlineSteerRows, projectLiveSteerWithdrawals, projectWithdrawnSteers, liveSteerConsumed, steerFallbackPosition, type InlineUserTurnWindow, type LiveSteerMarker } from "../src/lib/pendingSteers.ts";
 import { stripPiImageDimensionHints } from "../src/services/plannerText.ts";
 import { parseTranscriptChunkLines } from "../src/services/transcriptParser.ts";
-import { ComposerDrafts, RunComposerDrafts, WithdrawalUnconfirmed } from "../src/services/composerDrafts.ts";
+import { ComposerDrafts, RunComposerDrafts } from "../src/services/composerDrafts.ts";
 import { resetApiBaseForTest } from "../src/services/apiBase.ts";
 import { jsonRequest, requestPolicy } from "../src/services/apiClient.ts";
 import { conversationApi } from "../src/services/backend/conversation.ts";
@@ -564,7 +564,7 @@ test("a withdrawal timeout probes its receipt and ignores late delivery of the o
   assert.equal(drafts.get("view"), "once");
 });
 
-test("an unknown withdrawal releases the scope only for a new explicit click", async context => {
+test("an unconfirmed withdrawal silently preserves the draft until a new explicit click", async context => {
   const owner = { runId: "run", planningId: "planner" };
   const snapshot = wireSnapshot("run");
   const requests: Record<string, unknown>[] = [];
@@ -576,18 +576,23 @@ test("an unknown withdrawal releases the scope only for a new explicit click", a
     return Response.json({ result: { snapshot, messages: [{ text: "B" }], planningId: "planner" } });
   });
   const drafts = new ComposerDrafts();
-  const click = () => drafts.queueAction("view", owner, async id =>
-    (await conversationApi.withdrawMessages(owner, id)).messages);
-  await assert.rejects(click(), WithdrawalUnconfirmed);
+  drafts.set("view", "draft");
+  const click = () => drafts.queueAction("view", owner, async id => {
+    const result = await conversationApi.withdrawMessages(owner, id);
+    if (requests.length === 2) assert.equal(result.snapshot, null);
+    return result.messages;
+  });
+  await click();
   assert.equal(drafts.recall("view").pending, false);
-  assert.equal(drafts.get("view"), undefined);
+  assert.equal(drafts.recall("view").revision, 0);
+  assert.equal(drafts.get("view"), "draft");
   assert.deepEqual(requests.map(r => r.operation), ["withdraw", "recover_withdrawal"]);
   assert.deepEqual(requests[1], { ...requests[0], operation: "recover_withdrawal" });
   await click();
   assert.equal(requests.length, 3);
   assert.equal(requests[2].operation, "withdraw");
   assert.notEqual(requests[2].requestId, requests[0].requestId);
-  assert.equal(drafts.get("view"), "B");
+  assert.equal(drafts.get("view"), "draft\n\nB");
 });
 
 test("send, definite refusals and mismatched replies never restore a draft", async context => {

@@ -5,11 +5,28 @@ import { bundled } from './extension-manifest.mjs';
 import { setPublicSearchConsent } from './global-extensions.ts';
 import { loadBundledSearchModules } from './web-search.ts';
 import { publicConsent, readPiNKeenablePublic } from './search-credentials.mjs';
+import type { ProviderPreferences } from '../node_modules/pi-better-web-search/lib/preferences.ts';
 import type * as Dedicated from '../node_modules/pi-better-web-search/lib/dedicated-config.ts';
 
+// Keep the dynamic plugin boundary limited to routing, not its HTTP adapters.
+interface SearchRouting {
+  resolveRoutingConfiguration(): {
+    preferences: ProviderPreferences;
+    dedicatedProviders: Dedicated.DedicatedProvider[];
+    lockedProvider?: Dedicated.LockedDedicatedProvider;
+    lockError?: string;
+  };
+}
+
 export async function webSearchSettings(directory: string, change?: Record<string, unknown>) {
-  const { local, raw, preferences, searchLoader } = await loadBundledSearchModules();
-  const config = await searchLoader().import<typeof Dedicated>(join(bundled.search.directory, 'lib/dedicated-config.ts'));
+  const { local, raw, searchLoader } = await loadBundledSearchModules();
+  const loader = searchLoader();
+  const config = await loader.import<typeof Dedicated>(join(bundled.search.directory, 'lib/dedicated-config.ts'));
+  const { resolveRoutingConfiguration } = await loader.import<SearchRouting>(join(bundled.search.directory, 'lib/candidates.ts'));
+  // Match the plugin picker: a ready exclusive API takes precedence over
+  // shared routes, but another exclusive API can still be pinned.
+  const selectable = (available: readonly Dedicated.DedicatedProvider[], id: Dedicated.DedicatedProvider) =>
+    available.includes(id) && (!config.lockedDedicatedProvider(available) || config.isExclusiveProvider(id));
   const base = raw.readProviderPreferences();
   const consent = () => publicConsent(raw.readProviderPreferences().apis, readPiNKeenablePublic(directory));
   const known = (value: unknown): value is Dedicated.DedicatedProvider =>
@@ -42,27 +59,25 @@ export async function webSearchSettings(directory: string, change?: Record<strin
     } else if (action === 'remove_key' && known(provider)) {
       ok = await local.removeApiKey(provider);
     } else if (action === 'preferred_provider') {
-      const available = config.configuredDedicatedProviders(preferences.readProviderPreferences().apis);
-      if (config.lockedDedicatedProvider(available)) throw new Error('Search routes are locked');
-      if (value !== null && (!known(value) || !available.includes(value))) {
+      const { dedicatedProviders } = resolveRoutingConfiguration();
+      if (value !== null && (!known(value) || !selectable(dedicatedProviders, value))) {
         throw new Error('Provider unavailable for this operation');
       }
-      // Pi stores two preferences. Write them together so the single UI
-      // choice cannot leave a stale fetch override for a search-only API.
-      base.search = value ?? undefined;
-      base.fetch = value && config.DEDICATED_INFO[value].fetch ? value : undefined;
+      // Replace both phases together, including unavailable or conflicting CLI pins.
+      base.search = base.fetch = value ?? undefined;
       ok = raw.writeProviderPreferences(base);
     } else throw new Error('Invalid web search setting');
     if (!ok) throw new Error('Could not save web search settings');
   }
 
-  const effective = preferences.readProviderPreferences();
+  const { preferences: effective, dedicatedProviders, lockedProvider, lockError } = resolveRoutingConfiguration();
   const providers = config.DEDICATED_PROVIDERS.map(id => {
     const state = config.dedicatedState(id, effective.apis);
     const source = state.keySource === 'saved' ? (local.savedApiKey(id) ? 'local' : 'global') : state.keySource ?? null;
     return { id, name: local.LOGIN_LABELS[id], fetch: config.DEDICATED_INFO[id].fetch,
-      source, enabled: state.enabled, available: state.available, public: state.available && state.keyless };
+      source, enabled: state.enabled, available: state.available, selectable: selectable(dedicatedProviders, id),
+      public: state.available && state.keyless };
   });
-  const locked = config.lockedDedicatedProvider(providers.filter(p => p.available).map(p => p.id)) ?? null;
-  return { providers, locked, publicAllowed: consent(), search: effective.search ?? null, fetch: effective.fetch ?? null };
+  return { providers, locked: lockedProvider ?? null, blocked: Boolean(lockError), publicAllowed: consent(),
+    search: effective.search ?? null, fetch: effective.fetch ?? null };
 }

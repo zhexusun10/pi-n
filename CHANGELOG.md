@@ -133,6 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Desktop verification uses the selected binary's Cargo dependency list to find embedded assets, and distinguishes the NSIS uninstaller from the Windows app payload.
 - The 3.0 upgrade notice and Settings can retry a failed download independently of other dialogs.
 - If a queue recall cannot be confirmed, Piⁿ quietly refreshes the conversation without changing the draft or clearing the queue again.
 - On Windows, the embedded terminal keeps the launcher's PATH order. Windows PowerShell opens the selected directory even when its name contains brackets or backticks.

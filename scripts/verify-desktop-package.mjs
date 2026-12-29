@@ -123,7 +123,7 @@ function checkArtifact({ path, kind, target, version, build, receipt }) {
         const cargo = checkExecutable(join(build.releaseDir, 'pi-n-desktop.exe'), target);
         checkNsisShell(cargo, delivered);
       }
-      verifyEmbeddedFrontend(shell, join(build.releaseDir, 'build'), join(resources, 'runtime/dist'), under(files, 'runtime/dist/'));
+      verifyEmbeddedFrontend(shell, build.releaseDir, join(resources, 'runtime/dist'), under(files, 'runtime/dist/'));
     }
     const metadata = inspectRuntime(resources, files, target, version);
     console.log('[desktop:verify] ' + kind + ' ' + sha256 + ', ' + tree.size + ' files, ' + BROWSER_API_MEDIA_TYPE);

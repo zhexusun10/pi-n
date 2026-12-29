@@ -2,7 +2,7 @@
 // code from the inspected tree. Paths in inventories are portable, not native.
 import { execFileSync } from 'node:child_process';
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { brotliDecompressSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { BROWSER_API_MEDIA_TYPE } from '../src/services/apiContract.generated.ts';
@@ -78,26 +78,34 @@ export function verifyFrontend(dist, files = inventory(dist)) {
   if (!refs.some(ref => clients.has(ref))) throw new Error('Missing linked browser API client in ' + dist);
 }
 
-// Tauri embeds a second frontend, not runtime/dist. Use Cargo's generated
-// Brotli streams only as candidates: the exact stream must occur in the
-// delivered shell AND inflate to the expected asset. CSP rewrites index.html.
-export function verifyEmbeddedFrontend(shell, buildDir, dist, files) {
+// Use the binary's Cargo dep-info, not the private layout of build-script
+// output directories or the contents of a possibly stale build cache.
+// Cargo writes absolute paths with escaped spaces, including on Windows.
+function embeddedStreams(releaseDir) {
+  const deps = readFileSync(join(releaseDir, 'pi-n-desktop.d'), 'utf8');
+  const streams = deps.split(/(?<!\\)\s+/)
+    .map(path => path.replaceAll('\\ ', ' '))
+    .filter(path => isAbsolute(path) && /[\\/]tauri-codegen-assets[\\/][^\\/]+$/.test(path));
+  if (!streams.length) throw new Error('No Tauri assets in pi-n-desktop.d');
+  return streams;
+}
+
+// Tauri embeds a second frontend, not runtime/dist. Each generated Brotli
+// stream must occur in the delivered shell AND inflate to the expected asset.
+// CSP rewrites index.html, so compare the linked assets for that file.
+export function verifyEmbeddedFrontend(shell, releaseDir, dist, files) {
   const binary = readFileSync(shell);
   const missing = new Set(files.values());
   const index = JSON.stringify(references(readFileSync(join(dist, 'index.html'), 'utf8')));
-  for (const dir of readdirSync(buildDir).filter(name => name.startsWith('pi-n-desktop-'))) {
-    const assets = join(buildDir, dir, 'out/tauri-codegen-assets');
-    if (!lstatSync(assets, { throwIfNoEntry: false })?.isDirectory()) continue;
-    for (const file of readdirSync(assets)) {
-      const packed = readFileSync(join(assets, file));
-      if (!packed.length || !binary.includes(packed)) continue;
-      const bytes = brotliDecompressSync(packed, { maxOutputLength: 64 * 1024 * 1024 });
-      if (file.endsWith('.html') && JSON.stringify(references(bytes.toString())) === index) {
-        missing.delete(files.get('index.html'));
-      }
-      missing.delete(createHash('sha256').update(bytes).digest('hex'));
-      if (!missing.size) return;
+  for (const file of embeddedStreams(releaseDir)) {
+    const packed = readFileSync(file);
+    if (!packed.length || !binary.includes(packed)) continue;
+    const bytes = brotliDecompressSync(packed, { maxOutputLength: 64 * 1024 * 1024 });
+    if (file.endsWith('.html') && JSON.stringify(references(bytes.toString())) === index) {
+      missing.delete(files.get('index.html'));
     }
+    missing.delete(createHash('sha256').update(bytes).digest('hex'));
+    if (!missing.size) return;
   }
   throw new Error('Missing or stale embedded Tauri asset: ' + [...files].find(([, hash]) => missing.has(hash))?.[0]);
 }

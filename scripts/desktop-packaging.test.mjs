@@ -588,7 +588,7 @@ test('final unpacked desktop rejects substituted runtime bytes, missing lazy SDK
   verifyFrontend(dist);
   const files = inventory(dist);
   const build = join(dir, 'build');
-  const assets = join(build, 'pi-n-desktop-fixture/out/tauri-codegen-assets');
+  const assets = join(build, 'intermediate files', 'arbitrary-unit', 'out', 'tauri-codegen-assets');
   mkdirSync(assets, { recursive: true });
   const streams = [...files.keys()].map((name, i) => {
     const data = brotliCompressSync(readFileSync(join(dist, name)));
@@ -596,7 +596,15 @@ test('final unpacked desktop rejects substituted runtime bytes, missing lazy SDK
     return data;
   });
   const shell = join(dir, 'shell');
+  const deps = streams.map((_, i) => join(assets, String(i)).replaceAll(' ', '\\ '));
+  const manifest = join(build, 'pi-n-desktop.d');
   writeFileSync(shell, Buffer.concat(streams));
+  writeFileSync(manifest, 'pi-n-desktop: src/main.rs\n');
+  assert.throws(() => verifyEmbeddedFrontend(shell, build, dist, files), /No Tauri assets/);
+  // A current stream in the build cache is not evidence that Cargo used it.
+  writeFileSync(manifest, 'pi-n-desktop: ' + deps.slice(1).join(' ') + '\n');
+  assert.throws(() => verifyEmbeddedFrontend(shell, build, dist, files), /embedded Tauri asset/);
+  writeFileSync(manifest, 'pi-n-desktop: ' + deps.join(' ') + '\n');
   verifyEmbeddedFrontend(shell, build, dist, files);
   streams[[...files.keys()].indexOf('assets/client.js')] = brotliCompressSync(JSON.stringify(old));
   writeFileSync(shell, Buffer.concat(streams));
@@ -607,7 +615,11 @@ test('desktop unpack refuses path escapes, aliases, links and mismatched artifac
   const base = tempDir(t);
   const listing = names => 'Type = Nsis\n----------\n' + ['pi-n-desktop.exe', ...names]
     .map(name => 'Path = ' + name + '\nSize = 4\nAttributes = A\n').join('\n');
-  assert.equal(nsisMembers(listing(['$PLUGINSDIR/System.dll', 'runtime/file'])).length, 2);
+  assert.deepEqual(nsisMembers(listing(['$PLUGINSDIR/System.dll', 'runtime/file', 'uninstall.exe'])),
+    [{ name: 'pi-n-desktop.exe', size: 4 }, { name: 'runtime/file', size: 4 }]);
+  assert.throws(() => nsisMembers(listing(['uninstall.exe', 'uninstall.exe'])), /Duplicate/);
+  assert.throws(() => nsisMembers(listing(['other/uninstall.exe'])), /Unexpected NSIS member/);
+  assert.throws(() => nsisMembers(listing(['uninstall.exe.bak'])), /Unexpected NSIS member/);
   for (const path of ['runtime/../foreign', 'node/C:abc', 'runtime/aux.txt', 'node/file.', 'runtime//x', '/escape']) {
     assert.throws(() => nsisMembers(listing([path])), /Unsafe/);
   }

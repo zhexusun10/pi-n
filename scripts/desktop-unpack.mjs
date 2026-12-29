@@ -37,7 +37,9 @@ export function nsisMembers(list) {
     }
     const name = match[1].replaceAll('\\', '/');
     unique(seen, name);
-    if (name.startsWith('$PLUGINSDIR/')) continue; // installer helpers, never extracted
+    // 7-Zip can list NSIS's generated uninstaller alongside its plugins.
+    // Neither is part of the selected shell/node/runtime extraction stream.
+    if (name === 'uninstall.exe' || name.startsWith('$PLUGINSDIR/')) continue;
     if (name !== shell && !/^(node|runtime)\//.test(name)) throw new Error('Unexpected NSIS member: ' + name);
     entries.push({ name, size: match[2] ? Number(match[2]) : null });
   }

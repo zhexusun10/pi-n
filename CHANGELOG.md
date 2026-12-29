@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The `edit_graph` tool icon now uses a softer rose red to match the other tool icons.
 - Rich-text replies now appear slightly faster while streaming. Thinking cards keep their previous pace.
 - Direct, graph nodes, Planner and Merger now verify the exact input ID and session boundary before resuming work. Planner reviews and Merger repairs have distinct receipts. A prior message or a missing parent cannot authorize continuation.
 - Attachment previews now follow the draft that owns the files. A delayed submission cannot clear the next draft's attachments.

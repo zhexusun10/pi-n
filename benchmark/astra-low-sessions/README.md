@@ -6,35 +6,39 @@ Each harness started from the same files, received the same prompt and faced the
 
 [Original prompts](tasks.json) · [Fourth prompt](history/prompt.txt) · [Per-response counters](raw.jsonl) · [All sessions](sessions.csv) · [Blind scores and usage](history/scores-and-tokens.csv)
 
+**Time** measures elapsed seconds from launching each harness to process exit. It includes startup, model calls, tool execution and tests the agent ran. The timer stops before independent acceptance checks and blind review. Each task’s mean covers three runs per harness. The three harnesses ran concurrently in each pytest round.
+
 ## Task 4 · Replaying a real pytest feature
 
 A team wanted pytest to stop loading every installed third-party plugin, while keeping the plugins it explicitly chose. We replayed [pytest #13253](https://github.com/pytest-dev/pytest/pull/13253) from the [commit immediately before the merge](https://github.com/pytest-dev/pytest/tree/ca351458d85d0276ee4aa3079c8305feafe42b76). The task was to add `--disable-plugin-autoload` to the CLI and project `addopts`, preserve `-p`, `PYTEST_PLUGINS` and assertion rewriting, and include regression tests and documentation.
 
 We withheld the original patch and its test changes. For each submission we applied only the runtime edits to a clean checkout, then ran both upstream test files from the merge. The old implementation failed nine cases. **All nine patches matched the merged reference with 372 passes and one expected failure.** The [acceptance runner](history/grade.py) uses the same tests for each patch. The [full patches](history/pytest-work.jsonl) include the candidates’ own tests and documentation.
 
-| Harness | Blind mean /100 | Input | Cache reads | Output | Total tokens | Calls |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| pi-n Direct | 93.33 | 27,635 | 159,331 | 5,949 | 192,915 | 29 |
-| Pi · Code Mode only | 91.20 | 25,810 | 149,487 | 5,846 | 181,143 | 28 |
-| Codex CLI | 93.13 | 30,629 | 490,894 | 6,363 | 527,886 | 31 |
+| Harness | Blind mean /100 | Mean (s) | Input | Cache reads | Output | Total tokens | Calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| pi-n Direct | 93.33 | 86.40 | 27,635 | 159,331 | 5,949 | 192,915 | 29 |
+| Pi · Code Mode only | 91.20 | 95.96 | 25,810 | 149,487 | 5,846 | 181,143 | 28 |
+| Codex CLI | 93.13 | 88.46 | 30,629 | 490,894 | 6,363 | 527,886 | 31 |
 
-Scores are means over three patches. Token counts and calls are sums over the same three sessions. Input follows Pi’s `usage.input` field. Cache reads are separate and included in the total. The blind review covers the pytest task only.
+Blind scores and times are means over three runs. Tokens and model calls are sums over the same three sessions. Input follows Pi’s `usage.input` field. Cache reads are separate and included in the total. The blind review covers the pytest task only.
 
 Direct and Codex CLI scored within 0.20 points of each other. Direct used 9.8% fewer input tokens and 63.5% fewer total tokens than Codex CLI. Pi used the fewest total tokens and produced the highest-scoring individual patch, **I (95.6/100)**. The three Direct scores span 91.6–94.8. The Codex CLI scores span 91.4–95.0. The difference between their group means is smaller than the variation within either group.
 
+On the pytest replay, **Direct averaged 86.40 seconds** per run, compared with 95.96 for Pi and 88.46 for Codex CLI. Direct’s three runs ranged from 82.16 to 88.64 seconds. Codex CLI’s ranged from 70.55 to 108.64 seconds.
+
 ### Each patch and its own session
 
-| Harness | Run | ID | Blind score /100 | Input | Cache reads | Output | Total tokens | Calls |
-| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| pi-n Direct | 1 | H | 93.6 | 8,379 | 38,437 | 1,776 | 48,592 | 8 |
-| pi-n Direct | 2 | E | 94.8 | 9,724 | 59,532 | 2,254 | 71,510 | 10 |
-| pi-n Direct | 3 | D | 91.6 | 9,532 | 61,362 | 1,919 | 72,813 | 11 |
-| Pi · Code Mode only | 1 | I | 95.6 | 9,067 | 56,900 | 2,274 | 68,241 | 10 |
-| Pi · Code Mode only | 2 | C | 89.6 | 8,051 | 43,347 | 1,812 | 53,210 | 9 |
-| Pi · Code Mode only | 3 | G | 88.4 | 8,692 | 49,240 | 1,760 | 59,692 | 9 |
-| Codex CLI | 1 | F | 93.0 | 8,483 | 132,918 | 1,805 | 143,206 | 9 |
-| Codex CLI | 2 | B | 91.4 | 10,744 | 177,675 | 2,207 | 190,626 | 11 |
-| Codex CLI | 3 | A | 95.0 | 11,402 | 180,301 | 2,351 | 194,054 | 11 |
+| Harness | Run | ID | Blind score /100 | Time (s) | Input | Cache reads | Output | Total tokens | Calls |
+| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| pi-n Direct | 1 | H | 93.6 | 88.386 | 8,379 | 38,437 | 1,776 | 48,592 | 8 |
+| pi-n Direct | 2 | E | 94.8 | 82.163 | 9,724 | 59,532 | 2,254 | 71,510 | 10 |
+| pi-n Direct | 3 | D | 91.6 | 88.639 | 9,532 | 61,362 | 1,919 | 72,813 | 11 |
+| Pi · Code Mode only | 1 | I | 95.6 | 113.318 | 9,067 | 56,900 | 2,274 | 68,241 | 10 |
+| Pi · Code Mode only | 2 | C | 89.6 | 96.076 | 8,051 | 43,347 | 1,812 | 53,210 | 9 |
+| Pi · Code Mode only | 3 | G | 88.4 | 78.481 | 8,692 | 49,240 | 1,760 | 59,692 | 9 |
+| Codex CLI | 1 | F | 93.0 | 70.551 | 8,483 | 132,918 | 1,805 | 143,206 | 9 |
+| Codex CLI | 2 | B | 91.4 | 86.186 | 10,744 | 177,675 | 2,207 | 190,626 | 11 |
+| Codex CLI | 3 | A | 95.0 | 108.644 | 11,402 | 180,301 | 2,351 | 194,054 | 11 |
 
 The same review model evaluated all nine patches in five independent contexts. We reshuffled the IDs for each pass and hid the harness, run number and token usage. We locked the scores before revealing the mapping. Code review contributed 80 points for behavior, design, tests and documentation. Upstream acceptance and ten additional integration checks contributed 20. A score is the mean of the five static reviews plus the two test components. [Review protocol and individual scores](history/README.md#blind-review) · [Verify the join](history/blind/compare.py)
 
@@ -54,11 +58,13 @@ In daily work, [Web Search](https://github.com/zhexusun10/pi-n/blob/8eefbb86c4f4
 
 ## Results for four tasks
 
-| Harness | Passed | Input | Cache reads | Output | Total tokens | Model calls |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| pi-n Direct | 12/12 | 54,093 | 213,447 | 9,795 | 277,335 | 64 |
-| Pi 1.12.0 · Code Mode only | 12/12 | 53,371 | 207,037 | 9,624 | 270,032 | 63 |
-| Codex CLI 0.180.0 | 12/12 | 67,855 | 953,610 | 10,359 | 1,031,824 | 70 |
+| Harness | Passed | Mean (s) | Sum (s) | Input | Cache reads | Output | Total tokens | Model calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| pi-n Direct | 12/12 | 38.74 | 464.936 | 54,093 | 213,447 | 9,795 | 277,335 | 64 |
+| Pi 1.12.0 · Code Mode only | 12/12 | 39.14 | 469.678 | 53,371 | 207,037 | 9,624 | 270,032 | 63 |
+| Codex CLI 0.180.0 | 12/12 | 40.91 | 490.950 | 67,855 | 953,610 | 10,359 | 1,031,824 | 70 |
+
+The 12 sessions per harness added up to **464.936 seconds for Direct**, 469.678 for Pi and 490.950 for Codex CLI. The sums count each session separately, including overlapping runs.
 
 Direct used 4,469 fewer total tokens than Pi on the first three tasks and 11,772 more on pytest. Across all four, Direct used 7,303 more total tokens than Pi (2.7%) and made one additional model call. Direct used 20.3% fewer input tokens and 73.1% fewer total tokens than Codex CLI.
 
@@ -66,11 +72,11 @@ Direct used 4,469 fewer total tokens than Pi on the first three tasks and 11,772
 
 ### Small project
 
-| Harness | Passed | Input | Cache reads | Output | Total tokens | Model calls |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| pi-n Direct | 9/9 | 26,458 | 54,116 | 3,846 | 84,420 | 35 |
-| Pi 1.12.0 · Code Mode only | 9/9 | 27,561 | 57,550 | 3,778 | 88,889 | 35 |
-| Codex CLI 0.180.0 | 9/9 | 37,226 | 462,716 | 3,996 | 503,938 | 39 |
+| Harness | Passed | Mean (s) | Sum (s) | Input | Cache reads | Output | Total tokens | Model calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| pi-n Direct | 9/9 | 22.86 | 205.748 | 26,458 | 54,116 | 3,846 | 84,420 | 35 |
+| Pi 1.12.0 · Code Mode only | 9/9 | 20.20 | 181.803 | 27,561 | 57,550 | 3,778 | 88,889 | 35 |
+| Codex CLI 0.180.0 | 9/9 | 25.06 | 225.569 | 37,226 | 462,716 | 3,996 | 503,938 | 39 |
 
 The first three tasks use one Node.js project we wrote for this experiment. The read task requires the precise JSON output of the weekly report and an unchanged tree. The fix must preserve an explicit zero, support missing and null durations, and include a new assertion that fails against the old implementation. The feature adds an exact team filter to both the CLI and the library. The [external checks](verify.mjs) also cover spaces, case, unknown teams and missing arguments.
 
@@ -78,22 +84,22 @@ With Code Mode active in both Pi arms, Direct and Pi each made 35 calls across t
 
 ### Each task separately
 
-Each row sums three complete sessions. All three passed the checks.
+Each row reports the mean time and combined token and call counts for three sessions. All passed their checks.
 
-| Task | Harness | Input | Cache reads | Output | Total tokens | Calls |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| 1. Read report | pi-n Direct | 6,993 | 10,874 | 304 | 18,171 | 9 |
-| 1. Read report | Pi · Code Mode only | 7,444 | 14,059 | 301 | 21,804 | 10 |
-| 1. Read report | Codex CLI | 10,347 | 139,923 | 453 | 150,723 | 12 |
-| 2. Fix billing | pi-n Direct | 9,032 | 18,906 | 1,131 | 29,069 | 12 |
-| 2. Fix billing | Pi · Code Mode only | 9,557 | 20,617 | 1,127 | 31,301 | 12 |
-| 2. Fix billing | Codex CLI | 13,120 | 181,721 | 1,168 | 196,009 | 15 |
-| 3. Add filter | pi-n Direct | 10,433 | 24,336 | 2,411 | 37,180 | 14 |
-| 3. Add filter | Pi · Code Mode only | 10,560 | 22,874 | 2,350 | 35,784 | 13 |
-| 3. Add filter | Codex CLI | 13,759 | 141,072 | 2,375 | 157,206 | 12 |
-| 4. pytest feature | pi-n Direct | 27,635 | 159,331 | 5,949 | 192,915 | 29 |
-| 4. pytest feature | Pi · Code Mode only | 25,810 | 149,487 | 5,846 | 181,143 | 28 |
-| 4. pytest feature | Codex CLI | 30,629 | 490,894 | 6,363 | 527,886 | 31 |
+| Task | Harness | Mean (s) | Input | Cache reads | Output | Total tokens | Calls |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1. Read report | pi-n Direct | 11.45 | 6,993 | 10,874 | 304 | 18,171 | 9 |
+| 1. Read report | Pi · Code Mode only | 12.76 | 7,444 | 14,059 | 301 | 21,804 | 10 |
+| 1. Read report | Codex CLI | 16.90 | 10,347 | 139,923 | 453 | 150,723 | 12 |
+| 2. Fix billing | pi-n Direct | 24.55 | 9,032 | 18,906 | 1,131 | 29,069 | 12 |
+| 2. Fix billing | Pi · Code Mode only | 19.31 | 9,557 | 20,617 | 1,127 | 31,301 | 12 |
+| 2. Fix billing | Codex CLI | 25.90 | 13,120 | 181,721 | 1,168 | 196,009 | 15 |
+| 3. Add filter | pi-n Direct | 32.58 | 10,433 | 24,336 | 2,411 | 37,180 | 14 |
+| 3. Add filter | Pi · Code Mode only | 28.53 | 10,560 | 22,874 | 2,350 | 35,784 | 13 |
+| 3. Add filter | Codex CLI | 32.39 | 13,759 | 141,072 | 2,375 | 157,206 | 12 |
+| 4. pytest feature | pi-n Direct | 86.40 | 27,635 | 159,331 | 5,949 | 192,915 | 29 |
+| 4. pytest feature | Pi · Code Mode only | 95.96 | 25,810 | 149,487 | 5,846 | 181,143 | 28 |
+| 4. pytest feature | Codex CLI | 88.46 | 30,629 | 490,894 | 6,363 | 527,886 | 31 |
 
 ## Which tools were active?
 
@@ -111,29 +117,29 @@ We keep the original four-tool Pi results as a separate reference for the three 
 
 To see how the two extra tools affect the opening request, we varied their settings in Direct on the read task. Each row covers three trials with the same prompt.
 
-| Direct setup | Median first input | Session input | Cache reads | Output | Total | Calls |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Both enabled | 1,601 | 6,993 | 10,874 | 304 | 18,171 | 9 |
-| Search only | 995 | 8,041 | 3,777 | 454 | 12,272 | 9 |
-| Code Mode only, search disabled | 1,375 | 6,078 | 9,135 | 281 | 15,494 | 9 |
-| Both disabled | 847 | 6,281 | 1,128 | 287 | 7,696 | 7 |
+| Direct setup | Mean (s) | Median first input | Session input | Cache reads | Output | Total | Calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Both enabled | 11.45 | 1,601 | 6,993 | 10,874 | 304 | 18,171 | 9 |
+| Search only | 11.67 | 995 | 8,041 | 3,777 | 454 | 12,272 | 9 |
+| Code Mode only, search disabled | 10.88 | 1,375 | 6,078 | 9,135 | 281 | 15,494 | 9 |
+| Both disabled | 9.54 | 847 | 6,281 | 1,128 | 287 | 7,696 | 7 |
 
 With search enabled, Code Mode added 606 tokens to the median opening request. With Code Mode enabled, search added 226. The two differences share a baseline. The result over a session also depends on the number of calls and what the model reads. With search on and Code Mode off across all three small tasks, Direct used 23,855 input tokens, 86,597 total tokens and 45 calls. Enabling Code Mode added 2,603 input tokens while saving 10 calls.
 
 ## Accounting and audit trail
 
-The [exporter](export.py) counts each completed assistant response with usage once. It checks model, reasoning effort, distinct response IDs and token arithmetic. For Direct it checks the RPC session totals as well. Pi’s [provider adapter](https://github.com/earendil-works/pi/blob/145f6b3a1f9239e82e587ad60a17290227ae1b55/packages/ai/src/api/openai-responses-shared.ts#L676-L691) reports cache reads and writes separately. For Codex we subtract both fields from each response's inclusive input count when building the input column. We reconcile the per-response [token usage records](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/tests/suite/token_usage_rollout.rs#L86-L113) with the running thread total and CLI turn counters. Reasoning is already part of output.
+The [runner](run.py#L127-L132) records each process duration with a monotonic clock, rounded to one millisecond. The [session CSV](sessions.csv) and [blind review CSV](history/scores-and-tokens.csv) pair each duration with its own session ID. We used the same accepted sessions for both time and tokens. The [exporter](export.py) counts each completed assistant response with usage once. It checks model, reasoning effort, distinct response IDs and token arithmetic. For Direct it checks the RPC session totals as well. Pi’s [provider adapter](https://github.com/earendil-works/pi/blob/145f6b3a1f9239e82e587ad60a17290227ae1b55/packages/ai/src/api/openai-responses-shared.ts#L676-L691) reports cache reads and writes separately. For Codex we subtract both fields from each response's inclusive input count when building the input column. We reconcile the per-response [token usage records](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/tests/suite/token_usage_rollout.rs#L86-L113) with the running thread total and CLI turn counters. Reasoning is already part of output.
 
 The data contains 36 primary sessions, nine clean four-tool Pi sessions and 15 additional settings checks. We [archived a matched block](interrupted.jsonl) from the original three-task run after a WebSocket interruption with missing usage and repeated the entire block. The historical replay uses a corrected absolute Python source path in all nine scored runs. [Preparation and controls](history/README.md) describe how we isolated the merged tests and verified the task.
 
 ## Get the tested checkout
 
-The engine ran at [`8eefbb86`](https://github.com/zhexusun10/pi-n/tree/8eefbb86c4f42ba92c8d9e0d2a2f7dfe37823e46). [`1bca3044`](https://github.com/zhexusun10/pi-n/tree/1bca30446b8dee64bf93713fdde605263c19eccb) added the benchmark. The checkout below has the same engine, dependencies and Pi submodule plus the corrected collector, fresh-run instructions and Codex tool records.
+The engine ran at [`8eefbb86`](https://github.com/zhexusun10/pi-n/tree/8eefbb86c4f42ba92c8d9e0d2a2f7dfe37823e46). [`1bca3044`](https://github.com/zhexusun10/pi-n/tree/1bca30446b8dee64bf93713fdde605263c19eccb) added the benchmark. The checkout below has the same engine, dependencies and Pi submodule plus the corrected collector, fresh-run instructions and Codex tool records, including the measured session durations.
 
 ```sh
 git clone --no-checkout https://github.com/zhexusun10/pi-n.git pi-n-astra
 cd pi-n-astra
-git switch --detach 2e5793db23caf89df5711dc22a6928c932643cac
+git switch --detach e997a85a517952101bb8583992301348df3d29ea
 cd benchmark/astra-low-sessions
 ```
 
@@ -144,7 +150,7 @@ Run these commands from `benchmark/astra-low-sessions`. The first three use Pyth
 ```sh
 python3 -B analyze.py --check sessions.csv
 python3 -B history/blind/compare.py
-python3 -B -m unittest test_collect.py test_codex_tools.py
+python3 -B -m unittest test_collect.py test_codex_tools.py test_timing.py
 node selftest.mjs
 python3 -B replay.py --archive interrupted.jsonl
 ```

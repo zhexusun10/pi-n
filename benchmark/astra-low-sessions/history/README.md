@@ -26,25 +26,29 @@ The grader creates another copy of the parent, applies the model’s changes und
 
 ## Blind review
 
-| Harness | Blind mean /100 | Input | Cache reads | Output | Total tokens | Calls |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| pi-n Direct | 93.33 | 27,635 | 159,331 | 5,949 | 192,915 | 29 |
-| Pi · Code Mode only | 91.20 | 25,810 | 149,487 | 5,846 | 181,143 | 28 |
-| Codex CLI | 93.13 | 30,629 | 490,894 | 6,363 | 527,886 | 31 |
+**Time** measures elapsed seconds from launching each harness to process exit. It includes startup, model calls, tool execution and tests the agent ran. The timer stops before independent acceptance checks and blind review. Each task’s mean covers three runs per harness. The three harnesses ran concurrently in each pytest round.
 
-Scores are means over three patches. Token counts and calls are sums over the same three sessions. Input follows Pi’s `usage.input` field. Cache reads are separate and included in the total.
+| Harness | Blind mean /100 | Mean (s) | Input | Cache reads | Output | Total tokens | Calls |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| pi-n Direct | 93.33 | 86.40 | 27,635 | 159,331 | 5,949 | 192,915 | 29 |
+| Pi · Code Mode only | 91.20 | 95.96 | 25,810 | 149,487 | 5,846 | 181,143 | 28 |
+| Codex CLI | 93.13 | 88.46 | 30,629 | 490,894 | 6,363 | 527,886 | 31 |
 
-| Harness | Run | ID | Blind score /100 | Input | Cache reads | Output | Total tokens | Calls |
-| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| pi-n Direct | 1 | H | 93.6 | 8,379 | 38,437 | 1,776 | 48,592 | 8 |
-| pi-n Direct | 2 | E | 94.8 | 9,724 | 59,532 | 2,254 | 71,510 | 10 |
-| pi-n Direct | 3 | D | 91.6 | 9,532 | 61,362 | 1,919 | 72,813 | 11 |
-| Pi · Code Mode only | 1 | I | 95.6 | 9,067 | 56,900 | 2,274 | 68,241 | 10 |
-| Pi · Code Mode only | 2 | C | 89.6 | 8,051 | 43,347 | 1,812 | 53,210 | 9 |
-| Pi · Code Mode only | 3 | G | 88.4 | 8,692 | 49,240 | 1,760 | 59,692 | 9 |
-| Codex CLI | 1 | F | 93.0 | 8,483 | 132,918 | 1,805 | 143,206 | 9 |
-| Codex CLI | 2 | B | 91.4 | 10,744 | 177,675 | 2,207 | 190,626 | 11 |
-| Codex CLI | 3 | A | 95.0 | 11,402 | 180,301 | 2,351 | 194,054 | 11 |
+Blind scores and times are means over three runs. Tokens and model calls are sums over the same three sessions. Input follows Pi’s `usage.input` field. Cache reads are separate and included in the total.
+
+| Harness | Run | ID | Blind score /100 | Time (s) | Input | Cache reads | Output | Total tokens | Calls |
+| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| pi-n Direct | 1 | H | 93.6 | 88.386 | 8,379 | 38,437 | 1,776 | 48,592 | 8 |
+| pi-n Direct | 2 | E | 94.8 | 82.163 | 9,724 | 59,532 | 2,254 | 71,510 | 10 |
+| pi-n Direct | 3 | D | 91.6 | 88.639 | 9,532 | 61,362 | 1,919 | 72,813 | 11 |
+| Pi · Code Mode only | 1 | I | 95.6 | 113.318 | 9,067 | 56,900 | 2,274 | 68,241 | 10 |
+| Pi · Code Mode only | 2 | C | 89.6 | 96.076 | 8,051 | 43,347 | 1,812 | 53,210 | 9 |
+| Pi · Code Mode only | 3 | G | 88.4 | 78.481 | 8,692 | 49,240 | 1,760 | 59,692 | 9 |
+| Codex CLI | 1 | F | 93.0 | 70.551 | 8,483 | 132,918 | 1,805 | 143,206 | 9 |
+| Codex CLI | 2 | B | 91.4 | 86.186 | 10,744 | 177,675 | 2,207 | 190,626 | 11 |
+| Codex CLI | 3 | A | 95.0 | 108.644 | 11,402 | 180,301 | 2,351 | 194,054 | 11 |
+
+On the pytest replay, **Direct averaged 86.40 seconds** per run, compared with 95.96 for Pi and 88.46 for Codex CLI. Direct’s three runs ranged from 82.16 to 88.64 seconds. Codex CLI’s ranged from 70.55 to 108.64 seconds.
 
 The same review model evaluated all nine patches in five independent contexts. We reshuffled the IDs for each pass and hid the harness, run number and token usage. We locked the scores before revealing the mapping. Code review contributed 80 points for behavior, design, tests and documentation. Upstream acceptance and ten additional integration checks contributed 20.
 
@@ -54,13 +58,13 @@ All nine received the same 20 functional points. Ten came from matching the merg
 
 A separate check after scoring used a plugin entry point with a different name from its Python module. All nine loaded the requested plugin. Six also retained assertion details, including every Direct patch, two Codex CLI patches and one Pi patch. The merged reference produced a plain assertion error in this case. Patch I used a temporary distribution with an entry point alias and verified the actual assertion values in a subprocess. The extra check did not change the scores.
 
-[Per-patch scores and tokens](scores-and-tokens.csv) · [Locked score sheets](blind/locked/) · [Assignment key and patch hashes](blind/key.json) · [Checks](blind/checks/)
+[Per-patch scores, times and tokens](scores-and-tokens.csv) · [Locked score sheets](blind/locked/) · [Assignment key and patch hashes](blind/key.json) · [Checks](blind/checks/)
 
 ### Reading a single result
 
-Patch I illustrates how to follow a result from code to score to usage. The anonymous assignment key maps it to cell 52, the first Pi run. Its five scores were 96, 94, 96, 96 and 96. Their arithmetic mean is 95.6. The same cell recorded ten completed responses and 68,241 total tokens. Those tokens came from 9,067 input tokens, 56,900 cache reads and 2,274 output tokens.
+Patch I illustrates how to follow a result from code to score to usage. The anonymous assignment key maps it to cell 52, the first Pi run. Its five scores were 96, 94, 96, 96 and 96. Their arithmetic mean is 95.6. The same cell recorded ten completed responses, 68,241 total tokens and 113.318 seconds. Those tokens came from 9,067 input tokens, 56,900 cache reads and 2,274 output tokens.
 
-Patch H came from the first Direct run. It scored 93.6 and used 48,592 tokens across eight responses. Looking at both rows lets readers compare two implementations that passed identical runtime tests while differing in test coverage, documentation and the number of model calls. The blind score covers the patch. The usage fields cover the coding session that produced it.
+Patch H came from the first Direct run. It scored 93.6 and used 48,592 tokens across eight responses in 88.386 seconds. Looking at both rows lets readers compare two implementations that passed identical runtime tests while differing in test coverage, documentation and the number of model calls. The blind score covers the patch. The usage fields cover the coding session that produced it.
 
 ### Recompute scores and usage offline
 

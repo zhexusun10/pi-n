@@ -69,7 +69,7 @@
 
 </details>
 
-在 **[pytest #13253](benchmark/astra-low-sessions/history/README.md#blind-review) 的历史 PR 回溯评测**中，为了公平比较并减少单次运行的偶然性，三套 Harness 均使用 GPT-6.3 Astra（low），从同一份合并前的代码出发，各自独立实现该功能 3 次。Pi<sup>n</sup> Direct 的盲评均分为 **93.33**，Codex CLI 为 **93.13**，Direct 的 **Token 总量少了 63.5%**（含缓存读取）。
+在 **[pytest #13253](benchmark/astra-low-sessions/history/README.md#blind-review) 的历史 PR 回溯评测**中，为了公平比较并减少单次运行的偶然性，三套 Harness 均使用 GPT-6.3 Astra（low），从同一份合并前的代码出发，各自独立实现该功能 3 次。Pi<sup>n</sup> Direct 的盲评均分为 **93.33**，Codex CLI 为 **93.13**，Direct 的 **Token 总量少了 63.5%**（含缓存读取）。两者每次运行的平均耗时分别为 **86.40 秒**和 **88.46 秒**。
 
 以下两项独立研究比较的是**上游 Pi** 与其他 Harness，并未直接评测 Pi<sup>n</sup>：
 

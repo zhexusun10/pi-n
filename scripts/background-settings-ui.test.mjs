@@ -241,6 +241,8 @@ test("Codex quota switches accounts through browser OAuth even after the hover c
   const url = "https://auth.openai.com/authorize?state=fixture";
   const errors = [], requests = [];
   let login, complete = false, browserPolls = 0;
+  let oldHome, fast = "off";
+  const executions = [];
   await context.addInitScript(repository => {
     localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Usage", lastOpened: 1 }]));
     window.opened = [];
@@ -271,9 +273,29 @@ test("Codex quota switches accounts through browser OAuth even after the hover c
         default: throw new Error(`Unexpected provider request: ${body.operation}`);
       }
     }
+    if (command === "pi_extensions" && body.operation === "fast_status") {
+      if (!complete && body.workbenchSessionId) oldHome = body.workbenchSessionId;
+      return route.fulfill({ json: { result: { mode: fast } } });
+    }
+    if (command === "extension_command") {
+      if (body.operation === "catalog") {
+        // A completed login retires the old Pi host before the next opening probe.
+        if (complete && body.workbenchSessionId === oldHome) return route.fulfill({ status: 409, json: {
+          errorInfo: { code: "SESSION_CONTINUITY_LOST", message: "expired", retryable: false },
+        } });
+        return route.fulfill({ json: { result: { instance: body.workbenchSessionId,
+          commands: [{ name: "fast", source: "extension", action: "speed" }] } } });
+      }
+      if (body.operation === "execute") {
+        executions.push([body.instance, body.text]);
+        fast = "fast";
+      }
+      return route.fulfill({ json: { result: { status: "complete", events: [] } } });
+    }
     const result = {
-      bootstrap, snapshot_if_changed: fixturePoll(body, conversation), repository_status: { repository, valid: true, error: null },
-      extension_command: { instance: "standalone", commands: [] }, list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
+      bootstrap: { ...bootstrap, config: { ...config, model: "openai-codex/gpt" } },
+      snapshot_if_changed: fixturePoll(body, conversation), repository_status: { repository, valid: true, error: null },
+      list_plannings: [], list_files: { files: [] }, list_skills: { skills: [] },
     }[command];
     return route.fulfill({ json: { result: result ?? null } });
   });
@@ -301,8 +323,19 @@ test("Codex quota switches accounts through browser OAuth even after the hover c
     await panel.waitFor({ state: "detached" });
     await page.waitForFunction(() => window.opened.length === 2);
     assert.equal(await page.locator(".settings-modal").count(), 0);
+    const toggle = page.getByTestId("composer-fast-toggle");
+    await toggle.waitFor();
+    assert.ok(oldHome?.startsWith("home:"));
+    const draft = page.locator(".prompt-box-textarea").first();
+    await draft.fill("keep this draft");
     complete = true;
     await ring.locator('circle[stroke-dasharray="95 100"]').waitFor();
+    await toggle.click();
+    await page.locator('[data-testid="composer-fast-toggle"][aria-pressed="true"]:enabled').waitFor();
+    assert.equal(executions.length, 1);
+    assert.notEqual(executions[0][0], oldHome);
+    assert.equal(executions[0][1], "/fast on");
+    assert.equal(await draft.inputValue(), "keep this draft");
     assert.ok(browserPolls >= 3);
     assert.deepEqual(await page.evaluate(() => window.opened), [url, url]);
     assert.deepEqual(requests.map(body => body.operation), ["login", "respond", "cancel", "login", "respond"]);

@@ -121,6 +121,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Direct no longer shows a card above the composer while stopping or checking a session.
+- The Home composer’s Fast button responds on the first click after switching Codex accounts, without sending the draft or replaying a command.
 - `npm run dev` selects a free loopback port when the OS denies a default port (EACCES). Explicit ports stay fixed, and the backend accepts the selected frontend origin for that launch.
 - Desktop startup distinguishes process exits, readiness timeouts and pipe read failures. Diagnostic text in stderr cannot change the retry policy.
 - Tool cards use the tool's truncation flag in live output and history. Printed warnings and short display previews do not count as truncation. Code Mode and MCP still report a cut when saving the full text fails. Bash retains the flag on timeout, even when a result filter replaces the output. Restoring the flag does not restore discarded preview text.

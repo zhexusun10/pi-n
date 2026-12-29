@@ -2751,15 +2751,17 @@ for (const outcome of ["unknown", "deleted", "malformed", "gateway", "empty-erro
   } finally { gate.resolve(); await context.close(); }
 });
 
-for (const [action, hint] of [
-  ["wait", "Checking the session"],
+for (const [action, hint, reason] of [
+  ["wait", null, "verification_pending"],
+  ["wait", null, "exiting"],
   ["new", "Start a new conversation and check the message and attachments"],
   ["reinvoke", "Run the extension again in a new conversation"],
-]) test(`Direct recovery action ${action} cannot silently replay an opening`, { timeout: 30_000 }, async () => {
+]) test(`Direct recovery action ${reason ?? action} cannot silently replay an opening`, { timeout: 30_000 }, async () => {
   // Durable hints deliberately still allow resume. The current host verdict
   // is stricter and must also guard the prompt-box keyboard shortcut.
   const current = { ...admittedDirect("interrupted", "/display-only", 7, true),
     ...runFixture("interrupted", 7, { direct: action, canResume: true, allow: ["resume"] }) };
+  if (reason) current.workbench.directRecovery.reason = reason;
   const { context, page, errors, calls } = await app(async (route, command, body) => {
     if (command === "bootstrap") await route.fulfill({ json: { result: recoveryBootstrap(current) } });
     else if (["snapshot", "history", "load_run"].includes(command)) await route.fulfill({ json: { result: current } });
@@ -2769,9 +2771,17 @@ for (const [action, hint] of [
   });
   try {
     await page.locator('[data-run-id="interrupted"]').click();
-    await page.locator(".followup-queue-banner", { hasText: hint }).waitFor();
-    assert.equal(await continueAgent(page).count(), 0);
     const composer = page.locator(".pane-bottom-chat textarea");
+    await composer.waitFor();
+    const notice = page.locator(".pane-bottom-chat .followup-queue-banner");
+    if (action === "wait") {
+      assert.equal(await notice.count(), 0);
+      await page.clock.fastForward(10_000);
+      assert.equal(await notice.count(), 0, "even a prolonged wait must not show a card");
+    } else {
+      await notice.filter({ hasText: hint }).waitFor();
+    }
+    assert.equal(await continueAgent(page).count(), 0);
     assert.equal(await composer.isEditable(), true, "Host loss must not lock the local draft");
     await composer.press("Enter");
     if (action !== "wait") {

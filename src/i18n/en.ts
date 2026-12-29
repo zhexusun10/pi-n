@@ -39,8 +39,6 @@ export const en: Record<string, string> = {
   "已保留现有草稿，请先处理草稿再复制。": "An existing draft was preserved. Finish or clear it before copying.",
   "原会话进程已退出，请在新对话中重新调用插件。": "The original session closed. Run the extension again in a new conversation.",
   "原会话进程已退出，请新建对话并重新确认输入和附件。": "The original session closed. Start a new conversation and check the message and attachments.",
-  "正在等待执行进程退出…": "Waiting for the process to exit…",
-  "正在核验会话，请稍后刷新。": "Checking the session. Refresh in a moment.",
   "新建 Compile": "New Compile",
   "续接当前 Direct": "Continue this Direct",
   "续接当前 Compile": "Continue this Compile",

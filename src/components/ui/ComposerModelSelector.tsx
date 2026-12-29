@@ -13,7 +13,7 @@ import {
 } from "../../modelConfig";
 import { isTransientReadError } from "../../services/apiErrors";
 import { ComposerModels } from "../../features/conversation/composerModels";
-import type { WorkbenchSessionRef } from "../../services/apiContract.generated";
+import { WorkbenchSessionContext } from "../../hooks/useWorkbenchSession";
 import { piExtensions, type FastMode } from "../../services/piExtensions";
 import { providerAuth } from "../../services/providerAuth";
 import type { ModelRole, PlanMode, RoleModelConfig } from "../../types";
@@ -74,8 +74,6 @@ interface ComposerModelSelectorProps {
   node?: string;
   nodeSessionId?: string;
   sessionScope?: string;
-  workbench?: WorkbenchSessionRef;
-  workbenchSessionId?: string;
   fastRevision: number;
   onToggleFast?: (enabled: boolean) => void;
   isWorking?: boolean;
@@ -95,8 +93,10 @@ interface ComposerModelSelectorProps {
 const fastModeHints = new BoundedLruCache<string, FastMode>(() => 1, 64);
 
 function useFastMode(eligible: boolean, {
-  fastRevision, isWorking, runId, nodeSessionId: sessionId, sessionScope, workbench, workbenchSessionId,
+  fastRevision, isWorking, runId, nodeSessionId: sessionId, sessionScope,
 }: ComposerModelSelectorProps) {
+  const home = useContext(WorkbenchSessionContext);
+  const workbench = home?.ref, workbenchSessionId = home?.id, report = home?.scope.report;
   // A quick A → B → A needs a new verification even if B never replied.
   const selectionRevision = piExtensions.getSelectionRevision();
   const target = useMemo(() => {
@@ -132,7 +132,9 @@ function useFastMode(eligible: boolean, {
       }, error => {
         // A failed read is not a disabled extension. Keep the read-only preview
         // until this conversation's status can be verified.
-        if (controller.signal.aborted || !isTransientReadError(error) || attempt >= 2) return;
+        if (controller.signal.aborted) return;
+        if (workbench) report?.(error, workbench);
+        if (!isTransientReadError(error) || attempt >= 2) return;
         retry = window.setTimeout(() => verify(attempt + 1), 250 * 2 ** attempt);
       });
     };
@@ -141,7 +143,7 @@ function useFastMode(eligible: boolean, {
       controller.abort();
       window.clearTimeout(retry);
     };
-  }, [target, fastRevision, runId, sessionId, workbench, workbenchSessionId, openedWorking]);
+  }, [target, fastRevision, runId, sessionId, workbench, workbenchSessionId, report, openedWorking]);
 
   if (!target) return null;
   if (status?.target === target) return status.mode ? status : null;

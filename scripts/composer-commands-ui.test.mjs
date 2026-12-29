@@ -2124,6 +2124,58 @@ for (const node of [false, true]) {
   });
 }
 
+test('Fast status can discover an expired Home without restarting Pi or replaying the previous click', async () => {
+  const page = await browser.newPage();
+  const executions = [];
+  let retired, defaultRead = false;
+  try {
+    await routeFixtureApi(page, async route => {
+      const command = route.request().url().split('/').at(-1);
+      const body = route.request().postDataJSON();
+      let result = {};
+      if (command === 'provider_auth') result = { providers: [], models: [{
+        provider: 'openai-codex', id: 'gpt', name: 'GPT', api: 'mock', available: true, contextWindow: 1000,
+        thinkingLevels: ['high'], thinkingLevelFallbacks: {},
+      }] };
+      if (command === 'pi_extensions') {
+        if (retired && body.workbenchSessionId === retired) return route.fulfill({ status: 409, json: {
+          errorInfo: { code: 'SESSION_CONTINUITY_LOST', message: 'expired', retryable: false },
+        } });
+        if (retired && !body.workbenchSessionId) defaultRead = true;
+        result = { mode: executions.length === 2 ? 'fast' : 'off' };
+      }
+      if (command === 'extension_command') {
+        if (body.operation === 'catalog') result = { instance: body.workbenchSessionId,
+          commands: [{ name: retired ? 'priority' : 'fast', source: 'extension', action: 'speed' }] };
+        if (body.operation === 'execute') executions.push([body.instance, body.text]);
+        if (body.operation === 'poll') {
+          retired ??= body.instance;
+          result = { status: 'complete', events: [] };
+        }
+      }
+      await route.fulfill({ json: { result } });
+    });
+    await page.goto(`http://127.0.0.1:${server.httpServer.address().port}/__commands?ready`);
+    const draft = page.locator('textarea').first();
+    await draft.fill('/model openai-codex/gpt');
+    await draft.press('Escape');
+    await draft.press('Enter');
+    await expect(draft).toHaveValue('');
+    await draft.fill('keep this draft');
+    const toggle = page.getByTestId('composer-fast-toggle');
+    await toggle.click();
+    await expect.poll(() => defaultRead).toBe(true);
+    await expect(toggle).toBeEnabled();
+    assert.deepEqual(executions, [[retired, '/fast on']]);
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    assert.equal(executions.length, 2);
+    assert.notEqual(executions[1][0], retired);
+    assert.equal(executions[1][1], '/priority on');
+    await expect(draft).toHaveValue('keep this draft');
+  } finally { await page.close(); }
+});
+
 test('Fast bolt toggles independently inside the OpenAI/Codex model picker without submitting the draft', async () => {
   const page = await browser.newPage();
   try {

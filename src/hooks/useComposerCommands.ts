@@ -326,11 +326,15 @@ export function useComposerCommands({ text, repository, runId, node, nodeSession
       try { return await Promise.race([work, left]); }
       finally { view.detach = undefined; }
     };
-    // Until the menu is explicitly refreshed, a lost extension's arguments
-    // must not fall through to the literal-message path.
-    if (home?.expired) return "menu";
-    const toggle = options?.fromFastToggle ? await waitInView(loadCommandCatalog()) : undefined;
+    // A lost extension's arguments must never fall through to a literal prompt.
+    if (home?.expired && !options?.fromFastToggle) return "menu";
+    let toggle: CommandCatalog | null | undefined;
     if (options?.fromFastToggle) {
+      // The bolt is an explicit on/off request, not a saved slash invocation.
+      // A login can retire Home before the listener or this catalog read notices.
+      // Revalidate once, before resolving the command; never retry execution.
+      if (!home?.expired) toggle = await waitInView(loadCommandCatalog());
+      if (home?.expired && isCatalogCurrent()) toggle = await waitInView(loadCommandCatalog(true));
       if (!toggle || !isCatalogCurrent()) return "menu";
       const speed = registration(toggle.catalog, "speed");
       if (!speed) throw new Error(unavailableCommand("speed", false));

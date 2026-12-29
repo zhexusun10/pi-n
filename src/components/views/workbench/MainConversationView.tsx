@@ -590,14 +590,13 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
           )}
         </div>
       )}
-      {recovery && ["wait", "new", "reinvoke"].includes(recovery.action) && (
+      {missingHost && (
         <div className="followup-queue-banner" role="status">
           <span className="queue-info">
             {recovery.action === "reinvoke" ? t("原会话进程已退出，请在新对话中重新调用插件。")
-              : recovery.action === "new" ? t("原会话进程已退出，请新建对话并重新确认输入和附件。")
-              : recovery.reason === "exiting" ? t("正在等待执行进程退出…") : t("正在核验会话，请稍后刷新。")}
+              : t("原会话进程已退出，请新建对话并重新确认输入和附件。")}
           </span>
-          {missingHost && onNewDirect && <>
+          {onNewDirect && <>
             {recovery.action === "new" && state.originalGoal && (
               <button type="button" className="queue-cancel-btn" disabled={locked} onClick={() => onNewDirect(state.runId, true)}>
                 {t("复制文字到新草稿")}

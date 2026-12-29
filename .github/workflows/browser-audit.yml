@@ -1,0 +1,31 @@
+name: Browser Audit
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 4 * * 2'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: browser-audit-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+jobs:
+  browser-audit:
+    name: Browser / ${{ matrix.suite }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [ui, 'ui:audit']
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/install-node-deps
+      - name: Install Chromium and fonts for bilingual UI fixtures
+        run: |
+          node node_modules/@playwright/test/cli.js install --with-deps chromium
+          sudo apt-get install -y fonts-noto-cjk
+      - run: npm run test:${{ matrix.suite }}

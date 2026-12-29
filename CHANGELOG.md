@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The full browser suites now run in the separate Browser Audit workflow every Tuesday or on demand. Pushes and pull requests still run the focused browser checks.
 - In light mode, the Windows Mica titlebar brightens slightly toward the white workspace while keeping the wallpaper tint visible. The Windows gallery shows the updated titlebar in both languages.
 - Both built-in Planner prompts now clarify that nodes cannot communicate with the Planner during execution.
 - The Planner and Node agents now use Pi’s default file path guidance unless isolated workspaces are enabled. With isolation enabled, both ask for project-root-relative paths.

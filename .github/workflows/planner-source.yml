@@ -303,26 +303,6 @@ jobs:
         timeout-minutes: 4
         run: node scripts/cargo.mjs test --manifest-path backend/Cargo.toml --no-default-features --features fixture --lib trusted_node_probe_never_loads -- --test-threads=1
 
-  # Run both full browser suites on Tuesdays and via Actions → Planner Source
-  # Contract → Run workflow. Locally run npm run test:ui or npm run test:ui:audit.
-  browser-audit:
-    name: Browser / ${{ matrix.suite }}
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        suite: [ui, 'ui:audit']
-    steps:
-      - uses: actions/checkout@v5
-      - uses: ./.github/actions/install-node-deps
-      - name: Install Chromium and fonts for bilingual UI fixtures
-        run: |
-          node node_modules/@playwright/test/cli.js install --with-deps chromium
-          sudo apt-get install -y fonts-noto-cjk
-      - run: npm run test:${{ matrix.suite }}
-
   macos-filesystem:
     name: macOS filesystem / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}

@@ -101,7 +101,7 @@ export const suites = {
       ...Object.keys(browserGate))],
   },
   ui: {
-    description: 'Mocked-API feature browser flows. Weekly or manually via Planner Source Contract. Requires Chromium/PI_N_BROWSER_CHANNEL.',
+    description: 'Mocked-API feature browser flows. Weekly or manually via Browser Audit. Requires Chromium/PI_N_BROWSER_CHANNEL.',
     steps: [uiTests(3,
       'background-settings-ui.test.mjs', 'workspace-ui.test.mjs', 'workspace-search-ui.test.mjs', 'sidebar-copy-prompt-ui.test.mjs',
       'manual-node-ui.test.mjs', 'workspace-changes-ui.test.mjs', 'diff-cache-version-ui.test.mjs', 'bootstrap-settings-ui.test.mjs',
@@ -114,7 +114,7 @@ export const suites = {
     )],
   },
   'ui:audit': {
-    description: 'Deep transcript and history browser flows. Weekly or manually via Planner Source Contract. Requires Chromium/PI_N_BROWSER_CHANNEL.',
+    description: 'Deep transcript and history browser flows. Weekly or manually via Browser Audit. Requires Chromium/PI_N_BROWSER_CHANNEL.',
     steps: [uiTests(3,
       '--classic-scrollbars',
       'frontend-audit.test.mjs', 'markdown-rendering-ui.test.mjs', 'provider-auth-ui.test.mjs',

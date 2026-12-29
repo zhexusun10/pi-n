@@ -77,6 +77,8 @@ pub use snapshot::{
 
 mod roots;
 mod discovery;
+mod folders;
+pub(crate) use folders::{browse_folders, FolderPage, HostFolder};
 mod slot_git;
 mod shadow;
 mod checkout;

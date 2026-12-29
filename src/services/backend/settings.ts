@@ -1,9 +1,8 @@
 import type { Config } from "../../types";
 import { resolveBackendBaseUrl } from "../apiBase";
-import { waitForRetry } from "../apiClient";
 import { DesktopBackendError, isProtocolMismatch } from "../apiErrors";
 import { isTauriDesktop } from "../desktopPlatform";
-import { RequestTimeoutError } from "../requestTimeout";
+import { RequestTimeoutError, waitForRetry } from "../requestTimeout";
 import { request } from "./request";
 import { settingsDefaults } from "../configFields";
 import { wireId } from "../snapshotDelta";

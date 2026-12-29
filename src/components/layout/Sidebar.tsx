@@ -2,10 +2,11 @@ import { conversationTitle } from "../../features/conversation/domain/conversati
 import { t } from "../../i18n";
 import React, { useState } from "react";
 import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/react";
-import { Plus, Settings2, Moon, Sun, Trash2, Copy, Hash, Split, Forward, Loader2, createLucideIcon, RotateCcw, Search, Pin, PinOff, Check, ChevronDown, FileDiff } from "lucide-react";
-import { DEFAULT_PIN_DOT_COLOR, PIN_DOT_COLORS, type PinDotColor, type PlanMode, type ProjectItem } from "../../types";
+import { Plus, Settings2, Moon, Sun, Trash2, Copy, Hash, Split, Forward, createLucideIcon, RotateCcw, Search, Pin, PinOff, Check, ChevronDown, FileDiff } from "lucide-react";
+import { DEFAULT_PIN_DOT_COLOR, PIN_DOT_COLORS, type PinDotColor, type PlanMode, type ProjectItem, type WorkspaceDirectory } from "../../types";
 import { readStorageString, STORAGE_KEYS, storedPinColor, writeStorageString } from "../../services/appStorage";
 import { toggleDarkMode, useCompileModeHidden, useDarkMode, useThemePreference } from "../../services/displayPreferences";
+import { AddWorkspaceButton } from "./AddWorkspaceButton";
 import { SidebarFrame, type SidebarCollapse } from "./SidebarFrame";
 import { ProviderUsageRings } from "./ProviderUsageRings";
 import type { RunIndicator } from "../../services/runIndicators";
@@ -17,7 +18,8 @@ import { workspacePathDisplay } from "./workspacePathDisplay";
 import { RunSelectionBar } from "./RunSelectionBar";
 import { RunGroupHeading } from "./RunGroupHeading";
 import { hasRunHeading, useSidebarRunWindow } from "./useSidebarRunWindow";
-import { NewSectionDialog, RunSectionAction } from "./RunSectionAction";
+import { RunSectionAction } from "./RunSectionAction";
+import { LazyNewSectionDialog } from "../modals/lazyDialogs";
 import { ListChecks } from "lucide-react";
 import { useSidebarPreview } from "./SidebarPreview";
 import { WorkspaceHoverPreview } from "./WorkspaceHoverPreview";
@@ -499,7 +501,7 @@ interface SidebarProps {
   readLocalStatus: ReadLocalStatus;
   onSelectProject: (proj: ProjectItem) => void;
   onOpenLocalChanges: (project: ProjectItem) => void;
-  onOpenProject: () => void;
+  onOpenProject: (directory?: WorkspaceDirectory) => void;
   onRemoveProject: (project: ProjectItem) => void;
   onArchiveProject: (project: ProjectItem) => void;
   onUnarchiveProject: (project: ProjectItem) => void;
@@ -563,7 +565,7 @@ function ThemeButton() {
   const Icon = dark ? Moon : Sun;
   return (
     <button type="button" className="sidebar-theme-btn" onClick={toggleDarkMode} aria-label={label} aria-description={description}>
-      <Icon size={dark ? 17 : 16} aria-hidden="true" />
+      <Icon size={17} aria-hidden="true" />
     </button>
   );
 }
@@ -1094,8 +1096,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
         menuOpen={projectContextMenu?.project.path === proj.path}
         onClick={() => onSelectProject(proj)}
         onPointerDown={(event) => {
-          if (!onReorderProjects) return;
-          projectDrag.startDrag(event, index, { minIndex: 0, maxIndex: visibleProjects.length - 1 });
+          projectDrag.startPress(event, index, onReorderProjects ? { minIndex: 0, maxIndex: visibleProjects.length - 1 } : null);
         }}
         onContextMenu={openMenu}
       >
@@ -1156,9 +1157,9 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           onLoadRun(id);
         }}
         onPointerDown={(event) => {
-          // Reserve touch swipes for scrolling.
-          if (selection || !onReorderRuns || event.pointerType === "touch") return;
-          runDrag.startDrag(event, index, dragBounds);
+          if (!canOpenMenu) return;
+          const reorder = !selection && onReorderRuns && event.pointerType !== "touch";
+          runDrag.startPress(event, index, reorder ? dragBounds : null);
         }}
         selected={isChosen}
         busy={isLoadingThisRun}
@@ -1305,18 +1306,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
         listId={projectsListId}
         toggleLabel={projectsCollapsed ? t("展开项目列表") : t("收起项目列表")}
         onToggle={toggleProjectsCollapsed}
-        addAction={(
-          <button
-            type="button"
-            className="sidebar-add-btn icon-tiny-btn"
-            aria-label={t("添加或打开本地 Git 仓库")}
-            onClick={onOpenProject}
-            disabled={isOpeningProject}
-            aria-busy={isOpeningProject}
-          >
-            {isOpeningProject ? <Loader2 size={16} className="sidebar-btn-spin" /> : <Plus size={17} />}
-          </button>
-        )}
+        addAction={<AddWorkspaceButton busy={isOpeningProject} onOpen={onOpenProject} />}
       >
         <button
           type="button"
@@ -1325,7 +1315,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           aria-pressed={showArchivedProjects}
           onClick={toggleArchivedProjects}
         >
-          <ArchiveDrawer size={16} />
+          <ArchiveDrawer size={15} />
         </button>
       </SidebarSectionHeader>
 
@@ -1386,11 +1376,11 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           aria-pressed={showArchivedRuns}
           onClick={toggleArchivedRuns}
         >
-          <ArchiveDrawer size={16} />
+          <ArchiveDrawer size={15} />
         </button>
         <button type="button" className="icon-tiny-btn" aria-label={t("选择对话")}
           disabled={!selectableIds.length} onClick={beginSelection}>
-          <ListChecks size={16} />
+          <ListChecks size={15} />
         </button>
         {onOpenSearch && (
           <button
@@ -1399,7 +1389,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             aria-label={t("搜索当前项目对话 (⌘G / Ctrl+G)")}
             onClick={onOpenSearch}
           >
-            <Search size={15} />
+            <Search size={14} />
           </button>
         )}
       </SidebarSectionHeader>}
@@ -1546,7 +1536,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
 
       <AnimatePresence>
         {newSectionIds && (
-          <NewSectionDialog key="new-section" names={sectionNames} onClose={() => setNewSectionIds(null)}
+          <LazyNewSectionDialog key="new-section" names={sectionNames} onClose={() => setNewSectionIds(null)}
             onCreate={name => moveToSection(newSectionIds, name)} />
         )}
       </AnimatePresence>

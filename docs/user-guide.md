@@ -597,6 +597,8 @@ Native environment support is **experimental**. There is no user environment-mod
 3. The workbench remembers the switch across restarts and retries after network interruptions. Signing out in Provider settings disconnects the current account but leaves the switch on. Signing back in reconnects automatically. Each account and organization has its own bookmark; switching back restores that link. The settings and registration IDs are stored in `radius.json` in the workbench data directory, not in Pi's credential store.
 4. Turn the switch off locally to disconnect and prevent automatic reconnection. Disconnecting does not cancel submitted tasks.
 
+On a phone, long-press a sidebar card for its menu. To add a workspace, tap **+** next to **Workspace**, browse from the host's home folder, then choose **Add**. Tap the path to jump to a folder directly.
+
 The link opens the browser workbench on the same backend, not a separate A2A conversation or Pi Roam server. Runs and files belong to the host. Both devices discover conversations and their workspaces from the same Run history. A new remote browser starts in the most recently updated project. The active selection, personal ordering and unsent drafts stay local to each device. Source builds serve the compiled frontend, not the Vite dev server: run `npm run build` after frontend or API changes.
 
 **Trust boundary:** Radius relays requests and responses. Only the connected account in the same organization is admitted, but that account can operate the entire workbench, including tools and the terminal. This is not read-only sharing. Do not share the account or forward the backend port.

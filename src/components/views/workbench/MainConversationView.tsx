@@ -28,6 +28,7 @@ import { PlanningActivity } from "../../PlanningActivity";
 import { PlannerTranscript } from "../../PlannerTranscript";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { plannerContinuation } from "../../../services/planningRecovery";
+import { editableOpeningExecution } from "../../../features/conversation/application/editTarget";
 import { directRecovery } from "../../../features/conversation/domain/nodeRecovery";
 import type { ComposerDestination } from "../../../features/conversation/domain/composerTarget";
 import type { ComposerDrafts } from "../../../services/composerDrafts";
@@ -256,6 +257,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
       ? firstEvent.timestamp : plannerTurnHistory[0]?.createdAt);
   const recovery = directRecovery(state);
   const missingHost = recovery?.action === "reinvoke" || recovery?.action === "new";
+  const canEditOpening = !inherited && !!editableOpeningExecution(serialExecutions);
   const latestSerialTurn = serialTurns.at(-1);
   const latestFollowUp = latestSerialTurn && !latestSerialTurn.isInitial && latestSerialTurn.userMessage.delivery !== "steered"
     ? latestSerialTurn : undefined;
@@ -300,7 +302,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                         editSession={editingMessage} editing={editingMessage?.message.id === turn.userMessage.id}
                         draft={editPrefillText ?? ""}
                         onDraftChange={onEditPrefillTextChange ?? (() => { })}
-                        onEdit={onEditMessageSubmit && onEditMessage && (turn.isInitial ? !inherited : canEditFollowUp(turn.userMessage))
+                        onEdit={onEditMessageSubmit && onEditMessage && (turn.isInitial ? canEditOpening : canEditFollowUp(turn.userMessage))
                           ? () => onEditMessage(turn.userMessage!) : undefined}
                         onCancel={() => onCancelEditMessage?.()}
                         onSend={(value, edit) => onEditMessageSubmit ? onEditMessageSubmit(turn.userMessage!, value, edit) : false}

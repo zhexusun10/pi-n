@@ -1,6 +1,6 @@
 import { t } from "../../../i18n";
 import { executionIdForMessage, nodeConversationExecutions } from "../../../services/conversationBranch";
-import type { ChatMessage, Snapshot } from "../../../types";
+import type { ChatMessage, Execution, Snapshot } from "../../../types";
 import { executionDestination } from "../domain/composerTarget";
 import type { MessageEdit } from "./submission";
 
@@ -33,11 +33,18 @@ export function mergerEditTarget(state: Snapshot, edit: MessageEdit, node: strin
   return current;
 }
 
+// Edit sessions freeze their selector when opened. Don't offer an editor
+// that would remain unavailable even after the first attempt settles.
+export function editableOpeningExecution(executions: readonly Execution[]) {
+  const first = executions[0];
+  return first && ["completed", "failed", "paused"].includes(first.status) ? first : undefined;
+}
+
 /** An edit never follows equal text to another writer. */
 export function nodeEditTarget(state: Snapshot, node: string, message: ChatMessage, opening: boolean) {
   if (opening) {
-    const first = nodeConversationExecutions(state, node)[0];
-    if (!first || !["completed", "failed", "paused"].includes(first.status)) {
+    const first = editableOpeningExecution(nodeConversationExecutions(state, node));
+    if (!first) {
       throw new Error(t("请等待当前执行结束后再修改初始消息。"));
     }
     return { node, executionId: first.id, oldText: state.originalGoal };

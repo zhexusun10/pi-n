@@ -14,7 +14,7 @@ import { startSnapshotPolling } from "../src/services/snapshotPolling.ts";
 import { dispatchSnapshotChangedForTest, setRuntimeEventsConnectedForTest } from "../src/services/runtimeEvents.ts";
 import { resetApiBaseForTest } from "../src/services/apiBase.ts";
 import { applySnapshotDelta } from "../src/services/snapshotDelta.ts";
-import { RunNotFoundError } from "../src/services/apiErrors.ts";
+import { CompletedWithoutResultError, RunNotFoundError } from "../src/services/apiErrors.ts";
 import { runQueries } from "../src/services/backend/runs.ts";
 import { captureDecision, sameVisit } from "../src/lib/runCapabilities.ts";
 import { plannerContinuation } from "../src/services/planningRecovery.ts";
@@ -548,6 +548,48 @@ test("a new backend can project Direct recovery at the last running cursor", () 
     assert.equal(store.commit(live, { since: old }), false);
     assert.equal(store.commit(live), false, "the new projection is now the ordering base");
   }
+});
+
+test("Direct Stop before admission reads back a confirmed Stop without repeating it", async () => {
+  const starts = createRunStarts();
+  const opening = starts.beginRun("serial");
+  assert.ok(opening.provisionalId);
+  const preview: Snapshot = { ...emptySnapshot, planType: "serial", runId: opening.provisionalId };
+  const store = new RunSnapshotStore(preview);
+  const admitted = directSnapshot("admitted");
+  const paused: WireSnapshot = {
+    ...admitted, ...runFixture(admitted.runId, 3, { direct: "resume", canResume: true, allow: ["resume"] }),
+    phase: "paused", paused: true,
+    nodes: { task: { ...admitted.nodes.task, pendingWork: undefined, canResume: true } },
+  };
+  const calls: unknown[] = [];
+  let stop!: RunInterrupt;
+  function Harness() {
+    stop = useRunInterrupt(preview, { starts, routeType: "serial" }, store, {
+      control: async (action, fields) => {
+        calls.push([action, fields]);
+        throw new CompletedWithoutResultError();
+      },
+      snapshotForRun: async (id, signal) => {
+        calls.push(["read", id]);
+        assert.equal(signal, store.connection);
+        return paused;
+      },
+    }, { foregroundGeneration: { current: 0 }, setError: error => assert.fail(String(error)) });
+    return null;
+  }
+  renderToStaticMarkup(createElement(Harness));
+  const stopping = stop();
+  assert.deepEqual(calls, []);
+  opening.confirm(admitted.runId);
+  store.commit(admitted, { view: "select" });
+  opening.finish();
+  await stopping;
+  assert.deepEqual(calls, [
+    ["stop", { runId: admitted.runId, directStartIndex: 0, directStartSequence: 0 }],
+    ["read", admitted.runId],
+  ]);
+  assert.equal(store.getView().phase, "paused");
 });
 
 test("Direct Stop keeps the clicked slot across a rename and Started", async () => {

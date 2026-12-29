@@ -3,8 +3,8 @@ import type { WorkspaceDirectory } from "../../types";
 import { getTauriInvoke } from "../desktopPlatform";
 import { metadata } from "./metadata";
 
-const inspectWorkspace = (path?: string | null) =>
-  metadata("detect_repository", { path: path || null });
+const inspectWorkspace = (path?: string | null, signal?: AbortSignal) =>
+  metadata("detect_repository", { path: path || null }, signal);
 
 export const repositoryApi = {
   async repositoryStatus(repository: string, signal?: AbortSignal, includeBranch = false) {
@@ -24,6 +24,9 @@ export const repositoryApi = {
   syncWorkspaceBranch: (repository: string, branch: string, upstream: string, operation: "fetch" | "pull", signal: AbortSignal) =>
     metadata("sync_workspace_branch", { repository, branch, upstream, operation }, signal),
   inspectWorkspace,
+  browseFolders(path: string | undefined, after: string | undefined, signal: AbortSignal) {
+    return metadata("browse_folders", { path, after }, signal);
+  },
   async pickRepository(): Promise<WorkspaceDirectory | null> {
     const invoke = getTauriInvoke();
     if (invoke) {

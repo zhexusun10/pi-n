@@ -60,8 +60,10 @@ export function toolOutcome(event: ToolEnd, knownName?: string) {
   // isError is the engine's verdict. Process metadata and nested diagnostics
   // may explain it, but must not replace it. Stops have no delivered result.
   const hasVerdict = typeof event.isError === "boolean";
-  const failed = phase !== "stopped" && event.isError === true;
-  const status = !hasVerdict || phase === "stopped" ? "interrupted" : failed ? "error" : receipt ? "background" : "success";
+  const stopped = phase === "stopped" ||
+    (phase === undefined && toolName === "bash" && details?.bashStatus === "cancelled" && event.isError === true);
+  const failed = !stopped && event.isError === true;
+  const status = !hasVerdict || stopped ? "interrupted" : failed ? "error" : receipt ? "background" : "success";
 
   function keepsBody(item: TranscriptItem) {
     return ((receipt || !hasVerdict) && !!item.toolBodyKind) || (kind === "result" && item.toolBodyKind === "message");

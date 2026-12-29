@@ -8,7 +8,7 @@ import { sameMergerTarget } from "../../lib/actor";
 import { selectedMergerTarget, latestMergerFor, mergerTargetFor } from "../../lib/graphNodeIdentity";
 import { plannerSteerOwner, requestKey } from "../../lib/steerDelivery";
 import { submissionId, type ComposerSubmission } from "./application/submission";
-import { deliverExecutionInput, executionSubmission, needsReadBack } from "./application/executionDelivery";
+import { deliverExecutionInput, executionSubmission, needsReadBack, recoverQueuedSend } from "./application/executionDelivery";
 import { conversationCursor, executionDestination, type ComposerDestination } from "./domain/composerTarget";
 import type { QueueOwner, QueuedMessageSelection } from "../../services/composerDrafts";
 import { indexConversationBranch } from "../../services/conversationBranch";
@@ -315,7 +315,13 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
       throw new Error(t("执行记录与请求不匹配"));
     }
     const generation = foregroundGeneration.current;
-    const result = await conversation.withdrawMessages(owner, requestId, queued);
+    const connection = snapshots.connection;
+    const result = await conversation.withdrawMessages(owner, requestId, queued).catch(async error => {
+      // A withdrawal needs its own draft receipt, not evidence of delivery.
+      if (queued?.action !== "send") throw error;
+      const snapshot = await recoverQueuedSend(error, conversation, owner, queued.id, connection, snapshots.isDeleted);
+      return { snapshot, messages: [] };
+    });
     if (result.snapshot) publishRunReceipt(result.snapshot, { runId: owner.runId, generation }, { mode: "composer" });
     else void readBack(owner.runId, generation);
     return result.messages;

@@ -4,7 +4,10 @@ import { CompletedWithoutResultError, hasUnknownOutcome } from "../../../service
 import type { ComposerDestination } from "../domain/composerTarget";
 import type { ComposerSubmission } from "./submission";
 import type { ConversationPort } from "../../../services/conversationCommands";
-import { indexExecutionEvents, mergerContinuationReceipt } from "../../../services/executionIndex";
+import { indexExecutionEvents, mergerContinuationReceipt, queuedMessageStatus } from "../../../services/executionIndex";
+import type { QueueOwner } from "../../../services/composerDrafts";
+import { waitForRetry } from "../../../services/requestTimeout";
+import { readConfirmedRun } from "./runPublication";
 import type { ChatMessage, GraphEvent, Snapshot } from "../../../types";
 
 type Target = Extract<ComposerDestination, { kind: "intervene" | "steer" | "continue" }>;
@@ -22,6 +25,22 @@ export function executionSubmission(message: ChatMessage, destination: Target, r
 
 export function needsReadBack(error: unknown) {
   return error instanceof CompletedWithoutResultError || hasUnknownOutcome(error);
+}
+
+// Pi acknowledges the queued prompt before its user message_start can be
+// recorded. Only retry reads of that same pending input, never the send.
+export async function recoverQueuedSend(error: unknown, conversation: Pick<ConversationPort, "snapshotForRun">,
+  owner: QueueOwner, id: string, connection: AbortSignal, isDeleted: (runId: string) => boolean) {
+  for (const delay of [0, 100, 200, 400, 800]) {
+    if (delay) await waitForRetry(delay, connection).catch(() => { throw error; });
+    if (isDeleted(owner.runId)) throw error;
+    const snapshot = await readConfirmedRun(error, conversation, owner.runId, connection);
+    if (isDeleted(owner.runId)) throw error;
+    const status = queuedMessageStatus(snapshot, owner, id);
+    if (status === "consumed") return snapshot;
+    if (status !== "queued" && status !== "submitted" && status !== "accepted") break;
+  }
+  throw error;
 }
 
 type Delivery =

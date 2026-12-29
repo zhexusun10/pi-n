@@ -4,11 +4,12 @@ import { motion, useIsPresent, useReducedMotion } from "motion/react";
 import { useDialogFocus } from "../../hooks/useDialogFocus";
 import { dialogVeilMotion } from "./dialogMotion";
 
-export function ConfirmSurface({ children, className, titleId, descriptionId, onClose, initialFocus = null }: {
+export function ConfirmSurface({ children, className, titleId, descriptionId, onClose, initialFocus = null, role = "alertdialog" }: {
   children: ReactNode;
   className?: string;
   titleId: string;
-  descriptionId: string;
+  descriptionId?: string;
+  role?: "dialog" | "alertdialog";
   onClose: () => void;
   initialFocus?: string | null;
 }) {
@@ -31,7 +32,7 @@ export function ConfirmSurface({ children, className, titleId, descriptionId, on
         className={className ? `confirm-dialog ${className}` : "confirm-dialog"}
         ref={dialogRef}
         tabIndex={-1}
-        role="alertdialog"
+        role={role}
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={descriptionId}

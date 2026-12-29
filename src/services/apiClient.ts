@@ -9,7 +9,7 @@ import { BROWSER_API_MEDIA_TYPE, type ApiCommand, type OperationOutcome, type Op
 import { ApiRequestError, CompletedWithoutResultError, DesktopBackendError, isTransientReadError, ReadTransportError, responseError } from './apiErrors';
 import { isTauriDesktop } from './desktopPlatform';
 import { enableRuntimeEvents } from './runtimeEvents';
-import { awaitWithSignal, withRequestTimeout, throwIfAborted } from './requestTimeout';
+import { awaitWithSignal, waitForRetry, withRequestTimeout, throwIfAborted } from './requestTimeout';
 
 export function requestContract(command: string, body: Record<string, unknown> = {}) {
   const contract = findContract(command, body);
@@ -253,15 +253,6 @@ function prepareOperation(command: ApiCommand, body: Record<string, unknown>, op
     get dispatched() { return dispatched; },
     get verifiedRequest() { return binding?.verified; },
   };
-}
-
-export function waitForRetry(delay: number, signal?: AbortSignal): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const cancel = () => { clearTimeout(timer); reject(signal?.reason ?? new DOMException('Cancelled', 'AbortError')); };
-    const timer = setTimeout(() => { signal?.removeEventListener('abort', cancel); resolve(); }, delay);
-    if (signal?.aborted) cancel();
-    else signal?.addEventListener('abort', cancel, { once: true });
-  });
 }
 
 export async function retryLookupRead<T>(send: () => Promise<T>, signal?: AbortSignal): Promise<T> {

@@ -59,7 +59,6 @@ function UsageGlyph({ provider, usage }: { provider: UsageProvider; usage?: Prov
   const { weekly, fiveHour } = usage ?? {};
   const codex = provider === "openai-codex";
   const single = weekly && fiveHour ? null : weekly ?? fiveHour;
-  // Convert 1.4 CSS pixels to viewBox units without changing the dash spacing.
   const strokeWidth = 1.4 * 24 / 18;
   return (
     <svg width="19" height="19" viewBox="0 0 24 24" strokeWidth={strokeWidth} aria-hidden="true">

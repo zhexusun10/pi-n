@@ -3,7 +3,7 @@ import { mergerTargetFor } from "../lib/graphNodeIdentity";
 import type { ChatMessage, GraphEvent, Snapshot } from "../types";
 import type { DeliveryDisplay } from "./apiContract.generated";
 import { isExecutionSteer, isSteerReceipt, recordedInputs, requestKey, requireExecutionDelivery, requireQueuedInput } from "../lib/steerRecords";
-import type { ExecutionQueue, PlannerQueue } from "./composerDrafts";
+import type { ExecutionQueue, PlannerQueue, QueueOwner } from "./composerDrafts";
 import { verifiedEventPrefix } from "./snapshotDelta";
 
 export type PlannerSteerStatus = NonNullable<ChatMessage["plannerSteerStatus"]>;
@@ -221,6 +221,14 @@ export function plannerSteerReceipt(snapshot: Pick<Snapshot, "runId" | "events" 
   const row = snapshot?.runId === owner.runId ? indexExecutionEvents(snapshot).planner.get(id) : undefined;
   const match = row?.submission.planning_id === owner.planningId ? row : undefined;
   return { recorded: !!match, status: match?.status, error: match?.receipt?.error };
+}
+
+export function queuedMessageStatus(snapshot: Snapshot, owner: QueueOwner, id: string) {
+  if (snapshot.runId !== owner.runId) return;
+  if (owner.planningId !== undefined) return plannerSteerReceipt(snapshot, owner, id).status;
+  const index = indexExecutionEvents(snapshot);
+  const sent = index.steers.get(owner.executionId)?.find(event => event.request_id === id && event.node === owner.node);
+  return sent && index.deliveryFor(sent)?.status;
 }
 
 // No Run or snapshot ownership: only verified immutable event histories and

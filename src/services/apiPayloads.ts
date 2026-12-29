@@ -160,6 +160,7 @@ export interface Results {
   HookArtifacts: HookArtifacts[];
   OptionalWorkspaceDirectory: Wire.WorkspaceDirectory | null;
   PickResult: Wire.PickResult;
+  FolderPage: Wire.FolderPage;
   RepositoryStatus: Workspace & {
     valid: boolean; error: string | null; directOnly: boolean; missing: boolean;
     branchStatus?: Wire.GitBranchStatus | null; localChangeCount?: number | null;

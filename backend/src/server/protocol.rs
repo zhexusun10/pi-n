@@ -29,6 +29,8 @@ fn declarations() -> impl Iterator<Item = String> {
         crate::environment::Capabilities::decl(),
         workspace::WorkspaceDirectory::decl(),
         workspace::PickResult::decl(),
+        workspace::HostFolder::decl(),
+        workspace::FolderPage::decl(),
         branch_status::BranchStatus::decl(),
         project_discovery::SkillItem::decl(),
         runtime::ManualNodeConfirmation::decl(),

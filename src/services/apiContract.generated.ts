@@ -91,6 +91,8 @@ export type HostPreflight = { gitAvailable: boolean, gitPath?: string, gitError?
 export type EnvironmentCapabilities = { platform: string, arch: string, nativeWorkspace: boolean, fixedPhysicalLayout: boolean, namespaceLayout: boolean, basicSnapshots: boolean, extendedMetadata: boolean, sharedWorkingLayers: boolean, fullSystemSnapshot: boolean, gpuVerified: boolean, resourceQuotas: boolean, cpuQuota: boolean, memoryQuota: boolean, deviceLeases: boolean, storage: string, };
 export type WorkspaceDirectory = { path: string, name: string, directOnly?: boolean, };
 export type PickResult = { supported: boolean, repository: WorkspaceDirectory | null, cancelled: boolean, };
+export type HostFolder = { name: string, path: string, };
+export type FolderPage = { path: string, parent: string | null, folders: Array<HostFolder>, more: boolean, };
 export type GitBranchStatus = { branch: string | null, commit: string | null, upstream: string | null, ahead: number | null, behind: number | null, defaultBranch: string | null, };
 export type SkillItem = { name: string, description: string, path: string, scope: 'workspace' | 'global' | 'builtin', };
 export type ManualNodeConfirmation = { id: string, revision: number, head: string | null, executionId: string, };
@@ -205,6 +207,7 @@ export type InputFields = {
   HookArtifacts: { repository: string; hookIds: string[] };
   WorkspaceTarget: { repository: string };
   DetectRepository: { path?: string | null };
+  BrowseFolders: { path?: string; after?: string };
   RepositoryStatus: { repository: string; includeBranch?: boolean; includeLocalChangeCount?: boolean };
   BranchSync: { repository: string; branch: string; upstream: string };
   OptionalRepository: { repository?: string };
@@ -240,8 +243,8 @@ type CheckRunVocabulary = [
 ];
 
 export const API_MAJOR = 1;
-export const API_CONTRACT_ID = "48afb50a10df800c1283681bf9f5c68c41ae13a623a600b68b330e387fe275ab";
-export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v1.48afb50a10df800c1283681bf9f5c68c41ae13a623a600b68b330e387fe275ab+json";
+export const API_CONTRACT_ID = "7127bb3d07ddd764e998865b45b7e3c9ed523b059fef18e31c6fad6e816de20d";
+export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v1.7127bb3d07ddd764e998865b45b7e3c9ed523b059fef18e31c6fad6e816de20d+json";
 
 export const CONTROL_FORMS = {"approve":[{"optional":[],"required":["draftSequence"]}],"cancel":[{"optional":[],"required":[]}],"continue_merger":[{"optional":["images","literalSlash","streamingBehavior"],"required":["node","executionId","requestId","instruction"]}],"interrupt_steer":[{"optional":["images","literalSlash","streamingBehavior"],"required":["node","executionId","requestId","instruction"]}],"interrupt_steer_planner":[{"optional":["images","literalSlash","streamingBehavior"],"required":["planningId","requestId","instruction"]}],"intervene":[{"optional":["branchSequence","images","literalSlash","streamingBehavior","commandInstance"],"required":["node","requestId","instruction"]},{"optional":["images","literalSlash","streamingBehavior","commandInstance"],"required":["node","requestId","instruction","executionId"]}],"pause":[{"optional":[],"required":[]}],"reject":[{"optional":[],"required":["draftSequence"]}],"resolve":[{"optional":[],"required":["node","recoverySequence"]}],"resume":[{"optional":[],"required":["recoverySequence"]}],"resume_after_intervention":[{"optional":[],"required":["recoverySequence"]}],"resume_node":[{"optional":[],"required":["node","recoverySequence"]}],"retry_publication":[{"optional":[],"required":["recoverySequence"]}],"steer":[{"optional":["images","literalSlash","streamingBehavior"],"required":["node","executionId","requestId","instruction"]}],"steer_planner":[{"optional":["images","literalSlash","streamingBehavior"],"required":["planningId","requestId","instruction"]}],"stop":[{"optional":[],"required":[]},{"optional":["node"],"required":["executionId"]},{"optional":[],"required":["directStartIndex","directStartSequence"]}],"stop_merger":[{"optional":[],"required":["node","executionId"]}],"stop_planner":[{"optional":[],"required":["planningId"]}]} as const;
 export const COMMAND_CONTRACTS = {
@@ -254,6 +257,7 @@ export const COMMAND_CONTRACTS = {
   "ambient_hook_runs": {"":{"policy":{"identity":"read","bounded":true,"mutatesSnapshot":false},"input":"WorkspaceTarget","result":"HookRuns","handler":"Json","view":"None","compactProjection":null,"retry":"Read"}},
   "bootstrap": {"":{"policy":{"identity":"read","bounded":true,"mutatesSnapshot":false},"input":"Empty","result":"Bootstrap","handler":"Json","view":"Bootstrap","compactProjection":null,"retry":"Read"}},
   "branch_conversation": {"":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":true},"input":"Fork","result":"ForkSnapshot","handler":"Json","view":"Fork","compactProjection":"snapshot","retry":"StatusOnly"}},
+  "browse_folders": {"":{"policy":{"identity":"read","bounded":true,"mutatesSnapshot":false},"input":"BrowseFolders","result":"FolderPage","handler":"Json","view":"None","compactProjection":null,"retry":"Read"}},
   "cancel_result": {"":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":false},"input":"RunTarget","result":"CancellationRequested","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"}},
   "clear_history": {"":{"policy":{"identity":"connectionToken","bounded":false,"mutatesSnapshot":true},"input":"Empty","result":"Null","handler":"Json","view":"None","compactProjection":null,"retry":"StatusOnly"}},
   "compile_graph": {"":{"policy":{"identity":"read","bounded":true,"mutatesSnapshot":false},"input":"CompileGraph","result":"CompiledPlan","handler":"Json","view":"None","compactProjection":null,"retry":"Read"}},

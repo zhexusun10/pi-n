@@ -592,6 +592,20 @@ test("an unchanged message retries from its original turn even when later turns 
   assert.deepEqual(effects, ["run", "repository", "snapshot", "messages", "cancel", "resume"]);
 });
 
+test("Direct keeps the managed file when clearing a caption but never sends a badge alone", async t => {
+  const mention = "@/data/attachment-inputs/00000000-0000-4000-8000-000000000001/notes.txt";
+  const turn = { ...message, id: "follow", node: "task", executionId: "writer", files: [{ name: "notes.txt" }] };
+  const receipt = { ...state, executions: [executionFixture({ id: "writer" })] };
+  const edit = t.mock.method(conversationApi, "editNode", async (_input: Parameters<typeof conversationApi.editNode>[0]) => receipt);
+  const { actions } = fixture({ state: receipt });
+  assert.equal(await actions.handleEditMessageSubmit(turn, " ", bodyEdit([])), false);
+  const text = mention + " Read this";
+  assert.equal(await actions.handleEditMessageSubmit({ ...turn, text }, " ", bodyEdit([])), true);
+  assert.equal(edit.mock.callCount(), 1);
+  assert.equal(edit.mock.calls[0].arguments[0].oldText, text);
+  assert.equal(edit.mock.calls[0].arguments[0].instruction, mention);
+});
+
 test("an image-only edit sends empty text but removing the last image rejects an empty edit", async t => {
   const receipt = { ...state, executions: [executionFixture({ id: "first" })] };
   const images: ImageAttachment[] = [{ type: "image", mimeType: "image/png", data: "AAAA" }];

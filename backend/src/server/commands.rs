@@ -706,6 +706,9 @@ static COMMANDS: &[Command] = &[
     json("detect_repository", Primary, READ, Input::DetectRepository, Shape::OptionalWorkspaceDirectory, |r| {
         value(detect_repository(r.arg("path")?)?)
     }),
+    json("browse_folders", Primary, READ, Input::BrowseFolders, Shape::FolderPage, |r| {
+        value(crate::workspace::browse_folders(r.arg("path")?, r.arg("after")?)?)
+    }),
     json("pick_repository", Primary, WRITE, Input::Empty, Shape::PickResult, |_| {
         value(crate::workspace::pick_repository()?)
     }),

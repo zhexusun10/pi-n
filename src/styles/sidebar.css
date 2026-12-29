@@ -566,6 +566,9 @@
 
 .project-workspace-item,
 .run-item {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
   --sidebar-title-color: var(--sidebar-text-inactive);
   font-size: 14px;
   /* Align card text with the headings, accounting for the drag border. */

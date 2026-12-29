@@ -11,6 +11,7 @@ import { MessageTime } from "../MessageTime";
 import { useSmoothStreamText } from "../../hooks/useSmoothStreamText";
 import { markTextPaint, type TurnTiming } from "../../services/turnTiming";
 import { parseMessageAttachmentsAndText } from "../../utils/messageAttachments";
+import { findManagedAttachmentMentions } from "../../utils/attachmentPath";
 import { AttachmentCard } from "../../utils/attachmentUtils";
 import { LazyImagePreviewModal, type PreviewImageItem } from "../modals/lazyDialogs";
 import { ImageContextMenu } from "../ui/ImageContextMenu";
@@ -371,8 +372,10 @@ export function EditableUserBubble({
     restoreFocusAfterEdit();
   }, [editing, showEditor, submitting]);
 
-  // Confirming the original message retries from the same conversation turn.
-  const hasContent = draft.trim().length > 0 || previewImages.length > 0;
+  // The editor hides managed file references but the replacement keeps them.
+  // Display-only badges alone cannot supply a message.
+  const hasContent = !!draft.trim() || previewImages.length > 0 ||
+    (editing && findManagedAttachmentMentions(original?.text ?? text).length > 0);
 
   const handlePaste = (event: React.ClipboardEvent<HTMLTextAreaElement>) => {
     if (disabled || submittingRef.current) return;
@@ -486,7 +489,7 @@ export function EditableUserBubble({
   const submit = async () => {
     const value = draft.trim();
     const currentEditImages = editImagesRef.current;
-    if ((!value && !currentEditImages.length) || disabled || editRestriction || submittingRef.current) return;
+    if (!hasContent || disabled || editRestriction || submittingRef.current) return;
     const editor = editingRef.current;
     const isCurrent = () => mountedRef.current && editingRef.current === editor;
     const submission = beginSubmission("edit", { kind: "body" as const, session, isCurrent }, isCurrent, captureView);

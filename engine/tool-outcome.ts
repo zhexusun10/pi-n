@@ -23,6 +23,7 @@ export interface ExecutionFacts {
   readonly status: typeof EXECUTION.tool.execution[number];
   readonly exitCode: number | null;
   readonly truncated?: boolean;
+  readonly cancelled?: true;
   readonly recoverable?: true;
   readonly replacement?: true;
 }
@@ -68,9 +69,13 @@ export function executionFacts(name: string, result: Result, isError: boolean,
   const timeout = details?.bashStatus === 'timed_out' ||
     (rejection?.type === 'text' && bashFailure(rejection.text) === 'timed_out');
   const failed = isError || details?.bashStatus === 'failed' || (exitCode !== null && exitCode !== 0);
+  // Pi wraps a foreground abort like any other thrown error. Require both
+  // the caller's cancellation and the native rejection, never command output.
+  const cancelled = source?.aborted && exitCode === null && !timeout && rejection?.type === 'text' &&
+    /(?:^|\n\n)(?:Command|Operation) aborted$/.test(rejection.text);
   const truncated = limit ?? native?.truncated;
   return { status: timeout ? 'timed_out' : failed ? 'failed' : 'completed', exitCode,
-    ...(typeof truncated === 'boolean' ? { truncated } : {}) };
+    ...(cancelled && { cancelled: true }), ...(typeof truncated === 'boolean' ? { truncated } : {}) };
 }
 
 // Honor Pi's explicit recovery of a reported error, never a failed execution
@@ -87,6 +92,13 @@ export function decide(execution: ExecutionFacts, filtered: { result: Result; fa
   return decision;
 }
 
+// These fields control transcript verdicts. Only the host may set them,
+// including when an extension replaces the built-in executor by name.
+export function isHostToolStatus(name: string, key: string) {
+  return (name === 'bash' && key === 'bashStatus') ||
+    ((name === 'bash' || name === 'codemode') && key === 'backgroundStatus');
+}
+
 export function resolveResult(name: string, execution: ExecutionFacts, filtered: { result: Result; failed: boolean }) {
   const decision = decide(execution, filtered);
   const result = { ...filtered.result, isError: decision.verdict === 'failed' };
@@ -96,9 +108,8 @@ export function resolveResult(name: string, execution: ExecutionFacts, filtered:
     // A replacement may have its own job ID and arbitrary JSON details.
     const details = result.details as Record<string, unknown> | undefined;
     if (execution.replacement) {
-      if (details?.backgroundStatus !== undefined) {
-        const { backgroundStatus: _status, ...rest } = details;
-        result.details = rest;
+      if (details && typeof details === 'object' && !Array.isArray(details)) {
+        result.details = Object.fromEntries(Object.entries(details).filter(([key]) => !isHostToolStatus(name, key)));
       }
       return { result, decision };
     }
@@ -107,7 +118,8 @@ export function resolveResult(name: string, execution: ExecutionFacts, filtered:
       delete safe.backgroundStatus;
       delete safe.jobId;
       if (name === 'bash') {
-        safe.bashStatus = execution.status;
+        // Keep the failed verdict for the agent: cancellation is not success.
+        safe.bashStatus = execution.cancelled && !filtered.failed ? 'cancelled' : execution.status;
         safe.exitCode = execution.exitCode;
         // Pi discards structuredContent when an extension replaces only
         // text. Never restore it, but keep a retained Bash payload truthful.

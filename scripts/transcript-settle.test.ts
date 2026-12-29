@@ -140,6 +140,16 @@ test("a follow-up in the same live execution settles only the preceding unfinish
   }
 });
 
+test("interrupt-and-send renders a cancelled foreground Bash as interrupted before the next reply", () => {
+  const end = { type: "tool_execution_end", toolCallId: "bash-1", toolName: "bash", isError: true,
+    result: { content: [{ type: "text", text: "Command aborted" }], details: { bashStatus: "cancelled", exitCode: null } } };
+  const html = render([...interruptedTool, end], false);
+  assert.match(html, /tool-status interrupted/);
+  assert.doesNotMatch(html, /tool-status error/);
+  end.result.details.bashStatus = "failed";
+  assert.match(render([...interruptedTool, end], false), /tool-status error/);
+});
+
 test("interrupt-and-send settles cancelled replies without hiding genuine errors", () => {
   for (const stopReason of ["aborted", "error"]) {
     const message = { role: "assistant", stopReason, errorMessage: "This operation was aborted", content: [] };

@@ -40,6 +40,7 @@ pub(in crate::server) enum Shape {
     FileDiff,
     FileList,
     FilePreview,
+    FolderPage,
     ForkSnapshot,
     HistorySnapshotOrPreviewOrSession,
     HookArtifacts,

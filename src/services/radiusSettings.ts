@@ -17,5 +17,6 @@ export const radiusSettings = createIntegrationSettings<RadiusView, Pick<RadiusV
     revalidateReplay: (_, signal) => read(signal),
   }),
   preview: (_, { enabled }) => ({ enabled, status: enabled ? 'connecting' : 'off' }),
-  poll: view => view.enabled,
+  // Configuration acknowledges the switch before the relay handshake finishes.
+  pollDelayMs: view => !view.enabled ? null : view.status === 'connecting' ? 350 : 5000,
 });

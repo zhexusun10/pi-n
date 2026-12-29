@@ -686,6 +686,59 @@ for (const outcome of ["accepted", "queued", "replaced"]) test(
     assert.deepEqual(errors, []);
   });
 
+test("Direct opening edit waits for the first attempt to settle", async t => {
+  const { current, page, open, event, errors } = await stopFixture(t, { direct: true });
+  const [first] = current.executions;
+  await watchAttempts(page, current);
+  await open();
+  const row = page.locator(".chat-message-row.user").first();
+  await row.locator(".chat-user-message-card-wrapper").hover();
+  const edit = row.locator(".chat-message-edit-btn");
+  assert.equal(await edit.count(), 0, "a running opening cannot bind an edit target");
+  Object.assign(first, { status: "completed", completedAt: 3, after: "" });
+  current.nodes.task.status = "completed";
+  current.phase = "completed";
+  event("finished", { execution_id: first.id, head: "" });
+  const settled = event("settled").sequence;
+  Object.assign(current, runFixture(current.runId, settled, { direct: "none", turnOutcome: completed(settled) }));
+  await edit.click();
+  assert.equal(await page.locator(".chat-bubble-edit-textarea").inputValue(), current.originalGoal);
+  assert.deepEqual(errors, []);
+});
+
+test("Direct releases the composer when another window replaces the follow-up being edited", async t => {
+  const { current, page, open, composer, event, controls, errors } = await stopFixture(t, { direct: true });
+  const [writer] = current.executions;
+  Object.assign(writer, { status: "failed", failureKind: "user_paused", completedAt: 3 });
+  event("failed", { execution_id: writer.id, node: "task", error: "Execution paused by user" });
+  event("paused", { paused: true });
+  const queue = (instruction, previous) => {
+    const input = event("invalidated", { human: true, target: "task", nodes: ["task"], instruction, replaces_sequence: previous });
+    Object.assign(current, runFixture(current.runId, input.sequence, { direct: "resume", canResume: true, allow: ["resume"] }),
+      { paused: true, phase: "paused" });
+    current.executionHistory = { retiredIds: [], editSequences: [], prefixes: [], removedInputSequences: previous ? [previous] : [] };
+    Object.assign(current.nodes.task, { status: "dirty", canResume: true, pendingMessages: [{ sequence: input.sequence, instruction }] });
+    return input;
+  };
+  const original = queue("Queued follow-up");
+  await watchAttempts(page, current);
+  await open();
+  await composer.fill("Unsent draft");
+  const row = page.locator(".chat-message-row.user", { hasText: original.instruction });
+  await row.locator(".chat-user-message-card-wrapper").hover();
+  await row.locator(".chat-message-edit-btn").click();
+  const editor = page.locator(".chat-bubble-edit-textarea");
+  await editor.fill("Local edit");
+  assert.ok(await composer.isDisabled());
+  queue("Remote replacement", original.sequence);
+  await page.locator(".chat-message-row.user", { hasText: "Remote replacement" }).waitFor();
+  await editor.waitFor({ state: "detached" });
+  assert.ok(await composer.isEnabled());
+  assert.equal(await composer.inputValue(), "Unsent draft");
+  assert.deepEqual(controls, []);
+  assert.deepEqual(errors, []);
+});
+
 test("an idle Direct upload keeps its branch when another follow-up finishes first", { timeout: 30_000 }, async t => {
   const { current, page, open, composer, draft, event, controls, errors } = await stopFixture(t, { direct: true });
   const [first] = current.executions;
@@ -890,6 +943,51 @@ test("a named planner task rechecks live slash input and retires its catalog on 
     Array(2).fill(["catalog", current.runId, "planner", a.id, undefined]));
   assert.deepEqual(standalone, []);
   assert.equal(controls.length, 0);
+  assert.deepEqual(errors, []);
+});
+
+test("queued actions recover confirmed results without briefly reporting failure or repeating the action", async t => {
+  const { current, page, open, composer, draft, steer, receipt, recoveries, errors } = await stopFixture(t, { direct: true });
+  const [writer] = current.executions;
+  const recalled = steer(writer, "Recall me");
+  const sent = steer(writer, "Send me");
+  await open();
+  await composer.fill("Draft");
+  await page.evaluate(() => {
+    window.queueAlerts = [];
+    new MutationObserver(records => {
+      for (const record of records) for (const node of record.addedNodes) {
+        if (node.matches?.('[role="alert"]')) window.queueAlerts.push(node.textContent);
+      }
+    }).observe(document.body, { childList: true, subtree: true });
+  });
+  const bubble = text => page.locator(".queued-steer-message", { hasText: text });
+  await bubble(recalled.instruction).getByRole("button", { name: "Recall this message to the composer" }).click();
+  await waitFor(() => recoveries.length === 1);
+  await recoveries[0].reply(null);
+  await waitFor(() => recoveries.length === 2);
+  assert.deepEqual(recoveries[1].body, { ...recoveries[0].body, operation: "recover_withdrawal" });
+  receipt(recalled, "withdrawn");
+  await recoveries[1].reply({ snapshot: current, executionId: writer.id, messages: [{ text: recalled.instruction }] });
+  await draft("Draft\n\nRecall me");
+
+  await bubble(sent.instruction).getByRole("button", { name: "Interrupt and send this message" }).click();
+  await waitFor(() => recoveries.length === 3);
+  // The RPC acknowledgement precedes the durable user message_start.
+  // Return two still-queued projections before publishing consumption.
+  let reads = 0;
+  await page.route("**/api/snapshot", route => {
+    assert.equal(route.request().postDataJSON().runId, current.runId);
+    if (++reads === 3) receipt(sent, "consumed");
+    return route.fulfill({ json: { result: fixtureSnapshot(current) } });
+  });
+  await recoveries[2].reply(null);
+  await page.locator(".pane-bottom-chat textarea:enabled").waitFor();
+  assert.equal(reads, 3);
+  assert.deepEqual(await page.evaluate(() => window.queueAlerts), []);
+  assert.equal(await bubble(sent.instruction).locator(".chat-message-queue-btn").count(), 0);
+  assert.equal(await composer.inputValue(), "Draft\n\nRecall me");
+  assert.deepEqual(recoveries.map(r => r.body.operation), ["withdraw", "recover_withdrawal", "send_queued"]);
   assert.deepEqual(errors, []);
 });
 

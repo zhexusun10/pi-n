@@ -139,7 +139,8 @@ export function editedMessageText(original: string, displayedBody: string, repla
   const prefix = extractLeadingAttachmentPrefix(original);
   const inline = findManagedAttachmentMentions(original.slice(prefix.length));
   const mentions = inline.map(mention => mention.raw).join(" ");
-  return prependAttachmentPrefix(prefix, prependAttachmentPrefix(mentions, replacement));
+  // Clearing the caption also removes its separator after the final file.
+  return prependAttachmentPrefix(prefix, prependAttachmentPrefix(mentions, replacement)).trimEnd();
 }
 
 /** Bound a sidebar conversation label so huge pasted prompts never bloat

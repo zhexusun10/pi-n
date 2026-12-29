@@ -8,9 +8,11 @@ import { resetApiBaseForTest } from "../src/services/apiBase.ts";
 import { jsonRequest, requestPolicy } from "../src/services/apiClient.ts";
 import { conversationApi } from "../src/services/backend/conversation.ts";
 import { RequestTimeoutError } from "../src/services/requestTimeout.ts";
+import { CompletedWithoutResultError } from "../src/services/apiErrors.ts";
+import { recoverQueuedSend } from "../src/features/conversation/application/executionDelivery.ts";
 import { ambientHookSummary } from "../src/services/ambientHookMessage.ts";
 import { inlineSteerKey, newExecutionSteer, ownsStoppedDraft } from "../src/lib/steerDelivery.ts";
-import { indexExecutionEvents, plannerSteerReceipt } from "../src/services/executionIndex.ts";
+import { indexExecutionEvents, plannerSteerReceipt, queuedMessageStatus } from "../src/services/executionIndex.ts";
 import { runFixture } from "./fixtures/run-snapshot.ts";
 import { advanceCursor, wireExecution, wireSnapshot } from "./fixtures/wire-snapshot.ts";
 import { applySnapshotDelta, shareProjection, validateSnapshot } from "../src/services/snapshotDelta.ts";
@@ -93,6 +95,13 @@ test("verified deliveries, claims and withdrawal projections share one event pas
   visits = 0;
   const before = read(source);
   assert.equal(visits, events.length);
+  const worker = { runId: "run", node: "task", executionId: "worker" };
+  assert.equal(queuedMessageStatus(source, worker, "4"), "consumed");
+  assert.equal(queuedMessageStatus(source, owner, "4"), "queued");
+  assert.equal(queuedMessageStatus(source, worker, "3"), undefined);
+  assert.equal(queuedMessageStatus(source, { ...worker, executionId: "other" }, "4"), undefined);
+  assert.equal(queuedMessageStatus(source, { ...worker, node: "other" }, "4"), undefined);
+  assert.equal(queuedMessageStatus(source, { ...worker, runId: "other" }, "4"), undefined);
   const base = { baseVersion: "a", version: "b", set: {}, removed: [], afterSequence: 260 };
   const output = applySnapshotDelta(source, "a", "b", { ...base, events: [],
     executionUpdates: [{ merger: false, index: 0, id: "worker", outputBytes: 50, pid: null }] });
@@ -593,6 +602,35 @@ test("an unconfirmed withdrawal silently preserves the draft until a new explici
   assert.equal(requests[2].operation, "withdraw");
   assert.notEqual(requests[2].requestId, requests[0].requestId);
   assert.equal(drafts.get("view"), "draft\n\nB");
+});
+
+test("confirmed queued sends stop waiting on disconnect, deletion or an exhausted read budget", async context => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const owner = { runId: "run", planningId: "planner" };
+  const snapshot = wireSnapshot(owner.runId, 2);
+  const ids = { planning_id: owner.planningId, request_id: "prompt" };
+  snapshot.events = [
+    { ...ids, type: "planner_steer_submitted", receipt_in_metadata: true, timestamp: 1, sequence: 1 },
+    { ...ids, type: "planner_steer_status", status: "queued", timestamp: 2, sequence: 2 },
+  ];
+  snapshot.deliveryFacts = { rows: [{ submission: 1, receipt: 2 }], withdrawnSequences: [], stoppedQueues: [] };
+  for (const stop of ["disconnect", "delete", "exhaust"]) {
+    const connection = new AbortController();
+    const error = new CompletedWithoutResultError();
+    let reads = 0, deleted = false;
+    const result = recoverQueuedSend(error, { snapshotForRun: async () => { reads++; return snapshot; } },
+      owner, "prompt", connection.signal, () => deleted);
+    const rejected = assert.rejects(result, reason => reason === error);
+    await new Promise(resolve => setImmediate(resolve));
+    if (stop === "disconnect") connection.abort();
+    if (stop === "delete") deleted = true;
+    for (let i = 0; i < 4; i++) {
+      context.mock.timers.tick(1000);
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    await rejected;
+    assert.equal(reads, stop === "exhaust" ? 5 : 1);
+  }
 });
 
 test("send, definite refusals and mismatched replies never restore a draft", async context => {

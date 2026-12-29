@@ -38,13 +38,13 @@ export function useWorkspaceActions(workspace: WorkspaceStore, settings: Setting
   const closeLocalChanges = useStableCallback(() => setLocalProject(null));
   useEffect(closeLocalChanges, [repository, closeLocalChanges]);
 
-  const openProject = useStableCallback(() => {
+  const openProject = useStableCallback((directory?: WorkspaceDirectory) => {
     if (isOpeningProject) return;
     setIsOpeningProject(true);
     return run(async () => {
       try {
         const pending = planningRecovery.capture(repository);
-        const info = await repositoryApi.pickRepository();
+        const info = directory ?? await repositoryApi.pickRepository();
         if (!planningRecovery.current(pending)) return;
         if (!info) {
           void planningRecovery.restore(pending, snapshots.getView());

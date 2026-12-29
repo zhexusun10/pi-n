@@ -2,7 +2,7 @@ interface Integration<View, Patch> {
   read(signal: AbortSignal): Promise<View>;
   write(patch: Patch): Promise<View>;
   preview(view: View, patch: Patch): View;
-  poll?(view: View): boolean;
+  pollDelayMs?(view: View): number | null;
 }
 
 interface Snapshot<View> {
@@ -36,7 +36,8 @@ export function createIntegrationSettings<View extends object, Patch extends obj
   }
 
   function schedulePoll(view: View) {
-    if (watchers && source.poll?.(view)) timer = setTimeout(load, 5000);
+    const delay = source.pollDelayMs?.(view);
+    if (watchers && delay != null) timer = setTimeout(load, delay);
   }
 
   async function load() {

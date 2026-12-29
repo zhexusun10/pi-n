@@ -1,0 +1,116 @@
+.confirm-dialog.workspace-picker {
+  width: 440px;
+  height: min(520px, 78dvh);
+  padding: 18px;
+  gap: 12px;
+  font-size: 14px;
+  color: var(--text-primary);
+}
+
+.workspace-picker .folder-toolbar,
+.workspace-picker .folder-list button,
+.workspace-picker .folder-toolbar button {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.workspace-picker .folder-toolbar {
+  flex-shrink: 0;
+  gap: 2px;
+  border-radius: 9px;
+  background: var(--bg-surface);
+}
+
+.workspace-picker .folder-toolbar button,
+.workspace-picker .folder-list button {
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 7px;
+  gap: 8px;
+}
+
+.workspace-picker .folder-toolbar button {
+  justify-content: center;
+  min-width: 36px;
+  height: 40px;
+  color: var(--text-secondary);
+}
+
+.workspace-picker .folder-toolbar input,
+.workspace-picker .folder-path {
+  flex: 1;
+  min-width: 0;
+}
+
+.workspace-picker .folder-toolbar input {
+  font-size: 16px;
+  color: inherit;
+  padding: 7px;
+  background: var(--bg-canvas);
+  border: var(--border-width) solid var(--brand-default);
+  border-radius: 7px;
+}
+
+.workspace-picker .folder-path span,
+.workspace-picker .folder-list bdi {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-picker .folder-viewport {
+  position: relative;
+  min-height: 80px;
+  flex: 1;
+  overflow: clip;
+}
+
+.workspace-picker .folder-list {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.workspace-picker .folder-list button {
+  width: 100%;
+  padding: 0 8px;
+  min-height: 44px;
+}
+
+.workspace-picker .folder-list svg,
+.workspace-picker .folder-list p {
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+.workspace-picker .folder-toolbar button:enabled:hover,
+.workspace-picker .folder-list button:hover {
+  background: var(--bg-surface-hover);
+}
+
+.workspace-picker button:disabled,
+.workspace-picker .folder-viewport[inert] {
+  opacity: .5;
+  cursor: default;
+}
+
+.workspace-picker [role="alert"] { color: var(--status-danger-strong); }
+.workspace-picker [role="status"] { margin-right: auto; }
+.workspace-picker .confirm-actions button {
+  width: 60px;
+  height: 40px;
+  padding-inline: 6px;
+}
+
+@media (max-width: 420px) {
+  .confirm-dialog.workspace-picker { padding: 14px 10px; }
+  .workspace-picker .confirm-texts,
+  .workspace-picker .confirm-actions { padding-inline: 4px; }
+}

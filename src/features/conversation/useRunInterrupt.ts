@@ -47,8 +47,9 @@ export function useRunInterrupt(state: Snapshot, workbench: Pick<ConversationWor
     let stopped: Snapshot | undefined;
     let settleStop: (() => void) | undefined;
     try {
-      let stoppedSnapshot: Snapshot;
+      let request: Promise<Snapshot>;
       const since = snapshots.capture();
+      const connection = snapshots.connection;
       if (start) {
         // Cancellation of an already submitted opening is part of that
         // operation, even if its own receipt arrives after navigation.
@@ -60,19 +61,12 @@ export function useRunInterrupt(state: Snapshot, workbench: Pick<ConversationWor
         const stop = openingStop(start.mode, admitted);
         if (!stop) return;
         runId = admitted.runId;
-        stoppedSnapshot = await conversation.control(stop.action, stop.fields);
+        request = conversation.control(stop.action, stop.fields);
       } else {
         const view = snapshots.getView();
         // Each Stop names a dispatch, writer or Planner attempt. An unrelated
         // commit does not change that address or authorize a replacement.
         if (!sameVisit(observed, view, foregroundGeneration.current) || !currentObservation(view, snapshots.latest(runId))) return;
-        // Only a confirmed Stop can start draft recovery. A background
-        // refresh alone cannot return the stopped queue to this click.
-        const connection = snapshots.connection;
-        const readStopped = (error: unknown) => {
-          if (snapshots.isDeleted(runId)) throw error;
-          return readConfirmedRun(error, conversation, runId, connection);
-        };
         if (targetNode) {
           if (!executionId) return;
           const writer = kind === "merger"
@@ -80,17 +74,23 @@ export function useRunInterrupt(state: Snapshot, workbench: Pick<ConversationWor
             : view.executions.filter(item => item.node === targetNode).at(-1);
           if (writer?.id !== executionId || writer.node !== targetNode || writer.status !== "running" || writer.completedAt != null) return;
           const fields = { runId, node: targetNode, executionId };
-          stoppedSnapshot = await conversation.control(kind === "merger" ? "stop_merger" : "stop", fields).catch(readStopped);
+          request = conversation.control(kind === "merger" ? "stop_merger" : "stop", fields);
         } else if (turn) {
           const target = turn.target(view);
           if (!target) return;
-          stoppedSnapshot = await conversation.control("stop_planner", target);
+          request = conversation.control("stop_planner", target);
         } else {
           const target = directStopTarget(state);
           if (!target) return;
-          stoppedSnapshot = await conversation.control("stop", { runId, ...target }).catch(readStopped);
+          request = conversation.control("stop", { runId, ...target });
         }
       }
+      // Only a confirmed worker Stop can start draft recovery. Use the
+      // admitted ID even when the click preceded the opening receipt.
+      const stoppedSnapshot = await request.catch(error => {
+        if (turn || snapshots.isDeleted(runId)) throw error;
+        return readConfirmedRun(error, conversation, runId, connection);
+      });
       // Keep the stream attached if the service rejects a stale Stop.
       if (turn && controller && attached.current === controller && turn.current()) {
         attached.current = null;

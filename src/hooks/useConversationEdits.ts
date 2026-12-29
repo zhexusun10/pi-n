@@ -133,7 +133,7 @@ export function useConversationEdits({
       return false;
     };
     const { original, instruction, body, images, files } = editContent(targetMsg, newText, edit);
-    if (!body && !images?.length) return false;
+    if (!instruction && !images?.length) return false;
     if (repositoryBlocked) {
       setError(repositoryError || t("正在确认项目绑定，请稍后重试。"));
       return false;

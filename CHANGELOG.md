@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Interrupting a foreground Bash command to send a queued message now shows Cancelled instead of Failed. Replacement tools can no longer mark a failure as a host cancellation.
+- If a confirmed queued send loses its response, the workbench briefly waits for the same message’s delivery record without resending it.
+- The Radius folder picker asks you to select the folder again if its path resolves to a different directory before you add it.
+- Direct now offers Edit on the first message only once the first attempt settles, so the editor no longer gets stuck asking you to wait after execution ends.
+- Replacing a follow-up in another window no longer leaves the composer disabled when the original row was being edited.
+- Retrying a file-only message or clearing its caption now keeps the attached files without requiring extra text.
+- Stopping Direct before the first message is acknowledged now reloads the conversation instead of showing an error if the backend confirms the stop without returning its state.
+- Radius users can long-press workspace and conversation cards to open their menus and browse host folders to add a workspace without typing a path. The picker includes hidden folders and restores the previous scroll position and loaded pages when navigating back. Settings now shows the Radius link sooner after connection.
+
 ## [3.0.0] - 2026-12-29
 
 ### Upgrade notice

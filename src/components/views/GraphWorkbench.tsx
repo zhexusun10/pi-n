@@ -279,15 +279,26 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   const openEditor = useStableCallback((message: ChatMessage, kind: "body" | "task" = "body") =>
     openEditSession(sourceState, routeType, message, destination, effectiveMessages[0]?.id, kind, props.generation));
   const openMessage = useStableCallback((message: ChatMessage) => props.onEditMessage?.(openEditor(message)));
+  const { editingMessage, onCancelEditMessage } = props;
   const messages: MessageActions = {
-    editingMessage: props.editingMessage, onEditMessage: props.onEditMessage ? openMessage : undefined, onCancelEditMessage: props.onCancelEditMessage,
+    editingMessage, onEditMessage: props.onEditMessage ? openMessage : undefined, onCancelEditMessage,
     editPrefillText: props.editPrefillText, onEditPrefillTextChange: props.onEditPrefillTextChange,
     onEditMessageSubmit: props.onEditMessageSubmit, onSendMessage: props.onSendMessage,
   };
+  const turns = routeType === "serial" ? serial.serialTurns : node.nodeTurns;
+  // A remote edit can remove the row along with its Cancel button. Release
+  // the composer only when the original row leaves the projected branch.
+  useLayoutEffect(() => {
+    if (editingMessage?.target.kind !== "node" || editingMessage.runId !== state.runId) return;
+    const id = editingMessage.message.id;
+    if (!turns.some(turn => turn.userMessage?.id === id || turn.steerMessages?.some(row => row.id === id))) {
+      onCancelEditMessage?.();
+    }
+  }, [turns, editingMessage, onCancelEditMessage, state.runId]);
   const steer = useSteerPresentation({
     ...messages, state, index, withdrawals, locked: locked && !admittedInput,
     selected: nodeView ? selected : "", selectedMerger: nodeView ? selectedMerger : undefined,
-    composerDrafts, turns: routeType === "serial" ? serial.serialTurns : node.nodeTurns,
+    composerDrafts, turns,
     destination, pendingPlannerSteers: planner.pendingPlannerSteers,
     onWithdrawMessages: props.onWithdrawMessages,
     loadingExecutionIds: viewport.loadingExecutionIds,
@@ -415,7 +426,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
               showExecutionRecords={showExecutionRecords} deferOlderNodeAttempts={deferOlderNodeAttempts}
               onUpdateUnstartedNodeTask={props.onUpdateUnstartedNodeTask} onRequestConfirmation={onRequestConfirmation}
               continueSelectedAgent={controls.continueSelectedAgent}
-              nodeComposerDisabled={locked || !!props.editingMessage || !state.approved || node.completedMergerReadOnly ||
+              nodeComposerDisabled={locked || !!editingMessage || !state.approved || node.completedMergerReadOnly ||
                 (!!selectedMerger && !node.selectedMergerRunning && !selectedMergerContinuable)} />
           ) : (
             <MainConversationView onNewDirect={props.onNewDirect} {...conversation} {...viewport.main} {...serial} {...planner} {...controls.main}
@@ -424,7 +435,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
               isMainViewCompacting={serial.isMainViewWorking && ((showLivePlanner && plannerStream.compacting) || plannerHistoryCompacting)}
               compactingAttempts={compactingAttempts} setPlannerHistoryCompacting={setPlannerHistoryCompacting}
               onPlannerQueueAction={steer.onPlannerQueueAction} planningFailure={planningFailure}
-              onContinuePlanner={props.onContinuePlanner} mainComposerDisabled={(revoked && !admittedInput && !waitingForPlanner) || !!props.editingMessage || (locked && !isPlanning)} />
+              onContinuePlanner={props.onContinuePlanner} mainComposerDisabled={(revoked && !admittedInput && !waitingForPlanner) || !!editingMessage || (locked && !isPlanning)} />
           )}
         </div>
         {hasGraphPane && graphPaneCollapsed && (

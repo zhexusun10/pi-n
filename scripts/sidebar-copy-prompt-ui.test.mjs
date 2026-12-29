@@ -1631,7 +1631,6 @@ test("sidebar cards have 11px corners and sent bubbles match the conversation in
     await expect(page.locator(".sidebar-bottom-btn")).toHaveCSS("height", "35px");
     await expect(page.locator(".sidebar-bottom-btn")).toHaveCSS("font-size", "13px");
     await expect(page.locator(".sidebar-theme-btn")).toHaveCSS("height", "26px");
-    await expect(page.locator(".sidebar-bottom svg[width='16'][height='16']")).toHaveCount(2);
     const other = page.locator('.run-item[data-run-id="b"]');
     await conversation.hover();
     await expect(conversation.locator(".run-title-text")).toHaveCSS("color", "rgb(44, 44, 44)");

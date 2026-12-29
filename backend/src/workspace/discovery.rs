@@ -187,6 +187,18 @@ pub fn pick_repository() -> Result<PickResult, String> {
     }
 }
 
+/// Browsing and binding must return exactly the same host spelling, including
+/// on case-insensitive macOS volumes. A lossy path cannot be selected safely.
+pub(super) fn resolved_directory_path(path: &Path) -> Result<PathBuf, String> {
+    let canonical = canonical_workspace_path(path)?;
+    #[cfg(target_os = "macos")]
+    let canonical = crate::path_identity::actual_path(&canonical).unwrap_or(canonical);
+    if canonical.to_str().is_none() {
+        return Err("Workspace path is not valid UTF-8".into());
+    }
+    Ok(canonical)
+}
+
 /// Navigation needs a directory identity, not a Git repository or its state.
 /// Preserve the selected directory even when its .git metadata is unavailable.
 pub fn inspect_directory(target: Option<&Path>) -> Result<Option<WorkspaceDirectory>, String> {
@@ -197,9 +209,7 @@ pub fn inspect_directory(target: Option<&Path>) -> Result<Option<WorkspaceDirect
     if !candidate.is_dir() {
         return Ok(None);
     }
-    let canonical = canonical_workspace_path(&candidate)?;
-    #[cfg(target_os = "macos")]
-    let canonical = crate::path_identity::actual_path(&canonical).unwrap_or(canonical);
+    let canonical = resolved_directory_path(&candidate)?;
     validate_binding(&canonical)?;
     let path = normalize_workspace_display_path(&canonical);
     let name = canonical

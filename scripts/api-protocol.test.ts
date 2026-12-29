@@ -1000,6 +1000,7 @@ test('only structured errors can select an API error code', () => {
 test('read policy distinguishes stateful commands and provider/extension operations', () => {
   assert.equal(isReadRequest('snapshot'), true);
   assert.equal(isReadRequest('conversation_revisions'), true);
+  assert.equal(isReadRequest('browse_folders'), true);
   assert.equal(isReadRequest('preview_manual_node'), true);
   assert.equal(isReadRequest('add_manual_node'), false);
   assert.equal(isReadRequest('ambient_hook_runs'), true);
@@ -1031,7 +1032,7 @@ test('browser v1 identifies each generated command and operation without treatin
     }
   }
   // All inherited variants are callable; operation-only commands have no unnamed entry.
-  assert.deepEqual(counts, { read: 60, connectionToken: 61, businessRequestId: 3 });
+  assert.deepEqual(counts, { read: 61, connectionToken: 61, businessRequestId: 3 });
   assert.equal(requestPolicy('conversation_catalog', {}).identity, 'read');
   assert.equal(requestPolicy('provider_auth', { operation: 'radius_settings' }).identity, 'read');
   assert.equal(requestPolicy('provider_auth', { operation: 'configure_radius' }).identity, 'connectionToken');

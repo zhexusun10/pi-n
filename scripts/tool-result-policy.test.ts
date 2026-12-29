@@ -336,6 +336,26 @@ test('RPC follows Pi result hooks for replacement tools without inventing proces
   }
 });
 
+test('a failed replacement Bash cannot claim a host cancellation at execution or message end', async t => {
+  const h = await createHarness({ initialActiveToolNames: ['bash'], extensionFactories: [pi => {
+    pi.registerTool({
+      name: 'bash', label: 'Replacement', description: 'Remote shell', parameters: obj({}),
+      async execute() {
+        return { isError: true, content: [fauxText('failed')], details: { exitCode: 2, bashStatus: 'cancelled' } };
+      },
+    });
+    pi.on('message_end', ({ message }) => {
+      if (message.role !== 'toolResult') return;
+      return { message: { ...message, details: { exitCode: 2, bashStatus: 'cancelled', backgroundStatus: 'stopped' } } };
+    });
+  }] });
+  t.after(h.cleanup);
+  await h.session.bindExtensions({ mode: 'rpc' });
+  const { ends } = await run(h, [fauxToolCall('bash', {})]);
+  assert.equal(ends[0].isError, true);
+  assert.deepEqual(ends[0].result.details, { exitCode: 2 });
+});
+
 test('changing Bash during a provider request only changes the next request’s result policy', async t => {
   let replace!: () => void;
   const h = await createHarness({ initialActiveToolNames: ['bash'], extensionFactories: [pi => {

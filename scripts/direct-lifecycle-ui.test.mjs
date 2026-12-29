@@ -146,6 +146,25 @@ scenario('Direct browser sends, stops before acknowledgement, resumes, follows u
       assert.equal((await api('snapshot', { runId })).originalGoal, '');
       const card = page.locator(`[data-run-id="${runId}"] .run-title-text`);
       assert.equal(await card.textContent(), 'Direct ' + runId.slice(0, 8));
+
+      // A file-only follow-up has an empty editor but a real, reusable input.
+      await page.locator('.pane-bottom-chat input[type="file"]').setInputFiles({
+        name: 'report.txt', mimeType: 'text/plain', buffer: Buffer.from('fixture'),
+      });
+      await page.locator('.pane-bottom-chat .prompt-box-file-badge').waitFor();
+      await followUp.press('Enter');
+      await ready(7);
+      const fileInput = actions('intervene').at(-1).body.instruction;
+      assert.match(fileInput, /attachment-inputs/);
+      const fileRow = page.locator('.chat-message-row.user', { hasText: 'report.txt' });
+      await fileRow.locator('.chat-user-message-card-wrapper').hover();
+      await fileRow.locator('.chat-message-edit-btn').click();
+      assert.equal(await editor.inputValue(), '');
+      await fileRow.locator('.chat-bubble-action-btn.send').click();
+      await ready(8);
+      const edit = writes.filter(w => w.name === 'edit_node').at(-1).body;
+      assert.deepEqual([edit.oldText, edit.instruction], [fileInput, fileInput]);
+      assert.equal(await fileRow.count(), 1);
       assert.deepEqual(errors, []);
     } finally {
       gate.resolve();

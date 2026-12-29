@@ -380,8 +380,9 @@ async function integrationsPage(handleA2a, reducedMotion = 'reduce') {
   return { ...ui, card, setup };
 }
 
-test("Radius phone uses the slot left of the host without adding a toolbar or moving the slogan", { timeout: 35_000 }, async () => {
-  const { page, context } = await app(async () => false);
+async function radiusPhone(handler = async () => false, reducedMotion = "reduce") {
+  const client = await app(handler, undefined, undefined, false, reducedMotion);
+  const { page, context } = client;
   try {
     await page.setViewportSize({ width: 390, height: 820 });
     await context.route("https://workbench.invalid/**", async route => {
@@ -417,7 +418,209 @@ test("Radius phone uses the slot left of the host without adding a toolbar or mo
     await frame.locator(".landing-screen .prompt-box-model-trigger-name").first().waitFor();
     await frame.locator('html[data-radius-shell]').waitFor({ state: 'attached' });
     await until(async () => await frame.locator('html').evaluate(el => el.style.getPropertyValue('--radius-top')) === '56px');
-    const toggle = frame.locator(".radius-sidebar-toggle");
+    return { ...client, frame, toggle: frame.locator(".radius-sidebar-toggle") };
+  } catch (error) {
+    await context.close();
+    throw error;
+  }
+}
+
+test("Radius phone opens card menus on long press without activating the card", { timeout: 35_000 }, async () => {
+  const { page, context, frame, toggle } = await radiusPhone();
+  try {
+    const cdp = await context.newCDPSession(page);
+    await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+    const touch = (type, ...touchPoints) => cdp.send("Input.dispatchTouchEvent", { type, touchPoints });
+    await toggle.click();
+    const menu = frame.getByRole("menu");
+    for (const card of [frame.locator(".project-workspace-item").first(), frame.locator('[data-run-id="fast"]')]) {
+      await card.waitFor();
+      const { x, y, width, height } = await card.boundingBox();
+      const point = { x: x + width / 2, y: y + height / 2 };
+      await touch("touchStart", point);
+      await touch("touchMove", { ...point, y: point.y + 24 });
+      await page.clock.fastForward(700);
+      await touch("touchEnd");
+      assert.equal(await menu.count(), 0, "swiping does not open the menu");
+      await touch("touchStart", point);
+      await page.clock.fastForward(700);
+      await menu.waitFor();
+      // Android can send a native contextmenu just after the fallback timer.
+      const before = await menu.boundingBox();
+      await card.evaluate(el => el.dispatchEvent(new MouseEvent("contextmenu", {
+        bubbles: true, cancelable: true, clientX: 8, clientY: 80,
+      })));
+      const after = await menu.boundingBox();
+      assert.deepEqual([after.x, after.y], [before.x, before.y], "the same hold cannot reposition the menu");
+      await touch("touchEnd");
+      assert.equal(await card.getAttribute("aria-expanded"), "true");
+      assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+      assert.equal(await frame.locator(".conversation-pane").count(), 0);
+      await page.keyboard.press("Escape");
+      await menu.waitFor({ state: "hidden" });
+      if (await card.getAttribute("data-run-id")) {
+        await touch("touchStart", point);
+        await touch("touchEnd");
+        await frame.locator(".conversation-pane").waitFor();
+      }
+    }
+  } finally { await context.close(); }
+});
+
+test("Radius browses and adds a host folder without typing a path or launching a native picker", { timeout: 35_000 }, async () => {
+  const home = "/Users/test", projects = home + "/Projects", path = projects + "/test folder";
+  const { context, page, frame, toggle, calls } = await radiusPhone(async (route, command, body) => {
+    if (command === "browse_folders") {
+      const current = body.path ?? home;
+      const names = current === home ? [".hidden", "Projects"] : current === projects
+        ? body.after ? ["test folder"] : ["First", ...Array.from({ length: 15 }, (_, i) => "Project " + i)] : [];
+      await route.fulfill({ json: { result: { path: current, parent: current.slice(0, current.lastIndexOf("/")),
+        folders: names.map(name => ({ name, path: current + "/" + name })), more: current === projects && !body.after } } });
+    } else if (command === "detect_repository") {
+      await route.fulfill({ json: { result: body.path === path ? { name: "Remote project", path } : null } });
+    } else if (command === "repository_status") {
+      await route.fulfill({ json: { result: { repository: body.repository, valid: true } } });
+    } else return false;
+    return true;
+  });
+  try {
+    await page.setViewportSize({ width: 320, height: 640 });
+    await toggle.click();
+    const add = frame.getByRole("button", { name: "Add workspace" });
+    const dialog = frame.getByRole("dialog", { name: "Add workspace" });
+    const button = name => dialog.getByRole("button", { name, exact: true });
+    await add.click();
+    await button("Projects").waitFor();
+    const iconColor = button => button.locator("svg").first().evaluate(icon => getComputedStyle(icon).color);
+    assert.equal(await iconColor(button("Projects")), await iconColor(button("Home folder")));
+    assert.equal(await dialog.getByRole("textbox").count(), 0);
+    assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth));
+    assert.equal(await button("Show hidden folders").count(), 0);
+    await button(".hidden").waitFor();
+    await button("Projects").click();
+    await button("First").waitFor();
+    await button("Parent folder").click();
+    await button("Projects").waitFor();
+    await button("Cancel").click();
+    assert.ok(!calls.some(c => c.command === "detect_repository"));
+    await add.click();
+    await button("Projects").click();
+    await button("Load more folders").click();
+    const list = dialog.locator(".folder-list:not([inert])");
+    await button("test folder").scrollIntoViewIfNeeded();
+    const scrollTop = await list.evaluate(el => el.scrollTop);
+    assert.ok(scrollTop > 0);
+    await button("test folder").click();
+    await dialog.getByText("No subfolders").waitFor();
+    await button("Parent folder").click();
+    await button("test folder").waitFor();
+    assert.equal(await list.evaluate(el => el.scrollTop), scrollTop);
+    await button("test folder").click();
+    await dialog.getByText("No subfolders").waitFor();
+    const size = locator => locator.evaluate(el => [el.offsetWidth, el.offsetHeight]);
+    assert.deepEqual(await size(button("Cancel")), [60, 40]);
+    assert.deepEqual(await size(button("Add")), [60, 40]);
+    assert.ok(await button("Add").evaluate(el => el.classList.contains("primary-btn")));
+    await button("Add").click();
+    await frame.locator(".project-workspace-item.active", { hasText: "Remote project" }).waitFor();
+    assert.equal(calls.some(c => c.command === "pick_repository"), false);
+    assert.deepEqual(calls.filter(c => c.command === "detect_repository").map(c => c.body.path), [path]);
+  } finally { await context.close(); }
+});
+
+test("Radius requires a new selection when a browsed path resolves to another directory", async () => {
+  const { context, frame, toggle, calls } = await radiusPhone(async (route, command, body) => {
+    if (command === "browse_folders") {
+      await route.fulfill({ json: { result: { path: body.after ? "/other" : "/project", parent: "/",
+        folders: [{ name: "child", path: "/project/child" }], more: true } } });
+    } else if (command === "detect_repository") {
+      await route.fulfill({ json: { result: { name: "Other", path: "/other" } } });
+    } else return false;
+    return true;
+  });
+  try {
+    await toggle.click();
+    await frame.getByRole("button", { name: "Add workspace" }).click();
+    const dialog = frame.locator(".workspace-picker");
+    for (const name of ["Load more folders", "Add"]) {
+      await dialog.getByRole("button", { name, exact: true }).click();
+      await dialog.getByRole("alert").filter({ hasText: "The folder path changed." }).waitFor();
+      await dialog.getByText("/project", { exact: true }).waitFor();
+    }
+    assert.deepEqual(calls.filter(c => c.command === "detect_repository").map(c => c.body.path), ["/project"]);
+    assert.equal(await frame.locator(".project-workspace-item", { hasText: "Other" }).count(), 0);
+  } finally { await context.close(); }
+});
+
+test("Radius slides only the folder list, reversing direction on the way up", async () => {
+  const { context, frame, toggle } = await radiusPhone(async (route, command, body) => {
+    if (command !== "browse_folders") return false;
+    const path = body.path ?? "/home";
+    const name = path === "/home" ? "Projects" : "Sandbox";
+    await route.fulfill({ json: { result: { path, parent: path === "/home" ? "/" : "/home",
+      folders: [{ name, path: path + "/" + name }], more: false } } });
+    return true;
+  }, "no-preference");
+  try {
+    await toggle.click();
+    await frame.getByRole("button", { name: "Add workspace" }).click();
+    const dialog = frame.locator(".workspace-picker");
+    await dialog.getByRole("button", { name: "Projects" }).waitFor();
+    const slide = async (button, direction) => {
+      const offsets = await dialog.getByRole("button", { name: button }).evaluate(trigger => new Promise(resolve => {
+        const viewport = trigger.closest(".workspace-picker").querySelector(".folder-viewport");
+        const start = performance.now();
+        const sample = () => {
+          const leaving = viewport.querySelector(".folder-list[inert]");
+          const arriving = viewport.querySelector(".folder-list:not([inert])");
+          if (leaving && arriving) {
+            const left = viewport.getBoundingClientRect().left;
+            const dx = [leaving, arriving].map(list => list.getBoundingClientRect().left - left);
+            if (dx.every(x => Math.abs(x) > 1)) return resolve(dx);
+          }
+          if (performance.now() - start > 2000) return resolve([]);
+          requestAnimationFrame(sample);
+        };
+        trigger.click();
+        requestAnimationFrame(sample);
+      }));
+      assert.ok(offsets[0] * direction < 0 && offsets[1] * direction > 0, `${button}: ${offsets}`);
+      await dialog.locator(".folder-list[inert]").waitFor({ state: "detached" });
+    };
+    await slide("Projects", 1);
+    await slide("Parent folder", -1);
+    await dialog.getByRole("button", { name: "Projects" }).waitFor();
+  } finally { await context.close(); }
+});
+
+test("Radius folder picker keeps a direct path shortcut and recovers from unavailable folders", async () => {
+  const { context, frame, toggle, calls } = await radiusPhone(async (route, command, body) => {
+    if (command !== "browse_folders") return false;
+    if (body.path === "/missing") await route.fulfill({ status: 400, json: { error: "Not found" } });
+    else await route.fulfill({ json: { result: { path: body.path ?? "/home/test", parent: "/home", folders: [], more: false } } });
+    return true;
+  });
+  try {
+    await toggle.click();
+    await frame.getByRole("button", { name: "Add workspace" }).click();
+    const dialog = frame.getByRole("dialog", { name: "Add workspace" });
+    await dialog.getByRole("button", { name: "Go to folder" }).click();
+    const field = dialog.getByRole("textbox");
+    await field.fill("/missing");
+    await field.press("Enter");
+    await dialog.getByRole("alert").waitFor();
+    await field.fill("  /other  ");
+    await field.press("Enter");
+    await dialog.getByText("/other", { exact: true }).waitFor();
+    await dialog.getByRole("button", { name: "Home folder" }).click();
+    await dialog.getByText("/home/test", { exact: true }).waitFor();
+    assert.ok(!calls.some(c => c.command === "detect_repository"));
+  } finally { await context.close(); }
+});
+
+test("Radius phone uses the slot left of the host without adding a toolbar or moving the slogan", { timeout: 35_000 }, async () => {
+  const { page, context, frame, toggle } = await radiusPhone();
+  try {
     for (const width of [320, 390, 430, 600]) {
       await page.setViewportSize({ width, height: 820 });
       await frame.locator(".landing-screen .prompt-box-model-trigger-name").first()
@@ -525,6 +728,7 @@ test("Radius access uses the Provider login and only enables the current workben
     if (body.operation === 'configure_radius') enabled = body.enabled;
     const result = body.operation === 'catalog' ? { ...catalog, providers: [...catalog.providers,
       { id: 'radius', name: 'Radius', authType: 'oauth', configured: true, methods: [{ id: 'oauth', name: 'OAuth' }] }] }
+      : body.operation === 'configure_radius' && enabled ? { enabled, status: 'connecting' }
       : body.operation === 'radius_settings' || body.operation === 'configure_radius'
         ? enabled ? { enabled, status: 'online', url } : { enabled, status: 'off' } : null;
     if (!result) return false;
@@ -538,7 +742,7 @@ test("Radius access uses the Provider login and only enables the current workben
     await toggle.waitFor();
     assert.equal(enabled, false);
     await toggle.click();
-    await page.getByText(url, { exact: true }).waitFor();
+    await page.getByText(url, { exact: true }).waitFor({ timeout: 2000 });
     await toggle.click();
     await page.getByText(url, { exact: true }).waitFor({ state: 'hidden' });
     assert.deepEqual(calls.filter(c => c.body.operation === 'configure_radius').map(c => c.body),
@@ -3378,7 +3582,11 @@ test("Direct recovery rejection keeps Continue explicit and never retries automa
     assert.deepEqual(resumes, [8]);
     retry = true;
     await button.click();
-    await page.getByRole("button", { name: "Click to interrupt execution", exact: true }).waitFor();
+    // Continue shows a disabled Stop before dispatch. Leave the pointer
+    // guard and wait for the resumed Run to actually grant Stop.
+    await page.mouse.move(0, 0);
+    await page.getByRole("button", { name: "Click to interrupt execution", exact: true })
+      .and(page.locator(":enabled")).waitFor();
     assert.deepEqual(resumes, [8, 8]);
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
@@ -3425,8 +3633,11 @@ test("Direct editing an admitted opening stays in its Run and does not consume t
   } finally { await context.close(); }
 });
 
-test("Direct opening editor preserves literal addresses and Markdown when resending unchanged", { timeout: 30_000 }, async () => {
-  const goal = "[@scope/pkg] Read [README.md](./README.md) first";
+for (const fileOnly of [false, true]) test(fileOnly
+  ? "Direct opening editor retries a file-only message without exposing its managed path"
+  : "Direct opening editor preserves literal addresses and Markdown when resending unchanged", { timeout: 30_000 }, async () => {
+  const goal = fileOnly ? '@"/data/attachment-inputs/00000000-0000-4000-8000-000000000001/notes v2.txt"'
+    : "[@scope/pkg] Read [README.md](./README.md) first";
   const current = { ...admittedDirect("fast", goal), ...settledFixture("fast", 2), phase: "completed",
     graph: { nodes: [{ id: "task", task: goal }], edges: [] }, nodes: { task: { status: "completed", revision: 1 } },
     executions: [{ id: "first", node: "task", attempt: 1, revision: 1, sessionId: "s", worktree: repository,
@@ -3451,7 +3662,8 @@ test("Direct opening editor preserves literal addresses and Markdown when resend
     await page.locator(".chat-user-message-card-wrapper").first().hover();
     await page.locator(".chat-message-edit-btn").first().click();
     const editor = page.locator(".chat-bubble-edit-textarea");
-    assert.equal(await editor.inputValue(), goal);
+    assert.equal(await editor.inputValue(), fileOnly ? "" : goal);
+    assert.ok(await page.locator(".chat-bubble-action-btn.send").isEnabled());
     await editor.press("Enter");
     await until(() => sent);
     assert.deepEqual([sent.oldText, sent.instruction], [goal, goal]);

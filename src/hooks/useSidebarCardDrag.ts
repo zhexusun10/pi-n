@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef } from "react";
 import { useStableCallback } from "./useStableCallback";
 
-const TOUCH_HOLD_MS = 1_000;
+const TOUCH_HOLD_MS = 500;
+const TOUCH_SLOP_PX = 10;
 const DRAG_THRESHOLD_PX = 5;
 const AUTO_SCROLL_EDGE_PX = 26;
 const AUTO_SCROLL_MAX_STEP_PX = 8;
@@ -110,13 +111,16 @@ export function useSidebarCardDrag({
     }
   }, []);
 
-  const startDrag = useCallback((
+  const startPress = useCallback((
     event: React.PointerEvent<HTMLButtonElement>,
     originIndex: number,
-    bounds: SidebarCardDragBounds,
+    dragBounds: SidebarCardDragBounds | null,
   ) => {
     if (event.button !== 0 || !event.isPrimary) return;
-    if (bounds.minIndex >= bounds.maxIndex) return;
+    const touch = event.pointerType === "touch";
+    const canDrag = dragBounds && dragBounds.minIndex < dragBounds.maxIndex;
+    if (!canDrag && !touch) return;
+    const bounds = dragBounds ?? { minIndex: originIndex, maxIndex: originIndex };
     const list = listRef.current;
     if (!list) return;
 
@@ -124,7 +128,7 @@ export function useSidebarCardDrag({
     cleanupRef.current = null;
 
     const pointerId = event.pointerId;
-    const waitForTouchHold = event.pointerType === "touch";
+    let held = false;
     const originCard = event.currentTarget;
     const pressClientX = event.clientX;
     const pressClientY = event.clientY;
@@ -286,13 +290,15 @@ export function useSidebarCardDrag({
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerCancel);
       window.removeEventListener("blur", cancelCleanup);
-      window.removeEventListener("contextmenu", cancelCleanup, true);
+      window.removeEventListener("contextmenu", onContextMenu, true);
+      window.removeEventListener("pointerdown", cancelCleanup, true);
+      list.removeEventListener("scroll", cancelPendingHold);
       window.removeEventListener("keydown", onKeyDown, true);
       if (cleanupRef.current === cancelCleanup) cleanupRef.current = null;
 
+      if (held || active) armClickSuppression();
       if (!active) return;
       active = false;
-      armClickSuppression();
       document.body.style.cursor = prevBodyCursor;
       // Snap the drag-bleed padding/margin/max-height back immediately so
       // `.projects-list`'s collapse transitions never animate on drop.
@@ -342,9 +348,9 @@ export function useSidebarCardDrag({
       if (!active) {
         const dx = Math.abs(moveEvent.clientX - pressClientX);
         const dy = Math.abs(lastClientY - pressClientY);
-        if (waitForTouchHold) {
-          if (Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) finish(false);
-          return;
+        if (touch) {
+          if (Math.hypot(dx, dy) <= TOUCH_SLOP_PX) return;
+          if (!held || !canDrag) return finish(false);
         }
         if (dy < DRAG_THRESHOLD_PX || dy < dx) return;
         if (!activate()) {
@@ -381,24 +387,53 @@ export function useSidebarCardDrag({
     };
 
     const cancelCleanup = () => finish(false);
+    const cancelPendingHold = () => { if (!active) finish(false); };
+    // Touchend follows pointerup. Cancel its compatibility mouse events so
+    // release cannot refocus the card or click a menu item under the finger.
+    const endHold = (event: TouchEvent) => {
+      originCard.removeEventListener("touchend", endHold);
+      originCard.removeEventListener("touchcancel", endHold);
+      if (event.type === "touchend" && event.cancelable) event.preventDefault();
+    };
+    const onContextMenu = (menu: MouseEvent) => {
+      if (!touch || !(menu.target instanceof Node) || !originCard.contains(menu.target)) return finish(false);
+      // Whichever fires first owns this hold. A later native event must
+      // not reach the open menu's window listener or re-anchor the menu.
+      if (held) {
+        menu.preventDefault();
+        menu.stopImmediatePropagation();
+        return;
+      }
+      window.clearTimeout(holdTimer);
+      held = true;
+      startClientY = lastClientY;
+      originCard.addEventListener("touchend", endHold, { passive: false });
+      originCard.addEventListener("touchcancel", endHold);
+    };
     cleanupRef.current = cancelCleanup;
 
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
     window.addEventListener("pointercancel", onPointerCancel);
     window.addEventListener("blur", cancelCleanup);
-    window.addEventListener("contextmenu", cancelCleanup, true);
+    window.addEventListener("contextmenu", onContextMenu, true);
     window.addEventListener("keydown", onKeyDown, true);
-    if (waitForTouchHold) {
+    if (touch) {
+      window.addEventListener("pointerdown", cancelCleanup, true);
+      list.addEventListener("scroll", cancelPendingHold);
+      // iOS does not emit contextmenu for ordinary buttons. Use the same
+      // event path as right-click so the current card owns the menu.
       holdTimer = window.setTimeout(() => {
-        startClientY = lastClientY;
-        if (!activate()) finish(false);
+        if (!list.contains(originCard) || originCard.disabled || originCard.closest("[inert]")) return finish(false);
+        originCard.dispatchEvent(new MouseEvent("contextmenu", {
+          bubbles: true, cancelable: true, clientX: pressClientX, clientY: pressClientY,
+        }));
       }, TOUCH_HOLD_MS);
     }
   }, [armClickSuppression, cardSelector, listRef, reduceMotion, stableOnCommit, stableOnDragStart, viewSelector, windowed]);
 
   return {
-    startDrag,
+    startPress,
     cancelDrag: () => cleanupRef.current?.(),
     onListClickCapture,
     flushDropSettle,

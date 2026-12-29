@@ -106,6 +106,21 @@ test('only reported business failures can be cleared; operation facts survive re
   assert.ok(resolveResult('lookup', cancelled, clear).result.isError);
 });
 
+test('only a native Bash abort on a cancelled turn reports cancellation', () => {
+  const result = (aborted: boolean, text: string, reported?: boolean) => {
+    const raw = { content: [{ type: 'text' as const, text }], details: {}, isError: reported };
+    const facts = executionFacts('bash', raw, true, { forwarded: false, aborted });
+    const resolved = resolveResult('bash', facts, { result: raw, failed: false });
+    assert.equal(resolved.result.isError, true);
+    return (resolved.result.details as { bashStatus: string }).bashStatus;
+  };
+  assert.equal(result(true, 'partial\n\nCommand aborted'), 'cancelled');
+  assert.equal(result(true, 'Operation aborted'), 'cancelled');
+  assert.equal(result(false, 'Command aborted'), 'failed');
+  assert.equal(result(true, 'Command aborted', true), 'failed');
+  assert.equal(result(true, 'Command timed out after 1 seconds'), 'timed_out');
+});
+
 test('filters cannot forge or remove a tool truncation decision', () => {
   for (const name of ['read', 'bash', 'codemode', 'mcp__docs__search']) {
     for (const flag of [undefined, false, true]) {

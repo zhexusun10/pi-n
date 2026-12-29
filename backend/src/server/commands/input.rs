@@ -208,6 +208,7 @@ inputs! {
     HookArtifacts { repository: Text, hookIds: Strings; }
     WorkspaceTarget { repository: Text; }
     DetectRepository { ; path: NullableText }
+    BrowseFolders { ; path: Text, after: Text }
     RepositoryStatus { repository: Text; includeBranch: Bool, includeLocalChangeCount: Bool }
     BranchSync { repository: Text, branch: Text, upstream: Text; }
     OptionalRepository { ; repository: Text }

@@ -5,7 +5,7 @@ import type { CallBinding } from './tool-call-identity.ts';
 import { resultPhase, runToolResult } from './tool-scope.ts';
 import type { JobNotice } from './job-events.ts';
 import { scriptLogFooter } from './job-log.ts';
-import { executionFacts, isWorkspaceTool, resolveResult, type ExecutionFacts } from './tool-outcome.ts';
+import { executionFacts, isHostToolStatus, isWorkspaceTool, resolveResult, type ExecutionFacts } from './tool-outcome.ts';
 
 type Agent = AgentSession['agent'];
 type Runner = AgentSession['extensionRunner'];
@@ -105,10 +105,10 @@ function editedDetails(message: ToolMessage, replacement: ToolMessage, custom: b
   const { details } = message;
   const toolName = custom ? undefined : message.toolName;
   const reserved = (key: string) => /^piN[A-Z]/.test(key) || key === 'displayTruncated' ||
-    ((message.toolName === 'bash' || message.toolName === 'codemode') && key === 'backgroundStatus') ||
+    isHostToolStatus(message.toolName, key) ||
     ((toolName === 'bash' || toolName === 'codemode') &&
       ['jobId', 'fullOutputPath', 'fullOutputError'].includes(key)) ||
-    (toolName === 'bash' && ['exitCode', 'bashStatus', 'command', 'truncated'].includes(key)) ||
+    (toolName === 'bash' && ['exitCode', 'command', 'truncated'].includes(key)) ||
     (toolName === 'codemode' && key === 'calls') ||
     (toolName === 'edit' && ['diff', 'patch', 'firstChangedLine'].includes(key));
   try {

@@ -73,7 +73,7 @@
   position: absolute;
   inset: 0 var(--resizer-right) 0 auto;
   border-right: var(--border-width) solid var(--border-default);
-  box-shadow: var(--sidebar-divider-shadow);
+  box-shadow: var(--workbench-divider-shadow);
   pointer-events: none;
 }
 

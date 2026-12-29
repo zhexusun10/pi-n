@@ -40,5 +40,5 @@ export const acpSettings = createIntegrationSettings<AcpView, Partial<AcpSetting
   read: readAcpSettings,
   write: changeAcpSettings,
   preview: (view, patch) => ({ ...view, settings: { ...view.settings, ...patch } }),
-  poll: view => view.settings?.enabled,
+  pollDelayMs: view => view.settings?.enabled ? 5000 : null,
 });

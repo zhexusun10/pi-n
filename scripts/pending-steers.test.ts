@@ -322,11 +322,10 @@ test("rewrites and multiple withdrawals never displace a later request", () => {
   assert.deepEqual(projectLiveSteerWithdrawals([live], events), [live]);
 });
 
-test("Merger edits and version resends have fresh, withdrawable delivery identities", () => {
+test("Merger edits have fresh, withdrawable delivery identities", () => {
   const original: ChatMessage = { id: "event-1", role: "user", text: "old", node: "merge:join", executionId: "exec-1",
     delivery: "steered", steerRequestId: "old-request",
-    plannerSteerId: "stale", plannerSteerStatus: "queued", userTurnOffset: 7, piMessageTimestamp: 123,
-    versions: [{ id: "version-1", text: "old", timestamp: 1 }], currentVersionIndex: 0 };
+    plannerSteerId: "stale", plannerSteerStatus: "queued", userTurnOffset: 7, piMessageTimestamp: 123 };
   const copy = newExecutionSteer({ ...original, text: "edited" }, "exec-1", "new-request");
   assert.equal(copy.steerRequestId, "new-request");
   assert.equal(copy.id, "msg-new-request");
@@ -335,7 +334,6 @@ test("Merger edits and version resends have fresh, withdrawable delivery identit
   assert.equal(copy.userTurnOffset, undefined);
   assert.equal(copy.piMessageTimestamp, undefined);
   assert.equal(copy.delivery, "steered");
-  assert.equal(copy.versions, original.versions);
   const source = { ...emptySnapshot, events: [
     { type: "steered", sequence: 1, timestamp: 1, execution_id: "exec-1", instruction: "old", request_id: "old-request" },
     { type: "steered", sequence: 2, timestamp: 2, execution_id: "exec-1", instruction: "edited", request_id: "new-request" },

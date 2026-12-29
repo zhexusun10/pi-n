@@ -306,7 +306,6 @@ mod turn_lifecycle {
                 branch_sequence: seen,
                 old_text: original.into(),
                 instruction: next.into(),
-                version_index: None,
             },
             EditTarget::Unstarted { node: node.into() },
             service,

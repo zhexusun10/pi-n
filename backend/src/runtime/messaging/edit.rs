@@ -15,7 +15,6 @@ struct EditRequest<'a> {
     old_text: &'a str,
     instruction: &'a str,
     images: Option<Vec<ImageAttachment>>,
-    selected_version: Option<usize>,
     offset: Option<usize>,
 }
 
@@ -47,7 +46,6 @@ pub(crate) struct EditPlan<'a> {
 }
 
 impl Runtime {
-    #[allow(clippy::too_many_arguments)]
     pub fn edit_node_message_at(
         &mut self,
         node: &str,
@@ -55,15 +53,13 @@ impl Runtime {
         old_text: &str,
         instruction: &str,
         images: Option<Vec<ImageAttachment>>,
-        selected_version: Option<usize>,
         user_turn_offset: Option<usize>,
     ) -> Result<(), String> {
         self.prepare_node_edit(
-            node, execution_id, old_text, instruction, images, selected_version, user_turn_offset,
+            node, execution_id, old_text, instruction, images, user_turn_offset,
         )?.apply_exclusive(self, Runtime::emit_outputs)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn prepare_node_edit<'a>(
         &mut self,
         node: &'a str,
@@ -71,7 +67,6 @@ impl Runtime {
         old_text: &'a str,
         instruction: &'a str,
         images: Option<Vec<ImageAttachment>>,
-        selected_version: Option<usize>,
         user_turn_offset: Option<usize>,
     ) -> Result<EditPlan<'a>, String> {
         let request = EditRequest {
@@ -80,7 +75,6 @@ impl Runtime {
             old_text,
             instruction,
             images,
-            selected_version,
             offset: user_turn_offset,
         };
         if !has_message_content(request.instruction, request.images.as_deref()) {
@@ -88,39 +82,15 @@ impl Runtime {
         }
         self.check_opening_recovery(request.node, true)?;
         let intent = self.validate_node_turn(request.node, NodeUpdate::HistoryEdit)?;
-        let saved = self.saved_cut(&request);
-        // A version is a prior side of an edit, not a text-only lookup.
-        // Falling through here can cut an unrelated, still-retained row.
-        if request.selected_version.is_some() && saved.is_none() {
-            return Err(NOT_RETAINED.into());
-        }
-        let source = self.edit_source(&request, saved.as_ref())?;
+        let source = self.edit_source(&request)?;
         let writer = self.state.node_edit_writer(request.node).ok_or(NOT_RETAINED)?;
         self.pending_edit_seal(writer)?;
         // Private environments are checked at DAG dispatch. Direct edits
         // only need the bound source and exact session writer.
-        let (cut, branch) = if let Some(cut) = saved {
-            let branch = session_branch::prepare_execution_user_branch(
-                &self.root,
-                &self.state,
-                source.delivery,
-                writer,
-                source.lookup_text,
-                None,
-            )?;
-            // The saved entry was cut. An active equal-text row would
-            // be a different turn, not an alias for this saved version.
-            if branch.active || branch.first_user_turn != cut.first_turn {
-                return Err(NOT_RETAINED.into());
-            }
-            (cut, Some(branch))
-        } else {
-            let evidence = self.edit_evidence(&source)?;
-            let row = evidence.select(&source, &request)?;
-            let branch = self.prepare_edit_branch(&source, writer, &request, &evidence, row)?;
-            let cut = evidence.cut(&self.state, &source, row, branch.as_ref())?;
-            (cut, branch)
-        };
+        let evidence = self.edit_evidence(&source)?;
+        let row = evidence.select(&source, &request)?;
+        let branch = self.prepare_edit_branch(&source, writer, &evidence, row)?;
+        let cut = evidence.cut(&self.state, &source, row, branch.as_ref())?;
         if cut.first_turn && !self.state.is_direct() {
             self.state.mode.compile_view().graph.validate_task(node, instruction)?;
         }
@@ -135,11 +105,7 @@ impl Runtime {
         })
     }
 
-    fn edit_source<'a>(
-        &'a self,
-        request: &EditRequest<'a>,
-        saved: Option<&Cut>,
-    ) -> Result<Source<'a>, String> {
+    fn edit_source<'a>(&'a self, request: &EditRequest<'a>) -> Result<Source<'a>, String> {
         let selected = self
             .state
             .executions
@@ -150,30 +116,7 @@ impl Runtime {
                     && (e.completed_at.is_some() || e.status == "running")
             })
             .ok_or("Select an active node message to edit")?;
-        // Task-only cuts record the delivering Started, including when
-        // earlier attempts claimed the queued prefix. The graph task may
-        // have changed since then, so use that dispatch's bound prompt.
-        if let Some(cut) = saved.filter(|cut| cut.first_turn && !self.state.is_direct()) {
-            let event = self.state.events.iter().find(|e| e.sequence == cut.from_event_sequence);
-            if let Some(EventKind::Started { execution, message_sequences, .. }) = event.map(|e| &e.kind) {
-                if execution.id != selected.id
-                    || message_sequences.as_ref().is_some_and(|ids| !ids.is_empty())
-                {
-                    let delivery = self
-                        .state
-                        .executions
-                        .iter()
-                        .find(|e| {
-                            e.id == execution.id
-                                && e.node == selected.node
-                                && e.session_id == selected.session_id
-                        })
-                        .ok_or(NOT_RETAINED)?;
-                    let lookup_text = self.node_input_binding(&delivery.id).ok_or(NOT_RETAINED)?.text;
-                    return Ok(Source { anchor: selected, delivery, lookup_text, task_only: true });
-                }
-            }
-        } else if !self.state.is_direct() && request.offset.is_none() && request.selected_version.is_none() {
+        if !self.state.is_direct() && request.offset.is_none() {
             let opening = self.state.task_text(request.node)
                 .filter(|task| task.trim() == request.old_text.trim())
                 .and_then(|task| self.opening_attempts(selected, task));
@@ -254,94 +197,6 @@ impl Runtime {
         (suffix == prompt && extra == attachments.as_deref().unwrap_or_default()).then_some(())
     }
 
-    /// A version index is presentation metadata, not permission to scan
-    /// abandoned output. A saved input is either the original side of a cut
-    /// or its replacement, dispatched by the selected attempt.
-    fn saved_cut(&self, request: &EditRequest<'_>) -> Option<Cut> {
-        request.selected_version?;
-        if request.offset.is_some()
-            || !self.state.superseded_execution_ids.iter().any(|id| id == request.execution_id)
-        {
-            return None;
-        }
-        let events = &self.state.events;
-        // A later cut at this or an earlier attempt retires the old
-        // boundary, even when it retained zero bytes. Use execution order,
-        // never the writer ID or the execution's wall-clock time.
-        let earlier: BTreeSet<_> = self
-            .state
-            .executions
-            .iter()
-            .take_while(|e| e.id != request.execution_id)
-            .filter(|e| e.node == request.node)
-            .map(|e| e.id.as_str())
-            .collect();
-        let previous = events.iter().rev().find(|event| matches!(&event.kind,
-            EventKind::ConversationEdited { target, from_execution_id, .. }
-                if target == request.node
-                    && (from_execution_id == request.execution_id || earlier.contains(from_execution_id.as_str()))
-        ))?;
-        let EventKind::ConversationEdited {
-            old_instruction,
-            from_execution_id,
-            from_event_sequence,
-            from_output_offset,
-            retained_steer_sequences,
-            first_turn,
-            selected_version,
-            ..
-        } = &previous.kind
-        else {
-            return None;
-        };
-        if from_execution_id == request.execution_id {
-            if old_instruction.trim() != request.old_text.trim() {
-                return None;
-            }
-            if !first_turn
-                && from_output_offset.is_some_and(|end| end > 0)
-                && self.state.execution_branch().retained_end(from_execution_id) != *from_output_offset
-            {
-                return None;
-            }
-            return Some(Cut {
-                from_execution_id: from_execution_id.clone(),
-                from_event_sequence: *from_event_sequence,
-                from_output_offset: *from_output_offset,
-                retained_steer_sequences: retained_steer_sequences.clone(),
-                first_turn: *first_turn,
-            });
-        }
-
-        // Switching back to the original may have retired its replacement
-        // without ever cutting that replacement's own execution.
-        let start = events.iter().position(|e| {
-            matches!(&e.kind,
-                EventKind::Started { execution, .. } if execution.id == request.execution_id
-            )
-        })?;
-        let edit = opening_directive(&events[..start], request.node)?;
-        let EventKind::ConversationEdited { instruction, first_turn, from_event_sequence: root, .. } =
-            &edit.kind
-        else {
-            return None;
-        };
-        if selected_version.is_none()
-            || previous.sequence <= events[start].sequence
-            || root != from_event_sequence
-            || instruction.trim() != request.old_text.trim()
-        {
-            return None;
-        }
-        Some(Cut {
-            from_execution_id: request.execution_id.into(),
-            from_event_sequence: edit.sequence,
-            from_output_offset: None,
-            retained_steer_sequences: vec![],
-            first_turn: *first_turn,
-        })
-    }
-
     fn edit_users(&self, delivery: &Execution, end: Option<usize>) -> Result<Vec<ExecutionUser>, String> {
         // Never scan past an earlier cut, even to disambiguate equal turns.
         // The in-memory preview is evidence only when it is the whole log.
@@ -391,7 +246,6 @@ impl Runtime {
         &self,
         source: &Source<'_>,
         writer: &Execution,
-        request: &EditRequest<'_>,
         evidence: &TurnEvidence<'_>,
         row: Option<&ExecutionUser>,
     ) -> Result<Option<UserBranch>, String> {
@@ -409,7 +263,6 @@ impl Runtime {
                 return Err("This attempt has no recorded user turn to edit. Send the revised text as a new message.".into());
             }
             if delivery.session_id != writer.session_id
-                || request.selected_version.is_some()
                 || !evidence.users.is_empty()
                 || self.state.stale_node_attempt(writer)
             {
@@ -461,9 +314,6 @@ impl Runtime {
             lookup_text,
             selector.as_ref(),
         )?;
-        if !branch.active {
-            return Err(NOT_RETAINED.into());
-        }
         Ok(Some(branch))
     }
 
@@ -825,7 +675,6 @@ impl DrainedEdit<'_> {
             retained_steer_sequences: plan.cut.retained_steer_sequences,
             old_instruction: plan.request.old_text.into(),
             first_turn: plan.cut.first_turn,
-            selected_version: plan.request.selected_version,
             // This field records turn intent, not physical placement.
             source_direct: plan.intent == TurnIntent::Standalone,
         };

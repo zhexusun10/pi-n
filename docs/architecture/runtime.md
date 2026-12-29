@@ -767,8 +767,8 @@ A node edit has three distinct owners:
    `writer_execution_id` records a transfer; session origin locates the
    directory. `session_branch/lineage.rs` verifies inherited entries and
    the active selection against known earlier attempts of the same node.
-   It does not open a path supplied by `parentSession`. A saved inactive
-   version needs its prior edit and cannot cross a fresh start.
+   It does not open a path supplied by `parentSession`. Edits can only
+   target active messages, never abandoned turns.
 3. **Workspace.** Dispatch chooses the next workspace and environment.
    Editing history does not restore the original project's files.
 
@@ -792,8 +792,7 @@ handoff recheck the seal, including bytes copied into a fork.
 
 A pre-delivery retry needs that writer or its verified child. A failed
 start with no Pi file may replace its own bound input, not an inherited
-edit. Direct opening versions come from the persisted edit chain, not
-local timestamps, attachment labels or rendered Markdown. Direct-to-Compile
+edit. Direct openings use the active edit’s text and images. Direct-to-Compile
 history ends at the recorded import byte count.
 
 ### Planner launch and history edits

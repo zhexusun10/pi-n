@@ -160,6 +160,20 @@ fn same_head_does_not_transfer_a_previous_reviewers_verdict() {
 }
 
 #[test]
+fn empty_feedback_receipt_cannot_queue_a_repair_or_spend_budget() {
+    let (_temp, mut rt, review) = reviewing();
+    let result = rt.finish(&review.execution, Ok((String::new(), " \r\n  <FEEDBACK>  \n".into()))).unwrap();
+    assert!(result.is_none());
+    rt.drain_feedback().unwrap();
+    rt.store.check_replay_cuts(&rt.state, |_, state| {
+        assert_eq!(state.nodes["review"].failure(), Some(FailureKind::Protocol));
+        assert_eq!(state.nodes["owner"].status, "completed");
+        assert!(state.mode.compile_view().feedback.pending.is_empty());
+        assert!(state.mode.compile_view().feedback.counts.is_empty());
+    });
+}
+
+#[test]
 fn completion_cannot_override_the_admitted_reviewer_revision() {
     let (_temp, mut rt, review) = reviewing();
     let mut returned = review.execution.clone();

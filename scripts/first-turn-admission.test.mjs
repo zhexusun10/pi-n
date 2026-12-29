@@ -1377,6 +1377,31 @@ scenario('Direct D3 native opening keeps the first typed turn separate through f
   assert.ok(messages.includes(hidden) && messages.includes('edited follow-up') && !messages.includes(oldText));
 });
 
+scenario('Direct D6 a saved plugin turn with an empty image list resumes its original writer', async fixture => {
+  const { source, requests, read, api, t } = fixture;
+  const extensions = join(source, '.pi', 'extensions');
+  await mkdir(extensions, { recursive: true });
+  await writeFile(join(extensions, 'text-only.ts'), `
+    export default function(pi) {
+      pi.on('input', event => {
+        if (event.text === 'autonomous opening') return { action: 'transform', text: 'text only', images: [] };
+      });
+    }`);
+  const { runId, node, command, mode, instance } = await savedNodeMenu(fixture, true);
+  await writeFile(join(source, 'trigger-' + requests[0].probe.nonce), '');
+  let turn;
+  await t.waitFor(async () => {
+    turn = await command({ operation: 'pending_opening', mode });
+    assert.equal(turn?.goal, 'text only');
+  }, { timeout: 10000 });
+  await read('control', { action: 'intervene', runId, node, ...await branch(api, runId),
+    requestId: turn.ticket, commandInstance: instance, instruction: turn.goal, images: turn.images });
+  await completed(api, runId, 2);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[1].probe, requests[0].probe);
+  assert.match(JSON.stringify(requests[1].messages.at(-1)), /text only/);
+});
+
 scenario('Direct D6 a saved opening uses the same one-shot handoff without cold launching its title', async fixture => {
   const { read, api, requests, calls } = fixture;
   const { runId, worker, msg } = await savedNodeOpening(fixture, true);

@@ -114,7 +114,7 @@ impl RunDecision<'_> {
         match self {
             // A failed Planner turn retains its inputs across scheduling holds.
             Self::PlannerContinuation => event.changes_graph(),
-            // Timestamp, offset and version selectors are relative to the
+            // Timestamp and offset selectors are relative to the
             // branch the editor saw. Identical text cannot restore that branch.
             Self::PlannerEdit => matches!(event.kind, EventKind::PlannerConversationEdited { .. }),
             Self::NodeEdit(node) => match &event.kind {
@@ -371,7 +371,6 @@ mod tests {
                     instruction: "same".into(),
                     old_instruction: "same".into(),
                     literal_slash: false,
-                    selected_version: None,
                     from_message_timestamp: None,
                     from_occurrence: None,
                     planner_cut: crate::model::PlannerCut::default().for_attempt("next"),
@@ -384,7 +383,6 @@ mod tests {
                     instruction: "same".into(),
                     old_instruction: "same".into(),
                     literal_slash: false,
-                    selected_version: None,
                     nodes: vec!["a".into()],
                     target: "a".into(),
                     from_execution_id: "attempt".into(),

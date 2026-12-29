@@ -199,7 +199,9 @@ for (const [approved, inFlight] of [[false, false], [false, true], [true, false]
   });
 }
 
-test("recovered planning polls activity before route discovery and opens the completed graph", { timeout: 45_000 }, async () => {
+for (const failed of [false, true]) test(failed
+  ? "recovered Planner failure waits for the Run instead of installing a directory error"
+  : "recovered planning polls activity before route discovery and opens the completed graph", { timeout: 45_000 }, async () => {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const empty = homeFixture();
 
@@ -209,7 +211,10 @@ test("recovered planning polls activity before route discovery and opens the com
   const active = { ...empty, ...runFixture(running.runId, 1, { active: true, live: true, activity: ["plannerRunning"] }), config, phase: "planning",
     planningId: running.planningId, planning: running };
   const bootstrap = { config, snapshot: active, runs: [active.runId], conversations: fixtureSummaries([active]), repositoryInfo: info, dataPath: "/mock" };
-  const completed = { ...empty, ...runFixture("recovered-run", 2, { approvalSequence: 2,
+  const failure = { ...running, status: "failed", planType: "graph", error: "Confirmed by Run history" };
+  const completed = failed ? { ...active, ...runFixture(running.runId, 2, { turnOutcome: { status: "failed", sequence: 2 } }),
+    phase: "planning_failed", planning: failure, events: [{ type: "planning_failed", sequence: 2, timestamp: 2, planning: failure }] }
+    : { ...empty, ...runFixture("recovered-run", 2, { approvalSequence: 2,
     turnOutcome: { status: "awaiting_approval", sequence: 2 } }), config, planType: "graph", phase: "awaiting_approval",
     events: [{ type: "created", sequence: 2, timestamp: 2 }],
     planningId: running.planningId, planning: { ...running, planType: "graph", status: "success" },
@@ -218,7 +223,7 @@ test("recovered planning polls activity before route discovery and opens the com
   const first = line({ type: "message_start", message: { role: "user", content: [{ type: "text", text: "Recovered goal" }] } }) +
     line({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "Recovered activity 中文🚀" } });
   const appended = line({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "\n\nAutomatically appended activity" } });
-  let output = "", finished = false;
+  let output = "", finished = false, terminalReads = 0;
   const offsets = [], errors = [];
   const context = await ui.browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   await context.addInitScript(() => localStorage.setItem("pi_n_language_v1", "en"));
@@ -231,7 +236,7 @@ test("recovered planning polls activity before route discovery and opens the com
       case "extension_command": result = { instance: "standalone", commands: [] }; break;
       case "repository_status": result = { repository: body.repository, valid: true, error: null }; break;
       case "list_plannings": result = [finished ? completed.planning : running]; break;
-      case "get_planning": result = finished ? completed.planning : running; break;
+      case "get_planning": result = !finished ? running : failed ? { ...failure, error: "Directory only" } : completed.planning; break;
       case "get_planning_output": {
         assert.equal(body.planningId, running.planningId);
         assert.equal(body.role, "planner");
@@ -244,10 +249,13 @@ test("recovered planning polls activity before route discovery and opens the com
       case "get_planning_snapshot":
         assert.equal(body.planningId, running.planningId);
         assert.equal(body.repository, "/a");
-        result = completed; break;
-      case "load_run": result = finished ? completed : active; break;
-      case "history": case "snapshot": result = completed; break;
-      case "snapshot_if_changed": result = fixturePoll(body, finished ? completed : active, finished ? "done" : "active"); break;
+        // A failed sidecar can become visible before its SQLite transaction.
+        terminalReads++;
+        result = failed && terminalReads === 1 ? active : completed; break;
+      case "load_run": case "history": case "snapshot": result = finished && !failed ? completed : active; break;
+      case "snapshot_if_changed":
+        result = finished && !failed ? fixturePoll(body, completed, "done") : fixturePoll(body, active, "active");
+        break;
       case "provider_auth": result = catalog; break;
       case "list_files": result = { files: [] }; break;
       case "list_skills": result = { skills: [] }; break;
@@ -275,6 +283,11 @@ test("recovered planning polls activity before route discovery and opens the com
     assert.equal(await activity.getByText("Recovered activity 中文🚀", { exact: true }).count(), 1);
 
     finished = true;
+    if (failed) {
+      await page.getByText(/Confirmed by Run history/).first().waitFor();
+      assert.ok(terminalReads >= 2);
+      assert.equal(await page.getByText(/Directory only/).count(), 0);
+    }
     await page.locator('.run-item.chosen[data-run-id="recovered-run"]').waitFor();
     await activity.getByText("Automatically appended activity", { exact: true }).waitFor();
     assert.deepEqual(errors, []);

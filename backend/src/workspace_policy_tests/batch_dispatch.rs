@@ -213,15 +213,14 @@ fn private_workspaces_require_graph_mode_and_opt_in() {
         config.isolated_workspaces_enabled = enabled;
         if route == "serial" {
             runtime.open_direct_fixture(plan.nodes.remove(0).task, config, None).unwrap();
-            assert_eq!(runtime.state.mode.compile_view().isolated_workspaces, Some(false));
-            assert!(runtime.state.mode.compile_view().graph.nodes.is_empty() && runtime.state.mode.compile_view().plan.is_none());
-            assert!(runtime.state.projected_graph().nodes[0].isolated_workspace.is_none());
+            assert_direct_slot(&runtime.state, OPENING_TEXT);
         } else {
             runtime.create(plan, config).unwrap();
             runtime.set_route("graph").unwrap();
             runtime.approve().unwrap();
         }
         let job = runtime.jobs().unwrap().remove(0);
+        assert_eq!(job.isolated_workspaces_enabled, (route == "graph").then_some(enabled));
         assert_eq!(Path::new(&job.execution.worktree), source);
         assert!(runtime.state.mode.compile_view().batch_handoff.is_none());
     }

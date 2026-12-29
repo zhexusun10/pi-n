@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { PlanningSummary, Snapshot } from "../types";
+import type { PlannerQueue } from "../services/composerDrafts";
 import type { PlannerQueries } from "../services/runQueries";
 import type { RunSnapshotStore } from "../services/runSnapshotStore";
 import { snapshotBelongsToWorkspace, workspaceKey } from "../services/workspaceConversations";
@@ -28,14 +29,14 @@ export function useStartupPlannerRecovery(options: Options) {
   const onSelect = useStableCallback(options.onSelect);
   const onDiscover = useStableCallback(options.onDiscover);
   const onAttach = useStableCallback(options.onAttach);
-  const [recovered, setRecovered] = useState<PlanningSummary | null>(null);
+  const [attached, setAttached] = useState<PlannerQueue | null>(null);
   const [detached, setDetached] = useState(false);
-  const running = state.planning?.status === "running";
+  const running = state.activityFacts?.plannerRunning === true;
   const discover = state.planType !== "serial" && ready && !detached && !busy && !isPlanning && !!repository &&
     (!hasCurrentPlanningRun(state, repository) || running || state.phase === "planning");
   const runId = state.runId;
   useEffect(() => {
-    if (!discover) { setRecovered(null); return; }
+    if (!discover) return;
     const scope = recovery.capture(repository);
     const abort = new AbortController();
     const current = () => !abort.signal.aborted && recovery.current(scope) && snapshots.getView().planType !== "serial";
@@ -58,36 +59,30 @@ export function useStartupPlannerRecovery(options: Options) {
       const since = snapshots.capture();
       const ownsRead = () => current() && snapshots.connected(since);
       try {
-        let summary = planningId ? await plannerQueries.getPlanning(planningId, abort.signal)
+        const summary = planningId ? await plannerQueries.getPlanning(planningId, abort.signal)
           : (await plannerQueries.activePlannings(repository, abort.signal)).find(item => item.status === "running" && belongs(item));
         if (!ownsRead() || !summary || !belongs(summary)) return;
         if (summary.status === "running") {
-          const view = snapshots.getView();
-          const known = view.eventCursor !== undefined && view.runId === summary.runId && view.planningId === summary.planningId &&
-            view.planning?.planningId === summary.planningId && view.planning.status === "running";
-          const snapshot = known ? view : await plannerQueries.snapshotForRun(summary.runId!, abort.signal);
-          if (!ownsRead() || !belongs(summary)) return;
-          const restored = runningPlanningFromSnapshot(summary, snapshot, repository);
+          let restored = runningPlanningFromSnapshot(summary, snapshots.getView(), repository);
           if (!restored) {
-            if (runId === snapshot.runId) select(snapshot, since);
-            const staleId = summary.planningId;
-            setRecovered(previous => previous?.planningId === staleId ? null : previous);
-            planningId = undefined;
-            return;
+            const snapshot = await plannerQueries.snapshotForRun(summary.runId!, abort.signal);
+            if (!ownsRead() || !belongs(summary)) return;
+            restored = runningPlanningFromSnapshot(summary, snapshot, repository);
+            if (!restored) {
+              if (runId === snapshot.runId) select(snapshot, since);
+              planningId = undefined;
+              return;
+            }
+            if (!select(snapshot, since)) return;
           }
-          if (!known && !select(snapshot, since)) return;
           planningId = restored.planningId;
-          setRecovered(restored);
           onDiscover(restored);
         } else {
-          if (summary.status === "success") {
-            const snapshot = await plannerQueries.getPlanningSnapshot(summary.planningId, repository, abort.signal);
-            if (!ownsRead() || snapshot.runId !== summary.runId || !select(snapshot, since)) return;
-          } else {
-            void recovery.finish(recovery.begin(repository), summary, summary.planningId);
-          }
-          setRecovered(null);
-          finished = true;
+          // A failed summary can reach disk before the Run commits its
+          // terminal event. Recheck the same attempt on the next poll.
+          const snapshot = await plannerQueries.getPlanningSnapshot(summary.planningId, repository, abort.signal);
+          if (!ownsRead() || snapshot.runId !== summary.runId || snapshot.activityFacts?.plannerRunning) return;
+          finished = select(snapshot, since);
         }
       } catch (error) {
         if (ownsRead()) console.warn("Planning recovery:", error);
@@ -103,15 +98,19 @@ export function useStartupPlannerRecovery(options: Options) {
     return () => { stop(); abort.abort(); };
   }, [discover, repository, runId, state.planningId, state.phase, running, recovery, snapshots, plannerQueries, onSelect, onDiscover]);
 
-  // A persisted turn can reattach immediately after a stream drop. Do not erase
-  // a discovered turn just because its snapshot has no planning summary yet.
+  // A discovery can select a validated snapshot, not override it. Keep only
+  // the attachment identity so metrics updates don't repeat UI side effects.
+  const recoveredPlanning = recoveredPlanningForDisplay(state, attached, isPlanning, busy);
   useEffect(() => {
-    if (state.planType === "serial") return;
-    const next = recoveredPlanningForDisplay(state.planning, recovered, isPlanning, busy);
-    if (next === undefined || (next?.planningId === recovered?.planningId && next?.status === recovered?.status)) return;
-    setRecovered(next);
-    if (next) onAttach(next);
-  }, [state.planType, state.planning, recovered, isPlanning, busy, onAttach]);
-  const detach = () => { setDetached(true); setRecovered(null); };
-  return { recoveredPlanning: state.planType === "serial" ? null : recovered, detachPlanningRecovery: detach };
+    if (!recoveredPlanning) {
+      if (attached) setAttached(null);
+      return;
+    }
+    const { planningId } = recoveredPlanning;
+    if (attached?.runId === runId && attached.planningId === planningId) return;
+    setAttached({ runId, planningId });
+    onAttach(recoveredPlanning);
+  }, [runId, recoveredPlanning, attached, onAttach]);
+  const detach = () => { setDetached(true); setAttached(null); };
+  return { recoveredPlanning, detachPlanningRecovery: detach };
 }

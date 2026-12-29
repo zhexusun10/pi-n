@@ -81,9 +81,13 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
     const latest = indexConversationBranch(view).byNode.get(node)?.executions.at(-1);
     const current = executionDestination(view, "task", node, latest);
     if (current?.kind !== destination.kind) return false;
-    return destination.kind === "intervene"
-      ? latest?.id === destination.previousId
-      : latest?.id === destination.target.executionId;
+    if (destination.kind !== "intervene") return latest?.id === destination.target.executionId;
+    // An idle Direct message addresses a branch, not the previous writer.
+    // Submit its original cursor; only the backend can distinguish an
+    // intervening append from an edit that retired the branch.
+    return view.planType === "serial"
+      ? destination.target.branchSequence === source?.version
+      : latest?.id === destination.previousId;
   });
 
   const handleSendMessage = (val: string, options?: ComposerSubmission): boolean | Promise<boolean> => {
@@ -117,14 +121,13 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
       return false;
     }
     if (!text && !options.images?.length) return false;
-    // Publication pins physical inputs, not the whole conversation. The
-    // backend can still admit a disjoint private task or a running Merger.
-    if (state.workbench?.blocksEdits && (kind === "planner" || kind === "revision" ||
-        (kind === "continue" && mergerTargetFor(state, target.executionId)?.kind !== "publication"))) {
-      setError(t("发布期间不能介入节点，请等待发布结束或处理发布失败。"));
-      return false;
-    }
     if (kind === "revision") {
+      // A new graph edit is distinct from input to an existing Planner or
+      // Merger. Rust checks the addressed writer and its workspace at send.
+      if (state.workbench?.blocksEdits) {
+        setError(t("发布期间不能修改执行图，请等待发布结束或处理发布失败。"));
+        return false;
+      }
       // A stale revision is never an opening.
       const submission = startPlanGoal({ goal: text, options, source: cursor.source, target: { kind: "revision", runId } });
       return options.commandInstance ? submission.completion : submission.accepted;
@@ -272,7 +275,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
     }, { acceptWhenDetached: true });
   };
 
-  const { handleEditMessageSubmit, handleSwitchMessageVersion, retryPlannerReplacement } = useConversationEdits({
+  const { handleEditMessageSubmit, retryPlannerReplacement } = useConversationEdits({
     conversation, state, routeType, setSelectedMergerId, sessionEntries, effectiveMessages,
     ownsEdit: (session, cursor) => {
       const view = snapshots.getView();
@@ -298,9 +301,11 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
   const withdrawMessages = async (owner: QueueOwner, requestId: string, queued?: QueuedMessageSelection) => {
     const visible = snapshots.getView();
     const view = owner.planningId ? plannerView(visible) : visible;
+    // A selected queue item has a stable ID. Whole-queue operations do not.
+    const ownsQueue = queued ? sameVisit : canDispatchFrom;
     if (!view || runNavigation.pendingId !== null || snapshots.isDeleted(owner.runId) || owner.runId !== state.runId ||
         !currentObservation(view, snapshots.latest(view.runId)) ||
-        !canDispatchFrom(owner.planningId ? plannerSource : observed, view, foregroundGeneration.current) ||
+        !ownsQueue(owner.planningId ? plannerSource : observed, view, foregroundGeneration.current) ||
         (owner.planningId && owner.planningId !== resolvePlannerQueue(view, { stream: livePlanner() })?.planningId)) {
       throw new Error(t("执行记录与请求不匹配"));
     }
@@ -313,6 +318,6 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
   return {
     withdrawMessages,
     send: useStableCallback(handleSendMessage), edit: handleEditMessageSubmit,
-    switchVersion: handleSwitchMessageVersion, retryPlannerReplacement,
+    retryPlannerReplacement,
   };
 }

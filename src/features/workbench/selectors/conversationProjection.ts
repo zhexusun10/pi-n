@@ -2,7 +2,7 @@ import { sameMergerTarget } from "../../../lib/actor";
 import type { ChatMessage, GraphNode, MergerTarget, Snapshot } from "../../../types";
 import {
   activeLocalNodeMessages, buildConversationTurns, claimRecordedTurns, indexConversationBranch, type ConversationBranch,
-  openingVersions, versionIndexForEdit, versionsForEdit, type ConversationExecution, type ConversationTurnShape,
+  type ConversationExecution, type ConversationTurnShape,
 } from "../../../services/conversationBranch";
 import type { ExecutionEventIndex } from "../../../services/executionIndex";
 
@@ -35,7 +35,6 @@ function recordedTurns({ state, index }: ProjectionInput, branch: ConversationBr
   const recorded = events.map((event): ChatMessage => {
     const local = matched.get(event.sequence);
     const edit = event.type === "conversation_edited";
-    const versions = edit ? versionsForEdit(state, event, index) : undefined;
     // Keep the durable queue identity even when the bubble uses an optimistic ID.
     const pendingSequence = event.type === "invalidated" && event.human && !event.prepared_session &&
       pending?.length === 1 && pending[0].sequence === event.sequence && state.nodes[node].status === "dirty"
@@ -49,8 +48,6 @@ function recordedTurns({ state, index }: ProjectionInput, branch: ConversationBr
       ...(merger ? { conversationKind: "merger" } : {}),
       executionId: index.executionId(state.nodes, event), steerRequestId: event.request_id,
       pendingExecution: pending && pendingSequences.has(event.sequence), pendingSequence,
-      versions: versions ?? (serial ? undefined : local?.versions),
-      currentVersionIndex: edit ? versionIndexForEdit(state, event, versions) : serial ? undefined : local?.currentVersionIndex,
       delivery: event.type === "node_messaged" || event.type === "steered" ? event.type : undefined,
     };
   });
@@ -126,21 +123,15 @@ export function projectSerialTurns(input: ProjectionInput, node: GraphNode | und
   if (hasGoal && (!messages.length || messages[0].node || messages[0].steerRequestId)) messages.unshift(goal);
   if (!messages.length) return [];
   let [opening, ...rest] = messages;
-  if ((initialEdit || (!goal.text && goal.images?.length)) && opening.text !== node.task) {
-    opening = { ...opening, text: node.task };
-  }
   const { recorded, remaining } = recordedTurns(input, branch, node.id, "serial", rest);
   if (initialEdit) {
-    // A local edit receipt precedes Started, so its cached versions cannot
-    // own execution identities. Project the same chain as cold replay.
-    const versions = openingVersions(state, initialEdit, index, opening.versions);
-    const currentVersionIndex = versionIndexForEdit(state, initialEdit, versions);
-    // An edit replaces all attachments. Missing images mean the user removed
-    // them; the original opening images must not reappear on replay or retry.
-    opening = { ...opening, timestamp: initialEdit.timestamp, images: initialEdit.images,
-      files: versions[currentVersionIndex]?.files, versions, currentVersionIndex };
-  } else if (!initialEdit && !opening.images?.length && goal.images?.length) {
-    opening = { ...opening, images: goal.images };
+    // Only this edit's local receipt owns its file badges. The journal
+    // supplies the actual replacement text and images, including removals.
+    opening = { ...opening, text: node.task, timestamp: initialEdit.timestamp, images: initialEdit.images,
+      files: opening.openingEditSequence === initialEdit.sequence ? opening.files : undefined };
+  } else if (goal.images?.length) {
+    opening = { ...opening, ...(!goal.text && { text: node.task }),
+      images: opening.images?.length ? opening.images : goal.images };
   }
   return projectTurns<SerialTurn>({ id: opening.id, isInitial: true, userMessage: opening, executions: [] },
     [...recorded, ...remaining], attempts,

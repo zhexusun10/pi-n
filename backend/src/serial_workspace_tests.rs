@@ -161,12 +161,14 @@ fn serial_does_not_update_or_reclaim_an_existing_graph_shadow_snapshot() {
     let head = workspace::materialize_shadow_repo(&source, &[]).unwrap();
     let shadow = workspace::shadow_repo_dir(&source).unwrap();
     let index = fs::read(shadow.join("index")).unwrap();
-    runtime
+    // The shadow exists on disk, but its head belongs to Compile, not Direct.
+    let error = runtime
         .emit(EventKind::SourceSnapshotted { head: head.clone() })
-        .unwrap();
+        .unwrap_err();
+    assert!(error.contains("Invalid Compile event on Direct Run"), "{error}");
     let job = run_agent(&mut runtime, &temp, false);
     assert!(job.execution.before.is_empty());
-    assert_eq!(runtime.latest_source_head(), head);
+    assert!(runtime.latest_source_head().is_empty());
     assert!(runtime.jobs().unwrap().is_empty());
     assert_eq!(runtime.state.phase, "completed");
     assert!(!runtime.shadow_reclaimable(&source).unwrap());

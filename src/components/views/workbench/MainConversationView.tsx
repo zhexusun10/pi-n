@@ -223,7 +223,6 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
   onEditMessage,
   onCancelEditMessage,
   onEditMessageSubmit,
-  onSwitchMessageVersion,
   locked,
   followUpQueue,
   onCancelFollowUp,
@@ -306,9 +305,6 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                         onCancel={() => onCancelEditMessage?.()}
                         onSend={(value, edit) => onEditMessageSubmit ? onEditMessageSubmit(turn.userMessage!, value, edit) : false}
                         disabled={locked && !isPlanning}
-                        versions={turn.userMessage.versions}
-                        currentVersionIndex={turn.userMessage.currentVersionIndex}
-                        onSwitchVersion={(idx) => onSwitchMessageVersion?.(turn.userMessage!, idx)}
                       />
                     </AnimatedUserTurn>
                   )}
@@ -416,9 +412,6 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                     onCancel={() => onCancelEditMessage?.()}
                     onSend={(value, edit) => onEditMessageSubmit ? onEditMessageSubmit(plannerMessages[0], value, edit) : false}
                     disabled={locked && !isPlanning}
-                    versions={plannerMessages[0].versions}
-                    currentVersionIndex={plannerMessages[0].currentVersionIndex}
-                    onSwitchVersion={(idx) => onSwitchMessageVersion?.(plannerMessages[0], idx)}
                   />
                 ) : (
                   <div className={`chat-bubble-${plannerMessages[0].role} chat-message-${plannerMessages[0].role}`}>
@@ -485,9 +478,6 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                   onCancel={() => onCancelEditMessage?.()}
                   onSend={(value, edit) => onEditMessageSubmit ? onEditMessageSubmit(msg, value, edit) : false}
                   disabled={locked && !isPlanning}
-                  versions={msg.versions}
-                  currentVersionIndex={msg.currentVersionIndex}
-                  onSwitchVersion={(idx) => onSwitchMessageVersion?.(msg, idx)}
                 />
               </AnimatedUserTurn>
             ))}

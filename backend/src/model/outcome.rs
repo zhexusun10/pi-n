@@ -157,11 +157,13 @@ impl Snapshot {
             let source = turn.reply.and_then(|i| {
                 let answer = &self.events[i];
                 if status == AwaitingApproval {
-                    // The review commits its own gate using the choice at review
-                    // time. The Run's original approval preference can differ.
+                    // Only the proposal that owns this sequence can request
+                    // approval. Later settings changes never rewrite it.
                     let manual = match &answer.kind {
+                        EventKind::Created { config, .. } => !config.auto_approve,
+                        EventKind::GraphRevised { planning, .. } => planning.draft_auto_approve == Some(false),
                         EventKind::PlannerReviewFinished { approval_required, .. } => *approval_required,
-                        _ => self.mode.compile_view().config.as_ref().is_some_and(|c| !c.auto_approve),
+                        _ => false,
                     };
                     if answer.sequence != sequence || !manual {
                         return None;

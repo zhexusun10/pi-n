@@ -145,7 +145,6 @@ pub(super) fn prepare(
     repository: &Path,
     text: &str,
     mut selector: Option<OutputUserTurn>,
-    selected_version: Option<usize>,
 ) -> ApiResult<(Option<UserBranch>, PlannerCut)> {
     let state = &runtime.state;
     let prior = state.planner_branch();
@@ -158,14 +157,7 @@ pub(super) fn prepare(
     let Some((directory, id, cwd)) = session(runtime, repository)? else {
         // Preflight can fail before Pi creates a conversation. There is no
         // inline user to select, just the Run's recorded opening.
-        let saved_opening = selected_version.is_some()
-            && state.events.iter().any(|e| {
-                matches!(
-                    &e.kind, EventKind::PlannerConversationEdited { old_instruction, first_turn: true, .. }
-                        if old_instruction == text
-                )
-            });
-        if selector.is_some() || (text != state.original_goal.trim() && !saved_opening) {
+        if selector.is_some() || text != state.original_goal.trim() {
             return Err(ApiError::conflict("No persisted Pi session for this Planner turn"));
         }
         for id in attempts.keys() {
@@ -191,35 +183,8 @@ pub(super) fn prepare(
             source = Some(Cursor { plan, offset, rows });
         }
     }
-    let selecting_version = selected_version.is_some() && selector.is_none();
     let branch =
         session_branch::prepare_planner_user_branch(&directory, &id, &cwd, text, selector)?;
-    if !branch.active {
-        if !selecting_version {
-            return Err(ApiError::conflict("The selected Planner user is no longer active"));
-        }
-        // Selecting a saved version reuses its parent. Cut the replacement,
-        // not the already abandoned attempt that supplied the selected text.
-        let mut saved = state.events.iter().filter(|event| {
-            matches!(&event.kind,
-                EventKind::PlannerConversationEdited {
-                    old_instruction, from_message_timestamp, from_occurrence, first_turn, ..
-                } if old_instruction == text && *first_turn == branch.first_user_turn
-                    && from_message_timestamp.is_none_or(|at| Some(at) == branch.selected_timestamp)
-                    && from_occurrence.is_none_or(|n| n == branch.selected_occurrence)
-            )
-        });
-        let edit = saved.next().ok_or("No matching Planner version")?;
-        if saved.next().is_some() {
-            return Err(ApiError::conflict("Ambiguous Planner version"));
-        }
-        let target = if branch.first_user_turn {
-            PlannerEditTarget::Opening
-        } else {
-            PlannerEditTarget::Replacement(edit.sequence)
-        };
-        return Ok((Some(branch), cut(target)?));
-    }
     let target = resolve(runtime, attempts, &prior, &branch, source)?;
     let planner_cut = cut(target)?;
     Ok((Some(branch), planner_cut))

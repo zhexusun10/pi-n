@@ -5,7 +5,7 @@ import { deduceRouteType } from "../../services/executionRoute";
 import type { graphApi } from "../../services/backend/graph";
 import { editableGraphDraft, type GraphDraft } from "../../services/snapshotOrdering";
 import type { GraphAction } from "../../services/runControls";
-import { captureGraphCommands, createGraphExecutor, type Approval, type GraphCommand } from "./application/graphCommands";
+import { captureGraphCommands, createGraphExecutor, sameProposal, type Approval, type GraphCommand } from "./application/graphCommands";
 import type { Graph, ManualNodeRequest, Snapshot } from "../../types";
 import type { RunForeground } from "../../hooks/useRunForeground";
 import type { RunContext } from "../conversation/application/runPublication";
@@ -84,7 +84,9 @@ export function useGraphActions(state: Snapshot,
 
   const save = (graph: Graph, draft?: GraphDraft) => submitDialog("editor", async () => {
     const currentDraft = editableGraphDraft(state);
-    if (draft?.runId !== currentDraft?.runId || draft?.draftSequence !== currentDraft?.draftSequence ||
+    const originalSequence = dialog.owner.approvalSequence ?? dialog.owner.source?.version;
+    if (draft?.runId !== currentDraft?.runId ||
+        (draft && (!sameProposal(dialog.owner, state) || draft.draftSequence !== originalSequence)) ||
         (!draft && state.runId && !state.approved)) {
       setError("Graph changed while editing; reopen the editor and review the current draft");
       return false;

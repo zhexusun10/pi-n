@@ -542,7 +542,6 @@ fn planner_changes_and_diffs_follow_the_active_branch_across_review_and_reload()
             instruction: "replacement".into(),
             old_instruction: "old".into(),
             literal_slash: false,
-            selected_version: None,
             from_message_timestamp: None,
             from_occurrence: None,
             planner_cut: PlannerCut {
@@ -699,7 +698,6 @@ fn edited_attempt_windows_match_lists_and_previews_across_cold_reads() {
             retained_steer_sequences: vec![],
             old_instruction: "work".into(),
             first_turn,
-            selected_version: None,
             source_direct: direct,
         }).unwrap();
         assert!(runtime.state.superseded_execution_ids.iter().any(|id| id == "old"));

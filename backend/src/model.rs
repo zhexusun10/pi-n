@@ -297,6 +297,10 @@ pub struct PlanningSummary {
     pub literal_slash: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
+    /// Approval preference captured when a foreground revision commits an
+    /// unapproved draft. Initial plans carry it in Created.config instead.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub draft_auto_approve: Option<bool>,
     /// Failed Planner attempt this turn continues after an interruption.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continued_from: Option<String>,

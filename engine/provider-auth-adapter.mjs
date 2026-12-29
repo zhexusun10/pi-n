@@ -292,7 +292,8 @@ export class ProviderAuthAdapter {
         // These reads share the provider host with interactive sign-in. Bound
         // the operation and skip catalog discovery for unrelated providers.
         return this.withRuntime({ refreshOnCreate: false, signal: AbortSignal.timeout(5000) },
-          (runtime, signal) => read(runtime, signal, (token, load) => this.usageCache.read(provider, token, request, load)));
+          (runtime, signal) => read(runtime, signal, (token, load, loadEmail) =>
+            this.usageCache.read(provider, token, request, load, loadEmail)));
       }
       case "model_visibility": return readModelVisibility();
       case "set_model_visibility": return saveModelVisibility(request.changes, request.reset ?? false, undefined, request.cacheChanges);

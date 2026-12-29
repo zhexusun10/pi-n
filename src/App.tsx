@@ -508,7 +508,6 @@ export default function App() {
                     onEditPrefillTextChange={session.setEditPrefillText}
                     onCancelEditMessage={session.handleCancelEditMessage}
                     onEditMessageSubmit={messages.edit}
-                    onSwitchMessageVersion={messages.switchVersion}
                     revertedPlannerSteerIds={planner.revertedPlannerSteers}
                     onWithdrawMessages={messages.withdrawMessages}
                     onInterrupt={opening ? cancelSelection : controls.interrupt}

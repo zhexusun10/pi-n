@@ -751,7 +751,7 @@ fn graph_opening_edit_cannot_replace_a_task_with_only_images() {
         let before = runtime.state.event_cursor();
         let images = vec![image("replacement")];
         let edit = runtime.edit_node_message_at(
-            "task", &first.execution.id, &first.task, "  ", Some(images.clone()), None, None,
+            "task", &first.execution.id, &first.task, "  ", Some(images.clone()), None,
         );
         if route == "graph" {
             assert!(edit.is_err(), "Graph tasks must remain compilable");
@@ -812,7 +812,7 @@ fn direct_image_edit_replays_one_source_slot_without_a_compile_draft() {
     let images = vec![image("replacement-a"), image("replacement-b")];
     let text = "edited caption";
     runtime.edit_node_message_at(
-        "task", &first.execution.id, &first.task, text, Some(images.clone()), None, None,
+        "task", &first.execution.id, &first.task, text, Some(images.clone()), None,
     ).unwrap();
     let cursor = runtime.state.event_cursor();
     let check = |state: &Snapshot| {

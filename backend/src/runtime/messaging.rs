@@ -390,27 +390,7 @@ impl Runtime {
         instruction: &str,
         images: Option<Vec<ImageAttachment>>,
     ) -> Result<(), String> {
-        self.edit_node_message_with_version(node, execution_id, old_text, instruction, images, None)
-    }
-
-    pub fn edit_node_message_with_version(
-        &mut self,
-        node: &str,
-        execution_id: &str,
-        old_text: &str,
-        instruction: &str,
-        images: Option<Vec<ImageAttachment>>,
-        selected_version: Option<usize>,
-    ) -> Result<(), String> {
-        self.edit_node_message_at(
-            node,
-            execution_id,
-            old_text,
-            instruction,
-            images,
-            selected_version,
-            None,
-        )
+        self.edit_node_message_at(node, execution_id, old_text, instruction, images, None)
     }
 
     /// All turns respect publication and writer ownership. Only an in-graph

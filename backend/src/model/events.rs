@@ -10,7 +10,7 @@ macro_rules! run_events {
         pub(crate) enum EventFamily { $( $family, )+ }
 
         #[derive(Clone, Debug, Serialize, Deserialize)]
-        #[serde(tag = "type")]
+        #[serde(tag = "type", deny_unknown_fields)]
         pub enum EventKind {
             $($( $(#[$attr])* #[serde(rename = $name)]
                 $variant $( { $($fields)* } )?,
@@ -93,8 +93,6 @@ run_events! {
             retained_steer_sequences: Vec<i64>,
             old_instruction: String,
             first_turn: bool,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            selected_version: Option<usize>,
             #[serde(default, skip_serializing_if = "std::ops::Not::not")]
             source_direct: bool,
         },
@@ -398,8 +396,6 @@ run_events! {
             old_instruction: String,
             instruction: String,
             first_turn: bool,
-            #[serde(default, skip_serializing_if = "Option::is_none")]
-            selected_version: Option<usize>,
             /// Pi message timestamp of the abandoned user turn. The replayed
             /// transcript row carries the same value, so it identifies the turn
             /// even when its text repeats.

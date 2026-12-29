@@ -50,6 +50,14 @@ impl Drop for ReadReply {
     }
 }
 
+impl CommandOpening {
+    // Pi input hooks can emit [] where admission and dispatch omit images.
+    // Compare the ordered payload, not the optional list's representation.
+    pub(super) fn matches_input(&self, text: &str, images: Option<&[crate::model::ImageAttachment]>) -> bool {
+        self.goal == text && self.images.as_deref().unwrap_or_default() == images.unwrap_or_default()
+    }
+}
+
 fn decode_opening(instance: &str, event: &Value) -> Result<CommandOpening, String> {
     let goal = event["goal"].as_str().ok_or("Invalid command input")?.trim();
     let images: Option<Vec<crate::model::ImageAttachment>> =
@@ -317,7 +325,7 @@ impl Commands {
             | ExecutionInput::PlannerTurn { text, .. }) =
             (self.admitted(), self.inbox.opening.get(), request.task)
         {
-            if turn.goal == text && turn.images.as_deref() == request.images {
+            if turn.matches_input(text, request.images) {
                 return Ok(());
             }
         }

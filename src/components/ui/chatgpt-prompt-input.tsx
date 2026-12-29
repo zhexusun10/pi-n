@@ -873,21 +873,21 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
     };
 
     const withdrawing = isWithdrawing || recall.pendingAction === "withdraw";
-    const resuming = isContinuing || (sendGrace === "continue" && !hasDraft && !isWorking && !onContinue);
-    const showSpinner = withdrawing || resuming || (isVerifyingModel && !actionPending);
-    const showContinue = !actionPending && !hasDraft && !isWorking && !!onContinue;
+    const resuming = isContinuing || (sendGrace === "continue" && !hasDraft && !isWorking);
+    const showSpinner = withdrawing || (isVerifyingModel && !actionPending);
+    const showContinue = !resuming && !actionPending && !hasDraft && !isWorking && !!onContinue;
     const canSubmit = !draftOnly && (hasDraft || showContinue) && !inputLocked && !isVerifyingModel && !isTogglingFast
       && !home?.problem && !home?.refused;
     const workingEmpty = isWorking && !hasDraft;
-    // A pointer send keeps its arrow. Continue has no draft to send: show
-    // Stop as soon as work starts, but guard it against the second click.
-    const showWorkingStop = workingEmpty && sendGrace !== "send" && !actionPending;
+    // Continue switches straight to Stop. The submission lock and pointer
+    // guard still prevent a second click from interrupting the resumed agent.
+    const showWorkingStop = resuming || (workingEmpty && sendGrace !== "send" && !actionPending);
     // Clearing the visible draft must not turn the arrow while waiting for a
     // receipt or for the pointer guard to release Stop.
     const arrowHasText = isAwaitingAcceptance || (workingEmpty && sendGrace === "send") ? submittedWithTextRef.current : hasText;
     // The foreground lock prevents a second send, but isn't a disabled visual
     // state. Keep the accent through submission and the pointer grace before Stop.
-    const sendButtonClass = showWorkingStop ? "working active" : canSubmit || actionPending || resuming || workingEmpty ? "active" : "";
+    const sendButtonClass = showWorkingStop ? "working active" : canSubmit || actionPending || workingEmpty ? "active" : "";
     const sendButtonVisualKey = `${sendButtonClass}:${actionPending}`;
     const prevSendButtonVisualKeyRef = useRef(sendButtonVisualKey);
     useLayoutEffect(() => {
@@ -1164,18 +1164,16 @@ export const PromptBox = React.forwardRef<HTMLTextAreaElement, PromptBoxProps>(
               aria-label={
                 withdrawing
                   ? t("正在撤回…")
-                  : resuming
-                  ? t("正在继续")
-                  : actionPending
-                    ? t("正在发送…")
                   : showWorkingStop
                     ? t("点击打断执行")
-                    : isVerifyingModel
-                      ? t("正在确认模型选择…")
-                      : showContinue
-                        ? t("继续当前 Agent（不会追加消息）")
-                        : liveMode && hasDraft
-                          ? (liveMode === "followUp" ? t("排队到最终回复后发送 (Queue)") : t("发送以实时调整方向 (Steer)"))
+                    : actionPending
+                      ? t("正在发送…")
+                      : isVerifyingModel
+                        ? t("正在确认模型选择…")
+                        : showContinue
+                          ? t("继续当前 Agent（不会追加消息）")
+                          : liveMode && hasDraft
+                            ? (liveMode === "followUp" ? t("排队到最终回复后发送 (Queue)") : t("发送以实时调整方向 (Steer)"))
                           : t("发送消息")
               }
             >

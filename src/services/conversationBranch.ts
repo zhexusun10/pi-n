@@ -1,5 +1,5 @@
-import type { ChatMessage, ChatMessageVersion, Execution, GraphEvent, Snapshot } from "../types";
-import { sameImages, withoutSteerIdentity } from "../lib/steerDelivery";
+import type { ChatMessage, Execution, GraphEvent, Snapshot } from "../types";
+import { withoutSteerIdentity } from "../lib/steerDelivery";
 import { indexExecutionEvents, type ExecutionEventIndex } from "./executionIndex";
 import { inactiveConversationExecutions } from "../lib/runPhase";
 import { outputRows, verifiedEventPrefix } from "./snapshotDelta";
@@ -30,31 +30,16 @@ export function activeLocalNodeMessages(
 export function sessionEntriesAfterNodeEdit(options: {
   entries: readonly ChatMessage[];
   snapshot: Snapshot;
-  targetNode: string;
+  receipt?: GraphEvent;
   targetMsg: ChatMessage;
   updatedMsg?: ChatMessage;
-  previousEventSequence?: number;
   preEditIds?: ReadonlySet<string>;
   dropTargetNodeEntries?: boolean;
 }): ChatMessage[] {
-  const {
-    entries,
-    snapshot,
-    targetNode,
-    targetMsg,
-    updatedMsg,
-    previousEventSequence = Number.NEGATIVE_INFINITY,
-    preEditIds,
-    dropTargetNodeEntries = false,
-  } = options;
-  const latestEdit = [...snapshot.events].reverse().find(event =>
-    event.type === "conversation_edited" &&
-    event.target === targetNode &&
-    event.sequence > previousEventSequence,
-  );
-  if (!latestEdit) return [...entries];
-
-  const affectedNodes = new Set(latestEdit.nodes?.length ? latestEdit.nodes : [targetNode]);
+  const { entries, snapshot, receipt, targetMsg, updatedMsg, preEditIds, dropTargetNodeEntries } = options;
+  if (receipt?.type !== "conversation_edited" || !receipt.target) return [...entries];
+  const targetNode = receipt.target;
+  const affectedNodes = new Set(receipt.nodes?.length ? receipt.nodes : [targetNode]);
   const targetIndex = findBranchTargetIndex(entries, targetMsg);
   const branch = indexConversationBranch(snapshot);
   const lookup = branch.index.lookup;
@@ -66,9 +51,9 @@ export function sessionEntriesAfterNodeEdit(options: {
       continue;
     }
     if (!entry.node) {
-      if (latestEdit.first_turn && latestEdit.instruction !== undefined && index === 0 && !targetMsg.node) {
-        next.push({ ...withoutSteerIdentity(updatedMsg ?? entry), text: latestEdit.instruction, images: latestEdit.images,
-          timestamp: latestEdit.timestamp });
+      if (receipt.first_turn && receipt.instruction !== undefined && index === 0 && !targetMsg.node) {
+        next.push({ ...withoutSteerIdentity(updatedMsg ?? entry), text: receipt.instruction, images: receipt.images,
+          timestamp: receipt.timestamp });
       } else {
         next.push(entry);
       }
@@ -80,22 +65,22 @@ export function sessionEntriesAfterNodeEdit(options: {
     }
     const event = lookup(entry);
     const sinceDispatch = preEditIds !== undefined && !preEditIds.has(entry.id);
-    if (sinceDispatch || (event ? event.sequence > latestEdit.sequence : entry.steerRequestId)) {
+    if (sinceDispatch || (event ? event.sequence > receipt.sequence : entry.steerRequestId)) {
       next.push(entry);
       continue;
     }
-    if (dropTargetNodeEntries || latestEdit.first_turn || index === targetIndex || event === latestEdit) continue;
+    if (dropTargetNodeEntries || receipt.first_turn || index === targetIndex || event === receipt) continue;
     if (event ? branch.keep(entry.node, event) : targetIndex >= 0 && (entry.node !== targetNode || index < targetIndex)) next.push(entry);
   }
 
-  if (updatedMsg && !dropTargetNodeEntries && !latestEdit.first_turn) {
+  if (updatedMsg && !dropTargetNodeEntries && !receipt.first_turn) {
     next.push({
       ...withoutSteerIdentity(updatedMsg),
       // The replacement belongs to the edit, not its superseded source.
-      id: `event-${latestEdit.sequence}`,
+      id: `event-${receipt.sequence}`,
       node: targetNode,
       runId: snapshot.runId || updatedMsg.runId,
-      executionId: branch.index.executionId(snapshot.nodes, latestEdit),
+      executionId: branch.index.executionId(snapshot.nodes, receipt),
     });
   }
   return next;
@@ -120,23 +105,16 @@ export function findBranchTargetIndex(
 }
 
 /** Every edit supplies a complete input. An explicit undefined images value
- * clears the prior images, even if they are retained in an earlier version. */
+ * clears the prior images. */
 export interface EditedInput {
   text: string;
   files: ChatMessage["files"];
   images: ChatMessage["images"];
 }
 
-export function editedMessage(current: ChatMessage, input: EditedInput,
-  receipt?: GraphEvent, sourceExecutionId?: string): ChatMessage {
-  const timestamp = receipt?.timestamp ?? Date.now();
-  const initialVersion: ChatMessageVersion = {
-    id: "v1", text: current.text, files: current.files, images: current.images,
-    timestamp: current.timestamp ?? timestamp, executionId: sourceExecutionId,
-  };
-  const id = sourceExecutionId && receipt ? editVersionId(receipt) : `v${timestamp}`;
-  const versions = [...(current.versions ?? [initialVersion]), { id, ...input, timestamp }];
-  return { ...withoutSteerIdentity(current), ...input, timestamp, versions, currentVersionIndex: versions.length - 1 };
+export function editedMessage(current: ChatMessage, input: EditedInput, receipt?: GraphEvent): ChatMessage {
+  return { ...withoutSteerIdentity(current), ...input, timestamp: receipt?.timestamp ?? Date.now(),
+    ...(receipt?.first_turn && { openingEditSequence: receipt.sequence }) };
 }
 
 export function branchEditedMessageEntries(entries: readonly ChatMessage[], targetMsg: ChatMessage, input: EditedInput) {
@@ -148,60 +126,6 @@ export function branchEditedMessageEntries(entries: readonly ChatMessage[], targ
 
 export function executionIdForMessage(state: Snapshot, event: GraphEvent): string | undefined {
   return event.execution_id || indexExecutionEvents(state).executionId(state.nodes, event);
-}
-
-export function versionIndexForEdit(state: Snapshot, edit: GraphEvent, versions = versionsForEdit(state, edit)): number {
-  return edit.selected_version ?? versions.length - 1;
-}
-
-export function editVersionId(edit: GraphEvent) {
-  return `edit:${edit.sequence}`;
-}
-
-/** A version owns display metadata through its writer or its durable edit
- * receipt (available before Started). Neither text nor array position alone
- * can transfer metadata from another branch. Never override durable input. */
-export function openingVersions(state: Snapshot, edit: GraphEvent, index: ExecutionEventIndex, local?: ChatMessageVersion[]) {
-  const versions = versionsForEdit(state, edit, index);
-  if (!local?.length) return versions;
-  const byWriter = new Map(local.filter(v => v.executionId).map(v => [v.executionId, v]));
-  const byEdit = new Map(local.map(v => [v.id, v]));
-  return versions.map(version => {
-    const metadata = (version.executionId && byWriter.get(version.executionId)) || byEdit.get(version.id);
-    if (!metadata || (metadata.executionId && metadata.executionId !== version.executionId)
-        || metadata.text !== version.text || !sameImages(metadata.images, version.images)) return version;
-    return { ...version, files: metadata.files, timestamp: metadata.timestamp };
-  });
-}
-
-export function versionsForEdit(state: Snapshot, edit: GraphEvent, index = indexExecutionEvents(state)): ChatMessageVersion[] {
-  const versions: ChatMessageVersion[] = [];
-  let cursor: GraphEvent | undefined = edit;
-  const visited = new Set<number>();
-  while (cursor?.type === "conversation_edited" && !visited.has(cursor.sequence)) {
-    visited.add(cursor.sequence);
-    if (cursor.selected_version !== undefined) {
-      const previous = index.versionSource.get(cursor.sequence);
-      const base = previous ? versionsForEdit(state, previous, index) : [];
-      const branchEnd = versions.length === 0 ? base.length : cursor.selected_version + 1;
-      return [...base.slice(0, branchEnd), ...versions];
-    }
-    const nextExecution = index.executionId(state.nodes, cursor);
-    versions.unshift({ id: editVersionId(cursor), text: cursor.instruction ?? "", images: cursor.images,
-      timestamp: cursor.timestamp, executionId: nextExecution });
-    const source: GraphEvent | undefined = cursor.from_event_sequence === undefined ? undefined : index.bySequence.get(cursor.from_event_sequence);
-    const parent: GraphEvent | undefined = source && (source.node ?? source.target ?? source.execution?.node) === cursor.target &&
-      (!source.execution_id || !cursor.from_execution_id || source.execution_id === cursor.from_execution_id) ? source : undefined;
-    if (parent?.type === "conversation_edited") cursor = parent;
-    else {
-      versions.unshift({ id: `v${parent?.sequence ?? cursor.sequence}-before`, text: cursor.old_instruction ?? "",
-        // The original opening points at Started, but its images live on Routed.
-        images: parent?.images ?? (cursor.first_turn ? index.serialImages : undefined),
-        timestamp: parent?.timestamp ?? cursor.timestamp, executionId: cursor.from_execution_id });
-      break;
-    }
-  }
-  return versions;
 }
 
 export type ConversationExecution = Execution & {

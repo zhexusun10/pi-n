@@ -10,6 +10,6 @@ export function editableGraphDraft(state: Snapshot): GraphDraft | undefined {
   if (!decision?.editGraph.allowed || state.approved) return;
   // Rejected drafts and empty answers are editable but not approvable.
   // Their edit token is the observed version, never a synthetic approval.
-  if (state.phase === "awaiting_approval") return state.approvalSequence ? graphDraft(state) : undefined;
+  if (state.approvalSequence !== undefined) return graphDraft(state);
   return { runId: decision.runId, draftSequence: decision.version };
 }

@@ -20,7 +20,6 @@ export interface ExecutionEventIndex {
   readonly byNode: Groups;
   readonly steers: Groups;
   readonly firstTurnEdits: ReadonlyMap<string, GraphEvent>;
-  readonly versionSource: ReadonlyMap<number, GraphEvent>;
   readonly serialImages: GraphEvent["images"];
   readonly planner: ReadonlyMap<string, Readonly<Delivery>>;
   /** A submitted request exists before its first Pi receipt. */
@@ -69,9 +68,6 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
   const waitingEdits = new Map<string, GraphEvent[]>();
   const steers = new Map<string, GraphEvent[]>();
   const firstTurnEdits = new Map<string, GraphEvent>();
-  const editRoots = new Map<number, number>();
-  const latestVersion = new Map<number, GraphEvent>();
-  const versionSource = new Map<number, GraphEvent>();
   let serialImages: GraphEvent["images"];
   function removeSubmission(sequence: number) {
     const sent = bySequence.get(sequence);
@@ -146,15 +142,6 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
         inputs.add(event);
         append(waitingEdits, event.target ?? event.node, event);
         if (event.first_turn && event.target) firstTurnEdits.set(event.target, event);
-        // Selecting a version can point back to the original input. Follow
-        // that edit chain, not whichever turn on this node was edited last.
-        const from = event.from_event_sequence;
-        if (from === undefined) break;
-        const root = editRoots.get(from) ?? from;
-        editRoots.set(event.sequence, root);
-        const previous = latestVersion.get(root);
-        if (event.selected_version === undefined) latestVersion.set(root, event);
-        else if (previous && previous.target === event.target) versionSource.set(event.sequence, previous);
         break;
       }
       case "direct_opened":
@@ -212,7 +199,7 @@ function fold(events: readonly GraphEvent[], facts?: Snapshot["deliveryFacts"]):
       return deliveries.get(requestKey(input.executionId, input.steerRequestId));
     }
   }
-  return { bySequence, byNode, executionId, steers, firstTurnEdits, versionSource, serialImages,
+  return { bySequence, byNode, executionId, steers, firstTurnEdits, serialImages,
     planner, deliveryFor, receiptFor: input => deliveryFor(input)?.receipt,
     lookup, withdrawals, visibleEvents: withdrawals?.visibleEvents ?? events };
 }

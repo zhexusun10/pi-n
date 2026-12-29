@@ -208,7 +208,6 @@ fn planner_continuation_detects_graph_changes_from_opening_message_edits() {
                 retained_steer_sequences: vec![],
                 old_instruction: "old task".into(),
                 first_turn,
-                selected_version: None,
                 source_direct: false,
             },
             EventKind::PlannerConversationEdited {
@@ -216,7 +215,6 @@ fn planner_continuation_detects_graph_changes_from_opening_message_edits() {
                 old_instruction: "old goal".into(),
                 instruction: "new goal".into(),
                 first_turn,
-                selected_version: None,
                 from_message_timestamp: None,
                 from_occurrence: None,
                 planner_cut: crate::model::PlannerCut::default().for_attempt("next"),

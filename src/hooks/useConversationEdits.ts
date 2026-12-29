@@ -1,23 +1,21 @@
 import { t } from "../i18n";
-import { useCallback, type Dispatch, type SetStateAction } from "react";
+import type { Dispatch, SetStateAction } from "react";
 import { useStableCallback } from "./useStableCallback";
-import type { Snapshot, PlanRouteType, ChatMessage, ImageAttachment } from "../types";
-import { conversationCursor } from "../features/conversation/domain/composerTarget";
-import { openEditSession, type EditSession } from "../features/conversation/application/editSession";
+import type { Snapshot, PlanRouteType, ChatMessage, GraphEvent, ImageAttachment } from "../types";
+import type { conversationCursor } from "../features/conversation/domain/composerTarget";
+import type { EditSession } from "../features/conversation/application/editSession";
 import { assertOpeningUnchanged, mergerEditTarget } from "../features/conversation/application/editTarget";
 import { editContent } from "../features/conversation/application/editContent";
-import { submissionId, type MessageEdit } from "../features/conversation/application/submission";
+import type { MessageEdit } from "../features/conversation/application/submission";
 import { deliverExecutionInput, executionSubmission } from "../features/conversation/application/executionDelivery";
 import type { RunReceipts } from "../features/conversation/useRunReceipts";
 import type { ConversationPort } from "../services/conversationCommands";
 import {
-  branchEditedMessageEntries, editedMessage, openingEdit,
-  sessionEntriesAfterNodeEdit,
+  branchEditedMessageEntries, editedMessage, sessionEntriesAfterNodeEdit,
 } from "../services/conversationBranch";
 import { latestMergerFor } from "../lib/graphNodeIdentity";
 import { directStopTarget } from "../services/runControls";
 import { sameVisit, captureDecision, runPermissions, capabilityReason } from "../lib/runCapabilities";
-import { withoutSteerIdentity } from "../lib/steerDelivery";
 
 import type { OpeningOptions } from "../features/conversation/application/openingLifecycle";
 import type { StartDirect } from "../features/direct/application/launch";
@@ -56,7 +54,7 @@ interface ConversationEditsOptions extends Pick<RunReceipts, "publishRunReceipt"
   foregroundGeneration: { readonly current: number };
 }
 
-/** Branch a durable turn and project the selected version into its owning conversation. */
+/** Branch a durable turn and project its replacement into its owning conversation. */
 export function useConversationEdits({
   conversation, state, routeType, ownsEdit, setSelectedMergerId, sessionEntries, effectiveMessages,
   setSessionEntries, setGoal, setError, cancelEdit, startPlanGoal, startDirect, run, requireRepository, repository,
@@ -132,12 +130,7 @@ export function useConversationEdits({
       if (isCurrent() && stillOwns(session, cursor) && edit.isCurrent?.() !== false) setError(String(error));
       return false;
     };
-    const content = editContent(targetMsg, newText, edit);
-    if (!content) {
-      setError(t("无法定位要切换的对话版本，请重新加载对话后重试。"));
-      return false;
-    }
-    const { original, instruction, body, images, files } = content;
+    const { original, instruction, body, images, files } = editContent(targetMsg, newText, edit);
     if (!body && !images?.length) return false;
     if (repositoryBlocked) {
       setError(repositoryError || t("正在确认项目绑定，请稍后重试。"));
@@ -157,18 +150,11 @@ export function useConversationEdits({
     }
 
     const replacement = { text: instruction, files, images };
-    const versionIndex = edit.kind === "version" ? edit.index : undefined;
-    // Selecting an existing version activates a Pi tree branch. Never append
-    // another version for this operation, even if the input is identical.
-    const selectedVersion = versionIndex === undefined ? undefined
-      : { ...withoutSteerIdentity(targetMsg), ...replacement, currentVersionIndex: versionIndex };
     const branch = (entries = sessionEntries) => branchEditedMessageEntries(entries, targetMsg, replacement);
-    const opening = (snapshot: Snapshot, writer?: string): ChatMessage => ({
-      ...editedMessage(targetMsg, replacement, openingEdit(snapshot.events,
-        writer ? "conversation_edited" : "planner_conversation_edited"), writer),
+    const opening = (receipt?: GraphEvent): ChatMessage => ({
+      ...editedMessage(targetMsg, replacement, receipt),
       id: "msg-initial-goal", role: "user", parentId: null, node: undefined, runId,
     });
-    const submit = (work: () => Promise<boolean>) => selectedVersion ? work() : run(work);
 
     try {
       // A Merger accepts the same commands and receipts as the composer. A
@@ -178,9 +164,9 @@ export function useConversationEdits({
       if (bound.kind === "merger") {
         const destination = mergerEditTarget(state, edit, bound.node, bound.executionId);
         const { target } = destination;
-        const row = selectedVersion ?? branch(sessionEntries.length ? sessionEntries : effectiveMessages).updatedMsg;
+        const row = branch(sessionEntries.length ? sessionEntries : effectiveMessages).updatedMsg;
         const submission = executionSubmission(row, destination, edit.requestId);
-        return await submit(async () => {
+        return await run(async () => {
           if (!await requireEditRepository()) return false;
           const delivery = await deliverExecutionInput(conversation, destination, submission,
             { literalSlash: instruction.startsWith("/") || undefined });
@@ -201,7 +187,7 @@ export function useConversationEdits({
       }
 
       const node = bound.kind === "node" ? bound.selector.node : undefined;
-      if (branchSequence && isInitialGoal && !selectedVersion) assertOpeningUnchanged(state, branchSequence, node);
+      if (branchSequence && isInitialGoal) assertOpeningUnchanged(state, branchSequence, node);
 
       // An unadmitted opening has no durable turn to branch. Only a fresh
       // launch may replace the visible draft, after its own preflight passes.
@@ -216,11 +202,9 @@ export function useConversationEdits({
           await conversation.control("stop", { runId, ...stop });
           if (!isCurrent() || !stillOwns(session, cursor) || edit.isCurrent?.() === false) return false;
         }
-        const entry = editedMessage(targetMsg, replacement);
         const input = { goal: instruction, options: { displayText: instruction, files, images,
           literalSlash: instruction.startsWith("/") || undefined }, editedMessage: {
-            id: "msg-initial-goal", parentId: null, role: "user" as const, ...replacement, timestamp: entry.timestamp,
-            versions: entry.versions, currentVersionIndex: entry.currentVersionIndex,
+            id: "msg-initial-goal", parentId: null, role: "user" as const, ...replacement, timestamp: Date.now(),
           } };
         const launch = routeType === "graph"
           ? startPlanGoal({ ...input, target: { kind: "new", mode: "graph" } })
@@ -235,9 +219,8 @@ export function useConversationEdits({
         if (routeType !== "graph" || !runId) throw new Error(t("当前没有可回退的 Planner 会话。"));
         if (!await requireEditRepository() || !canEditPlanner()) return false;
         const input = { runId, branchSequence, requestId: edit.requestId, oldText: original, instruction, images,
-          ...(selectedVersion ? { versionIndex }
-            : { messageTimestamp: targetMsg.piMessageTimestamp, plannerSteerId: targetMsg.plannerSteerId }) };
-        const source = !selectedVersion && targetMsg.plannerSource;
+          messageTimestamp: targetMsg.piMessageTimestamp, plannerSteerId: targetMsg.plannerSteerId };
+        const source = targetMsg.plannerSource;
         const snapshot = await conversation.editPlanner(source ? { ...input, ...source } : input);
         const latest = acceptReceipt(snapshot);
         if (!latest) return false;
@@ -259,15 +242,9 @@ export function useConversationEdits({
         // a preflight retry cannot overwrite newer local work.
         let edited: ChatMessage;
         if (receipt.first_turn ?? isInitialGoal) {
-          edited = selectedVersion ?? opening(snapshot);
+          edited = opening(receipt);
           setSessionEntries([edited]);
           setGoal(body);
-        } else if (selectedVersion) {
-          edited = selectedVersion;
-          setSessionEntries(prev => {
-            const index = prev.findIndex(entry => entry.id === targetMsg.id);
-            return index >= 0 ? prev.slice(0, index) : effectiveMessages.slice(0, 1);
-          });
         } else {
           const { updatedMsg, previousEntries } = branch();
           edited = updatedMsg;
@@ -282,23 +259,31 @@ export function useConversationEdits({
       }
 
       const target = bound.selector;
-      const previousEventSequence = state.events.at(-1)?.sequence;
       const preEditIds = new Set(sessionEntries.map(entry => entry.id));
-      return await submit(async () => {
+      return await run(async () => {
         if (!await requireEditRepository()) return false;
         const snapshot = await conversation.editNode({ runId, branchSequence, ...target, instruction, images });
-        if (!acceptReceipt(snapshot)) return false;
-        // Queue replacements are projected directly from their receipt. They
-        // do not create a Pi branch or a selectable historical version.
+        const latest = acceptReceipt(snapshot);
+        if (!latest) return false;
+        // The locked branch check makes this the first edit of this target
+        // after the observed cursor. A receipt read-back can include later
+        // edits: never attach this draft to the last one or resume it.
+        const receipt = snapshot.events.find(event => event.sequence > branchSequence && event.target === target.node &&
+          (target.pendingSequence === undefined ? event.type === "conversation_edited"
+            : event.type === "invalidated" && event.replaces_sequence === target.pendingSequence));
+        if (receipt && latest.executionHistory?.removedInputSequences.includes(receipt.sequence)) {
+          closeEditor();
+          return true;
+        }
         if (target.pendingSequence !== undefined) return finishAcceptedEdit(snapshot);
-        if (isInitialGoal) setGoal(body);
-        if (isInitialGoal && !selectedVersion) {
-          setSessionEntries([opening(snapshot, target.executionId)]);
+        if (isInitialGoal) {
+          setGoal(body);
+          setSessionEntries([opening(receipt)]);
         } else {
-          const dropTargetNodeEntries = !selectedVersion && (targetMsg.userTurnOffset !== undefined || edit.kind === "task");
-          const updatedMsg = selectedVersion ?? (dropTargetNodeEntries ? undefined : branch().updatedMsg);
+          const dropTargetNodeEntries = targetMsg.userTurnOffset !== undefined || edit.kind === "task";
+          const updatedMsg = dropTargetNodeEntries ? undefined : branch().updatedMsg;
           setSessionEntries(entries => sessionEntriesAfterNodeEdit({
-            entries, snapshot, targetNode: target.node, targetMsg, updatedMsg, previousEventSequence, preEditIds, dropTargetNodeEntries,
+            entries, snapshot, receipt, targetMsg, updatedMsg, preEditIds, dropTargetNodeEntries,
           }));
         }
         return finishAcceptedEdit(snapshot);
@@ -306,18 +291,5 @@ export function useConversationEdits({
     } catch (error) { return reportEditError(error); }
   });
 
-  const handleSwitchMessageVersion = useCallback((message: ChatMessage, index: number) => {
-    const version = message.versions?.[index];
-    if (!version || index === message.currentVersionIndex) return;
-    const execution = version.executionId
-      ? (state.executions.find(item => item.id === version.executionId)
-         ?? (state.mergers ?? []).find(item => item.id === version.executionId))
-      : undefined;
-    const row = { ...message, executionId: execution?.id ?? message.executionId };
-    const session = openEditSession(state, routeType, row, null, effectiveMessages[0]?.id, "version", index, visit);
-    void handleEditMessageSubmit(row, version.text,
-      { kind: "version", index, session, ...submissionId(conversationCursor(state, null, visit)) });
-  }, [handleEditMessageSubmit, state, routeType, effectiveMessages, visit]);
-
-  return { handleEditMessageSubmit, handleSwitchMessageVersion, retryPlannerReplacement };
+  return { handleEditMessageSubmit, retryPlannerReplacement };
 }

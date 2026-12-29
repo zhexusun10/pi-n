@@ -23,7 +23,7 @@ const newShard = () => ({
 type Shard = ReturnType<typeof newShard>;
 type ViewPolicy = "select" | "if-viewed" | "background";
 interface CommitOptions { view?: ViewPolicy; holdDraft?: boolean; since?: number }
-interface Base { version: string | null; snapshot: WireSnapshot; bytes: number }
+interface Base { connectionStart: number; version: string | null; snapshot: WireSnapshot; bytes: number }
 interface PollTicket {
   id: string; token: symbol; since: number; pending: Shard["pending"]; version: string | null; base?: Base;
 }
@@ -195,13 +195,16 @@ export class RunSnapshotStore {
     const sequence = snapshot.eventCursor;
     if (sequence < shard.sequence || (shard.revision > since &&
         (sequence === shard.sequence || options.view === "background" || shard.suspended))) return false;
-    const previous = this.latest(snapshot.runId);
+    const previous = this.durable(snapshot.runId);
     if (previous) {
-      try { checkSnapshotOrder(previous, snapshot); }
+      // A reconnect retires the live projection. A contended navigation can
+      // also return plain journal metadata before the first versioned read.
+      const rebase = previous.connectionStart !== this.connectionStart || (poll && previous.version === null);
+      try { checkSnapshotOrder(previous.snapshot, snapshot, rebase ? "journal" : "projection"); }
       catch { return false; }
-      snapshot = shareProjection(previous, snapshot);
+      snapshot = shareProjection(previous.snapshot, snapshot);
     }
-    const base = { snapshot, version: poll?.result.version ?? null,
+    const base = { snapshot, connectionStart: this.connectionStart, version: poll?.result.version ?? null,
       bytes: projectionBytes(snapshot, poll?.ticket?.base, poll?.result.delta) };
     const revision = shard.revision = nextObservation();
     shard.sequence = sequence;

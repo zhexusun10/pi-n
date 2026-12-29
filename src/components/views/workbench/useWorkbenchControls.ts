@@ -10,10 +10,10 @@ export interface WorkbenchControls {
   onControl: (action: WorkbenchAction, extra?: { node?: string }) => boolean | void | Promise<boolean | void>;
   onOpenApproval: () => void;
   locked: boolean;
-  isPlanning: boolean;
 }
 
 interface ControlOptions extends WorkbenchControls {
+  localPlanning: boolean;
   state: Snapshot;
   activity: RuntimeActivity[];
   selectedNode?: { id: string };
@@ -26,9 +26,9 @@ interface ControlOptions extends WorkbenchControls {
 }
 
 export function useWorkbenchControls({ state, activity, selectedNode, selectedState, latestAttempt, selectedMerger,
-  publicationMergerSelected, isNodeMergerSelected, nodeMergerTarget, isPlanning, locked,
+  publicationMergerSelected, isNodeMergerSelected, nodeMergerTarget, localPlanning, locked,
   onControl, onOpenApproval }: ControlOptions) {
-  const controls = graphControls(state, isPlanning);
+  const controls = graphControls(state, localPlanning);
   const projected = runCapabilities(state);
   const { graphPhase } = controls;
   // Claim synchronously, including two keyboard submits in one render.
@@ -56,7 +56,7 @@ export function useWorkbenchControls({ state, activity, selectedNode, selectedSt
   const resumingPausedWork = state.workbench?.resumingPausedWork === true;
   const hasOtherFailures = state.workbench?.hasOtherFailures === true;
   const canContinueNode = (node?: { canResume?: boolean }) =>
-    !!projected && !isPlanning && controlPending === null && nodeRecoveryAllowed(state, node);
+    !!projected && controlPending === null && nodeRecoveryAllowed(state, node);
   const continueNode = (node: string) => canContinueNode(state.nodes[node]) && send("resume_node", node);
   const publicationStatus = state.workbench?.publication;
   const publicationMerging = publicationStatus === "merging";
@@ -83,11 +83,9 @@ export function useWorkbenchControls({ state, activity, selectedNode, selectedSt
     : publicationFailedNow ? "publication:failed"
       : publicationWorking ? `publication:${publicationMerging ? "merging" : "publishing"}`
         : `phase:${graphPhase}:${state.approved ? "approved" : "draft"}:${resumingPausedWork ? "resuming" : "stopped"}:${hasOtherFailures ? "failed" : "clean"}`;
-  const footerControlKey = publicationFailedNow ? "publication:failed"
-    : graphPhase === "awaiting_approval" ? "approval" : state.approved && !publicationWorking ? "execution" : "none";
   return {
     footer: { ...controls, completed, activityStatus, publicationWorking, publicationMerging, publicationFailedNow,
-      publicationErrorText, publicationTarget, footerStatusKey, footerControlKey,
+      publicationErrorText, publicationTarget, footerStatusKey,
       resumingPausedWork, hasOtherFailures, controlPending, locked,
       canRetryPublication, onRetryPublication: retryPublication, onOpenApproval,
       onReject: () => controls.canReject && onControl("reject"),

@@ -642,6 +642,48 @@ test(`an image edit cannot resume a later pause observed during conversion (init
   assert.deepEqual(errors, []);
 });
 
+test("an idle Direct upload keeps its branch when another follow-up finishes first", { timeout: 30_000 }, async t => {
+  const { current, page, open, composer, draft, event, controls, errors } = await stopFixture(t, { direct: true });
+  const [first] = current.executions;
+  function finish(writer) {
+    Object.assign(writer, { status: "completed", completedAt: current.eventCursor + 1, after: "" });
+    current.nodes.task.status = "completed";
+    current.phase = "completed";
+    event("finished", { execution_id: writer.id, head: "" });
+    const settled = event("settled").sequence;
+    Object.assign(current, runFixture(current.runId, settled, { direct: "none", turnOutcome: completed(settled) }));
+  }
+  finish(first);
+  const seen = current.eventCursor;
+  await watchAttempts(page, current);
+  await open();
+  await composer.fill("My follow-up");
+  await holdImageRead(page);
+  await composer.press("Enter");
+  await page.waitForFunction(() => !!window.convert);
+  const other = event("invalidated", { target: "task", nodes: ["task"], human: true,
+    instruction: "From another window", request_id: crypto.randomUUID() });
+  const next = { ...first, id: "second", attempt: 2, revision: 2, startedAt: other.sequence + 1 };
+  current.nodes.task.revision = 2;
+  current.executions.push(next);
+  event("started", { execution: { ...next, status: "running", completedAt: null }, message_sequences: [other.sequence] });
+  finish(next);
+  await page.locator(".chat-message-row.user", { hasText: other.instruction }).waitFor();
+  await page.evaluate(() => window.convert());
+  const alert = page.getByRole("alert");
+  await t.waitFor(async () => assert.ok(controls.length || await alert.count()), { timeout: 5000 });
+  assert.equal(controls.length, 1, (await alert.allTextContents()).join(" "));
+  const [{ body, route }] = controls;
+  assert.deepEqual([body.action, body.branchSequence, body.executionId], ["intervene", seen, undefined]);
+  assert.deepEqual(body.images, [proof]);
+  // A concurrent edit after the last poll is still the backend's decision.
+  await route.fulfill({ status: 409, json: { error: "Conversation branch changed" } });
+  await page.getByRole("alert").filter({ hasText: "Conversation branch changed" }).waitFor();
+  await draft("My follow-up");
+  assert.equal(await page.locator(".prompt-box-preview-img").count(), 1);
+  assert.deepEqual(errors, []);
+});
+
 test("navigation retires conversion before the retained Home composer can launch a turn", { timeout: 30_000 }, async t => {
   const { current, page, open, composer, controls, errors } = await stopFixture(t, { direct: true });
   const home = page.locator(".landing-screen textarea");
@@ -940,6 +982,13 @@ for (const merger of [false, true]) for (const inFlight of [false, true]) {
     Object.assign(current, runFixture(current.runId, current.eventCursor, merger ? workerActivity : {
       turnOutcome: { status: "failed", sequence: current.eventCursor },
     }));
+    if (merger && inFlight) {
+      // The backend must decide whether the named Merger may continue
+      // alongside this publication. A history edit lock is not that decision.
+      current.phase = "publishing";
+      current.activityFacts.publishing = true;
+      Object.assign(current.workbench, { blocksEdits: true, publication: "publishing" });
+    }
     await page.locator('.pane-bottom-chat textarea[placeholder="Type..."]').waitFor();
     if (inFlight) {
       const [send] = controls;

@@ -135,30 +135,20 @@ fn multi_fork_pins_the_delivery_despite_equal_text_and_time_and_rolls_back_only_
 }
 
 #[test]
-fn same_session_preserves_saved_versions_and_delivery_window_after_private_cleanup() {
+fn same_session_refuses_abandoned_rows_after_private_cleanup() {
     let sessions = Sessions::new();
     let state = &sessions.state;
     let path = &sessions.paths[0];
     assert!(!Path::new(&state.executions[1].worktree).exists());
-    append(path, json!({"type":"custom","id":"drop","parentId":"opening"}));
-    let pending = prepare_execution_user_branch(
-        sessions.root.path(),
-        state,
-        &state.executions[1],
-        &state.executions[1],
-        "again",
-        None,
-    )
-    .unwrap();
-    assert!(!pending.active);
-    assert_eq!(pending.selected_id, "original");
-    pending.commit().unwrap().rollback().unwrap();
-    let saved = prepare_execution_user_branch(
+    let select = || prepare_execution_user_branch(
         sessions.root.path(), state, &state.executions[1], &state.executions[1], "again", None,
-    ).unwrap();
-    append(path, json!({"type":"custom","id":"earlier","parentId":"system"}));
+    );
+    let pending = select().unwrap();
+    assert_eq!(pending.selected_id, "original");
+    append(path, json!({"type":"custom","id":"drop","parentId":"opening"}));
     let before = fs::read(path).unwrap();
-    assert!(saved.commit().is_err());
+    assert!(pending.commit().is_err());
+    assert!(select().is_err());
     assert_eq!(fs::read(path).unwrap(), before);
     assert!(prepare_execution_user_branch(
         sessions.root.path(),

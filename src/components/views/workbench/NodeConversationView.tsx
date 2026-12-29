@@ -183,7 +183,6 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
   onEditMessage,
   onCancelEditMessage,
   onEditMessageSubmit,
-  onSwitchMessageVersion,
   onUpdateUnstartedNodeTask,
   onRequestConfirmation,
   setSelected,
@@ -304,9 +303,6 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
                     onCancel={() => onCancelEditMessage?.()}
                     onSend={(value, edit) => onEditMessageSubmit ? onEditMessageSubmit(turn.userMessage!, value, edit) : false}
                     disabled={locked}
-                    versions={turn.userMessage.versions}
-                    currentVersionIndex={turn.userMessage.currentVersionIndex}
-                    onSwitchVersion={(idx) => onSwitchMessageVersion?.(turn.userMessage!, idx)}
                   />
                 </AnimatedUserTurn>
               )}

@@ -61,9 +61,6 @@ pub(crate) fn prepare_execution_user_branch(
     if same {
         return Ok(branch);
     }
-    if !branch.active {
-        return Err("The selected user turn is no longer active".into());
-    }
 
     // The delivery can itself have inherited a prefix (even from a
     // different Run). Don't follow it, but reject a back-edge into this chain.

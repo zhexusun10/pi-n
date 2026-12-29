@@ -98,7 +98,7 @@ test("Codex quota defaults on, follows the login, and shows a weekly or split ri
   const codex = { id: "openai-codex", name: "OpenAI Codex", methods: [], configured: true, authType: "oauth" };
   let provider = codex, reads = 0;
   const now = Math.floor(Date.now() / 1000);
-  let usage = { plan: "Pro", weekly: { remaining: 80, resetsAt: now + 604800 }, fiveHour: null, credits: 0 };
+  let usage = { email: "codex@example.org", plan: "Pro", weekly: { remaining: 80, resetsAt: now + 604800 }, fiveHour: null, credits: 0 };
   await context.addInitScript(repository => {
     localStorage.setItem("pi_n_language_v1", "en");
     localStorage.setItem("pi_n_projects", JSON.stringify([{ id: repository, path: repository, name: "Usage", lastOpened: 1 }]));
@@ -149,37 +149,27 @@ test("Codex quota defaults on, follows the login, and shows a weekly or split ri
     assert.match(await panel.innerText(), /Resets/);
     assert.equal(await panel.getByText("5-hour limit").count(), 0);
     assert.equal(await panel.getByText("0", { exact: true }).count(), 1);
-    await page.evaluate(() => { window.open = url => { window.lastUsageUrl = url; }; });
-    await panel.getByRole("button", { name: "Manage usage" }).click();
-    assert.equal(await page.evaluate(() => window.lastUsageUrl), "https://chatgpt.com/settings/usage?tab=overview");
+    const email = panel.getByText("codex@example.org", { exact: true });
+    await email.waitFor();
+    assert.equal(await panel.getByRole("button", { name: "Manage usage" }).count(), 0);
     await page.locator(".sidebar-theme-btn").hover();
     await panel.waitFor({ state: "detached" });
-    await page.evaluate(() => { delete window.lastUsageUrl; });
     await page.locator(".sidebar-bottom-btn").focus();
     await page.keyboard.press("Tab");
-    const manage = panel.getByRole("button", { name: "Manage usage" });
-    await manage.waitFor();
-    await page.keyboard.press("Tab");
-    assert.ok(await manage.evaluate(el => el === document.activeElement));
-    await page.keyboard.press("Enter");
-    assert.equal(await page.evaluate(() => window.lastUsageUrl), "https://chatgpt.com/settings/usage?tab=overview");
     const switchAccount = panel.getByRole("button", { name: "Switch account" });
+    await switchAccount.waitFor();
     await page.keyboard.press("Tab");
     assert.ok(await switchAccount.evaluate(el => el === document.activeElement));
     await page.keyboard.press("Shift+Tab");
-    assert.ok(await manage.evaluate(el => el === document.activeElement));
+    assert.ok(await ring.evaluate(el => el === document.activeElement));
     await page.keyboard.press("Tab");
     await page.keyboard.press("Escape");
     await panel.waitFor({ state: "detached" });
     assert.ok(await ring.evaluate(el => el === document.activeElement));
     await page.keyboard.press("Tab");
     assert.ok(await page.locator(".sidebar-theme-btn").evaluate(el => el === document.activeElement));
-    await page.evaluate(() => { delete window.lastUsageUrl; });
     await ring.tap();
-    await manage.waitFor();
-    assert.equal(await page.evaluate(() => window.lastUsageUrl), undefined);
-    await manage.tap();
-    assert.equal(await page.evaluate(() => window.lastUsageUrl), "https://chatgpt.com/settings/usage?tab=overview");
+    await email.waitFor();
     await page.touchscreen.tap(600, 200);
     await panel.waitFor({ state: "detached" });
     assert.equal(reads, 1, "hover, focus and tap reuse the initial snapshot");
@@ -254,7 +244,9 @@ test("Codex quota switches accounts through browser OAuth even after the hover c
     if (command === "provider_auth") {
       const reply = result => route.fulfill({ json: { result } });
       if (body.operation === "catalog") return reply({ ...catalog, providers: [...catalog.providers, provider] });
-      if (body.operation === "codex_usage") return reply({ weekly: { remaining: complete ? 95 : 12 } });
+      if (body.operation === "codex_usage") return reply({
+        email: complete ? "new@example.org" : "pi@example.org", weekly: { remaining: complete ? 95 : 12 },
+      });
       if (body.operation !== "poll") requests.push(body);
       switch (body.operation) {
         case "login":
@@ -309,10 +301,10 @@ test("Codex quota switches accounts through browser OAuth even after the hover c
     await page.goto(origin, { waitUntil: "domcontentloaded" });
     await ring.hover();
     await panel.getByText("12% left").waitFor();
-    const manage = await panel.getByRole("button", { name: "Manage usage" }).boundingBox();
+    const email = await panel.getByText("pi@example.org").boundingBox();
     const change = await switchAccount.boundingBox();
-    assert.equal(change.y, manage.y);
-    assert.equal(change.x - (manage.x + manage.width), 8);
+    assert.equal(change.y + change.height / 2, email.y + email.height / 2);
+    assert.ok(change.x >= email.x + email.width + 8);
     await switchAccount.click();
     await panel.getByRole("button", { name: "Open the authorization page in your browser" }).waitFor();
     await panel.getByRole("button", { name: "Cancel sign-in" }).click();
@@ -330,6 +322,9 @@ test("Codex quota switches accounts through browser OAuth even after the hover c
     await draft.fill("keep this draft");
     complete = true;
     await ring.locator('circle[stroke-dasharray="95 100"]').waitFor();
+    await ring.hover();
+    await panel.getByText("new@example.org").waitFor();
+    assert.equal(await panel.getByText("pi@example.org").count(), 0);
     await toggle.click();
     await page.locator('[data-testid="composer-fast-toggle"][aria-pressed="true"]:enabled').waitFor();
     assert.equal(executions.length, 1);
@@ -361,6 +356,7 @@ test("Claude quota is independent of Codex and only appears for an Anthropic OAu
     if (command === "provider_auth" && body.operation === "claude_usage") {
       reads++;
       return route.fulfill({ json: { result: {
+        email: "claude@example.org",
         fiveHour: { remaining: 5, resetsAt: Math.floor(Date.now() / 1000) + 18000 }, weekly: { remaining: 0, resetsAt: null },
         sonnet: { remaining: 72, resetsAt: null }, extra: { used: 1.25, limit: 10, currency: "USD" },
       } } });
@@ -423,12 +419,16 @@ test("Claude quota is independent of Codex and only appears for an Anthropic OAu
     assert.equal(await panel.getByRole("button", { name: "Switch account" }).count(), 0);
     assert.match(await panel.innerText(), /5% left[\s\S]*0% left[\s\S]*72% left[\s\S]*\$1\.25 \/ \$10\.00/);
     assert.deepEqual(await panel.locator(".provider-usage-low").allInnerTexts(), ["5% left", "0% left"]);
-    await panel.getByRole("button", { name: "Manage usage" }).click();
-    assert.equal(await page.evaluate(() => window.lastUsageUrl), "https://claude.ai/settings/usage");
+    await panel.getByText("claude@example.org").waitFor();
+    assert.equal(await panel.getByRole("button").count(), 0);
+    await claude.focus();
+    await page.keyboard.press("Tab");
+    assert.ok(await codex.evaluate(el => el === document.activeElement));
     assert.deepEqual(await hoverStyle(codex), themeHover);
     assert.equal(await codex.evaluate(el => getComputedStyle(el).cursor), "default");
     await codex.click();
-    assert.equal(await page.evaluate(() => window.lastUsageUrl), "https://claude.ai/settings/usage");
+    assert.equal(await page.evaluate(() => window.lastUsageUrl), undefined);
+    assert.equal(await panel.locator(".provider-usage-email").count(), 0);
     await panel.getByText("5% left").waitFor();
     const neutral = await codex.evaluate(el => getComputedStyle(el).color);
     assert.deepEqual(await codex.locator("circle").evaluateAll(nodes => nodes.map(el => getComputedStyle(el).stroke)),

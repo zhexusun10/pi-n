@@ -319,6 +319,16 @@ test('v1 wire checks visible approval, terminal and reply evidence on the same R
   for (const approvalSequence of [0, undefined, 3, 9, 12, 13]) assert.throws(() => validateSnapshot({ ...draft, approvalSequence }));
 });
 
+test('Compile activity and completion come from the projection, not visible rows or phase', () => {
+  const base = validateSnapshot(observation());
+  const activityFacts = { ...base.activityFacts, plannerRunning: true, executionRunning: true, nodeRunning: true };
+  const update = { activityFacts, eventCursor: 13, capabilities: runCapabilitiesFixture(base.runId, 13) };
+  const full = validateSnapshot({ ...base, ...update });
+  assert.deepEqual(applySnapshotDelta(base, 'a', 'b', { ...unchanged, set: update }), full);
+  assert.equal(full.turnOutcome, base.turnOutcome);
+  assert.throws(() => validateSnapshot({ ...full, activityFacts: { ...activityFacts, nodeRunning: 1 } }));
+});
+
 test('v1 wire advances hidden events atomically and never backfills or upgrades a revoked base', () => {
   const base = validateSnapshot(observation());
   const advance = { eventCursor: 15, capabilities: runCapabilitiesFixture(base.runId, 15) };
@@ -493,15 +503,15 @@ test('v1 wire treats same-cursor array replacement as output, not a new attempt 
   }));
 });
 
-test('workbench cues are validated and cannot be replaced by output-only updates', () => {
+test('workbench cues are validated without deriving them from the journal', () => {
   const base = validateSnapshot(wireSnapshot('workbench'));
   for (const workbench of [undefined, {}, { ...base.workbench, graphOverride: 'awaiting_integration' },
     { ...base.workbench, publication: 'done' }, { ...base.workbench, blocksEdits: 1 }]) {
     assert.throws(() => validateSnapshot({ ...base, workbench }));
   }
-  assert.throws(() => applySnapshotDelta(base, 'a', 'b', {
+  assert.equal(applySnapshotDelta(base, 'a', 'b', {
     ...unchanged, afterSequence: 0, set: { workbench: { ...base.workbench, graphOverride: 'running' } },
-  }));
+  }).workbench.graphOverride, 'running');
 });
 
 test('first late output of a failed attempt can revoke recovery at the same cursor, never grant it', async t => {
@@ -518,11 +528,15 @@ test('first late output of a failed attempt can revoke recovery at the same curs
   const patch = (changes: object) => ({ ...unchanged, afterSequence: 0, set: JSON.parse(JSON.stringify(changes)) });
   const delta = patch(revoke);
   assert.deepEqual(applySnapshotDelta(base, 'a', 'b', delta), full);
+  // The server can revoke individual hints without proving the reason with
+  // log bytes, or revoking the independent Run-level command as well.
+  for (const changes of [{ executions: [failed] }, { capabilities: base.capabilities },
+    { workbench: { ...revoke.workbench, blocksEdits: true } }]) {
+    const next = applySnapshotDelta(base, 'a', 'b', patch({ ...revoke, ...changes }));
+    assert.equal(next.nodes.task.canResume, false);
+  }
   for (const changes of [
-    { executions: [failed] },
-    { workbench: { ...revoke.workbench, blocksEdits: true } },
     { capabilities: { ...revoke.capabilities, pause: { allowed: true } } },
-    { capabilities: base.capabilities },
     { nodes: { task: { ...revoke.nodes.task, revision: 2 } } },
     { nodes: { other: { ...revoke.nodes.task } } },
   ]) assert.throws(() => applySnapshotDelta(base, 'a', 'b', patch({ ...revoke, ...changes })));
@@ -530,9 +544,9 @@ test('first late output of a failed attempt can revoke recovery at the same curs
     canResume: true, capabilities: base.capabilities, nodes: base.nodes, executions: [{ ...failed, outputBytes: 8 }],
   })));
   const other = validateSnapshot({ ...base, executions: [failed, { ...failed, id: 'latest' }] });
-  assert.throws(() => applySnapshotDelta(other, 'a', 'b', patch({
+  assert.equal(applySnapshotDelta(other, 'a', 'b', patch({
     ...revoke, executions: [...revoke.executions, other.executions[1]],
-  })));
+  })).canResume, false);
   const store = new RunSnapshotStore(base);
   assert.ok(store.commit(full, { since: store.capture() }));
   assert.equal(store.getView().capabilities?.resume.allowed, false);

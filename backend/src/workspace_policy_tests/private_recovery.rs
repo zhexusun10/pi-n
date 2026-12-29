@@ -1146,27 +1146,9 @@ fn check_completed_edit(private: bool) {
         } if target == "a"
     ));
     check_receipt(&runtime);
-    // Re-edit the pending standalone turn before dispatch.
+    // The previous writer cannot replace the pending edit a second time.
     assert_eq!(runtime.state.nodes["a"].status, "dirty");
-    runtime
-        .edit_node_message_at(
-            "a",
-            &followup.execution.id,
-            "edited a",
-            "edited third time",
-            None,
-            Some(0),
-            None,
-        )
-        .unwrap();
-    assert!(matches!(
-        &runtime.state.events.last().unwrap().kind,
-        EventKind::ConversationEdited {
-            target,
-            source_direct: true,
-            ..
-        } if target == "a"
-    ));
+    assert!(runtime.edit_node_message("a", &followup.execution.id, "edited a", "discarded", None).is_err());
     check_receipt(&runtime);
     // Simulate the driver settling the stopped superseded execution.
     runtime
@@ -1174,7 +1156,7 @@ fn check_completed_edit(private: bool) {
         .unwrap();
     let mut followup2 = runtime.jobs().unwrap().remove(0);
     assert_eq!(followup2.in_source(), !private);
-    assert_eq!(followup2.task, "edited third time");
+    assert_eq!(followup2.task, "edited again");
     assert!(runtime.state.is_standalone(&followup2.execution));
     if private {
         assert_ne!(followup2.execution.worktree, followup.execution.worktree);

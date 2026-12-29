@@ -4,6 +4,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ConversationIndex } from "../src/features/conversation/conversationIndex.ts";
 import { useRunReceipts, type RunReceipts } from "../src/features/conversation/useRunReceipts.ts";
+import { useRunInterrupt, type RunInterrupt } from "../src/features/conversation/useRunInterrupt.ts";
+import { createRunStarts } from "../src/features/conversation/application/runStarts.ts";
 import { createForeground } from "../src/features/conversation/application/foreground.ts";
 import { createRunPublication } from "../src/features/conversation/application/runPublication.ts";
 import { createRunNavigation } from "../src/services/runNavigation.ts";
@@ -505,6 +507,133 @@ test("a retired connection cannot navigate, acknowledge a push or publish even a
   assert.equal(store.getView().eventCursor, 2);
 });
 
+test("a new backend can project Direct recovery at the last running cursor", () => {
+  const runId = "interrupted";
+  const base = directSnapshot(runId, 5);
+  const writer = wireExecution("writer", "task");
+  const live: WireSnapshot = {
+    ...base, nodes: { task: { ...base.nodes.task, status: "running", pendingWork: undefined } },
+    executions: [{ ...writer, status: "running", completedAt: null }],
+    activityFacts: { ...base.activityFacts, executionRunning: true, nodeRunning: true },
+    workbench: { ...base.workbench, directStop: { executionId: writer.id } },
+  };
+  const recovery: WireSnapshot = {
+    ...base, ...runFixture(runId, 5, { direct: "resume", canResume: true, allow: ["resume"] }),
+    phase: "paused", paused: true, executions: [{ ...writer, status: "failed" }],
+    nodes: { task: { ...base.nodes.task, status: "failed", pendingWork: undefined, canResume: true } },
+  };
+  const read = { snapshot: recovery, version: "recovered", activity: [] };
+  for (const path of ["poll", "navigate", "contended"]) {
+    const store = new RunSnapshotStore(emptySnapshot);
+    assert.ok(store.selectRead({ ...read, snapshot: live, version: "old" }, store.capture(), () => true));
+    const old = store.capture();
+    resetApiBaseForTest();
+    const since = store.capture();
+    assert.equal(store.commit(directSnapshot(runId, 4), { since }), false);
+    assert.equal(store.commit({ ...recovery, originalGoal: "unrelated" }, { since }), false);
+    if (path === "navigate") {
+      assert.ok(store.selectRead(read, since, () => true));
+    } else {
+      // A busy owner can return the unversioned journal before its first live poll.
+      if (path === "contended") assert.ok(store.selectRead(live, since, () => true));
+      const ticket = store.beginPoll(runId)!;
+      assert.equal(ticket.base, undefined);
+      store.finishPoll(ticket, read);
+    }
+    assert.equal(store.getView().phase, "paused", path);
+    assert.equal(store.getView().workbench?.directRecovery?.action, "resume");
+    assert.equal(store.getView().workbench?.directStop, undefined);
+    assert.equal(store.status(runId).version, read.version);
+    assert.equal(store.status(runId).failedPolls, 0);
+    assert.equal(store.commit(live, { since: old }), false);
+    assert.equal(store.commit(live), false, "the new projection is now the ordering base");
+  }
+});
+
+test("Direct Stop keeps the clicked slot across a rename and Started", async () => {
+  const initial = directSnapshot("direct", 5);
+  const store = new RunSnapshotStore(initial);
+  const foreground = createForeground(() => {}, () => {}, error => assert.fail(String(error)));
+  const sent: unknown[] = [];
+  let stop!: RunInterrupt;
+  function Harness() {
+    stop = useRunInterrupt(initial, { starts: createRunStarts(), routeType: "serial" }, store,
+      { control: async (action, fields) => { sent.push([action, fields]); return store.getView(); } },
+      { ...foreground, setError: error => assert.fail(String(error)) });
+    return null;
+  }
+  renderToStaticMarkup(createElement(Harness));
+  const writer = { ...wireExecution("writer", "task"), status: "running", completedAt: null };
+  const live = directSnapshot(initial.runId, 7);
+  assert.ok(store.commit({
+    ...live, title: "renamed", executions: [writer],
+    nodes: { task: { ...live.nodes.task, status: "running", pendingWork: undefined } },
+    activityFacts: { ...live.activityFacts, executionRunning: true, nodeRunning: true },
+    workbench: { ...live.workbench, directStop: { executionId: writer.id } },
+  }));
+  await stop();
+  assert.deepEqual(sent, [["stop", { runId: initial.runId, directStartIndex: 0, directStartSequence: 5 }]]);
+  foreground.retire();
+  await stop();
+  assert.equal(sent.length, 1);
+});
+
+test("Compile Stop survives unrelated progress but never follows a replacement writer", async () => {
+  const live = (cursor: number, id: string): WireSnapshot => ({
+    ...snapshot("compile", "/here", cursor), phase: "running", approved: true,
+    ...runFixture("compile", cursor, { live: true, active: true, activity: ["executionRunning", "nodeRunning"] }),
+    graph: { nodes: [{ id: "worker", task: "work" }], edges: [] },
+    nodes: { worker: { status: "running", revision: 1, head: null, instruction: "", error: null, canResume: false } },
+    executions: [{ ...wireExecution(id, "worker"), status: "running", completedAt: null }],
+  });
+  const initial = live(5, "first");
+  const store = new RunSnapshotStore(initial);
+  const foreground = createForeground(() => {}, () => {}, assert.fail);
+  const sent: unknown[] = [];
+  let stop!: RunInterrupt;
+  function Harness() {
+    stop = useRunInterrupt(initial, { starts: createRunStarts(), routeType: "graph" }, store,
+      { control: async (action, fields) => { sent.push([action, fields]); return store.getView(); } },
+      { ...foreground, setError: error => assert.fail(String(error)) });
+    return null;
+  }
+  renderToStaticMarkup(createElement(Harness));
+  assert.ok(store.commit({ ...live(6, "first"), title: "renamed" }));
+  await stop("worker", "first", "node");
+  assert.ok(store.commit(live(7, "second")));
+  await stop("worker", "first", "node");
+  assert.deepEqual(sent, [["stop", { runId: "compile", node: "worker", executionId: "first" }]]);
+});
+
+test("a Direct intervention can resume once when polling observes its receipt first", async () => {
+  const runId = "direct";
+  const { store, navigation } = fixture(directSnapshot(runId));
+  const index = new ConversationIndex(store);
+  index.recordRunToWorkspace = () => {};
+  const foreground = createForeground(navigation.cancel, () => {}, () => {});
+  const owner = { runId, generation: foreground.foregroundGeneration.current };
+  const sent: unknown[] = [];
+  let actions!: RunReceipts;
+  function Harness() {
+    actions = useRunReceipts({ snapshots: store, index, config: { ...defaultConfig, repository: "/direct" } },
+      { ...foreground, runNavigation: navigation, error: "", setError: message => assert.fail(String(message)) },
+      { control: async (action, fields) => { sent.push([action, fields]); return directSnapshot(runId, 3); } }, () => false);
+    return null;
+  }
+  renderToStaticMarkup(createElement(Harness));
+  const accepted: WireSnapshot = {
+    ...directSnapshot(runId, 2), ...runFixture(runId, 2, { direct: "resume", canResume: true, allow: ["resume"] }),
+    phase: "paused", paused: true,
+    nodes: { task: { status: "dirty", revision: 2, head: null, instruction: "next", error: null, canResume: true } },
+  };
+  store.finishPoll(store.beginPoll(runId)!, { snapshot: structuredClone(accepted), version: "poll", activity: [] });
+  assert.equal(actions.publishRunReceipt(accepted, owner).published, false);
+  const target = { runId, recoverySequence: 1 };
+  await actions.resumeAcceptedConversation(accepted, owner.generation, target, true);
+  await actions.resumeAcceptedConversation(accepted, owner.generation, target, true);
+  assert.deepEqual(sent, [["resume_after_intervention", target]]);
+});
+
 test("a same-cursor Direct host check can revoke an intervention's automatic resume", async () => {
   const runId = "direct";
   const { store, navigation } = fixture(directSnapshot(runId));
@@ -563,7 +692,7 @@ test("only an applied intervention in the same visit may resume once, never a st
   const latest = pause(3);
   store.finishPoll(store.beginPoll(owner.runId)!, { snapshot: latest, activity: [], version: "new" });
   await resume(first);
-  const late = pause(3);
+  const late = pause(2);
   const superseded = actions.publishRunReceipt(late, owner);
   assert.equal(superseded.published, false);
   assert.equal(superseded.current()?.eventCursor, 3);
@@ -589,7 +718,9 @@ test("only an applied intervention in the same visit may resume once, never a st
 
   renderToStaticMarkup(createElement(Harness));
   const accepted = pause(7);
-  assert.ok(actions.publishRunReceipt(accepted, owner).published);
+  // The same accepted Compile intervention can arrive by poll before HTTP.
+  store.finishPoll(store.beginPoll(owner.runId)!, { snapshot: structuredClone(accepted), activity: [], version: "first" });
+  assert.equal(actions.publishRunReceipt(accepted, owner).published, false);
   const pending = resume(accepted);
   await resume(accepted);
   assert.deepEqual(sent, [["resume_after_intervention", { runId: owner.runId, recoverySequence: 1 }]]);

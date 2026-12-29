@@ -28,8 +28,8 @@ export type OpenEditor = (message: ChatMessage, kind?: "body" | "task") => EditS
  * Keep the immutable message and selector, never the whole snapshot or its logs.
  * Saving authorizes recovery separately and cannot change the branch being cut. */
 export function openEditSession(state: Snapshot, routeType: PlanRouteType, message: ChatMessage,
-  destination: ComposerDestination | null, firstMessageId?: string, kind: "body" | "task" | "version" = "body",
-  versionIndex?: number, generation = 0): EditSession {
+  destination: ComposerDestination | null, firstMessageId?: string, kind: "body" | "task" = "body",
+  generation = 0): EditSession {
   const opening = kind !== "task" && (message.id === "msg-initial-goal" || (!message.node && message.id === firstMessageId));
   const branchSequence = captureDecision(state, generation)?.version;
   const base = { runId: state.runId, generation, branchSequence, routeType, message, opening, destination };
@@ -46,12 +46,11 @@ export function openEditSession(state: Snapshot, routeType: PlanRouteType, messa
 
   const durablePlanner = routeType === "graph" && !!state.runId && !!(state.planningId || message.plannerSource);
   const durableDirect = state.planType === "serial" && !!branchSequence;
-  if (opening && kind !== "version" && !durablePlanner && !durableDirect) return { ...base, target: { kind: "fresh" } };
+  if (opening && !durablePlanner && !durableDirect) return { ...base, target: { kind: "fresh" } };
   if (!node) return { ...base, target: { kind: "planner", durable: durablePlanner } };
 
   try {
-    const original = versionIndex === undefined ? message.text : message.versions?.[versionIndex]?.text ?? "";
-    const selector = nodeEditTarget(state, node, message, original.trim(), opening, versionIndex);
+    const selector = nodeEditTarget(state, node, message, opening);
     return { ...base, target: { kind: "node", selector } };
   } catch (cause) {
     return { ...base, target: { kind: "unavailable", cause } };

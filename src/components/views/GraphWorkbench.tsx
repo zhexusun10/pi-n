@@ -64,6 +64,7 @@ interface GraphWorkbenchProps extends Omit<MessageActions, "onEditMessage">, Ste
   effectiveMessages: ChatMessage[];
   onInterrupt?: (targetNode?: string, executionId?: string, kind?: "node" | "merger") => void;
   plannerStream: PlannerStreamState;
+  isPlanning: boolean;
   streamingPlanner?: boolean;
   recoveredPlanning?: PlanningSummary | null;
   generation?: number;
@@ -276,12 +277,12 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     follow: kind === "observe" ? () => {} : viewport.prepareSubmissionFollow(kind === "edit" && !reduceMotion),
   }));
   const openEditor = useStableCallback((message: ChatMessage, kind: "body" | "task" = "body") =>
-    openEditSession(sourceState, routeType, message, destination, effectiveMessages[0]?.id, kind, undefined, props.generation));
+    openEditSession(sourceState, routeType, message, destination, effectiveMessages[0]?.id, kind, props.generation));
   const openMessage = useStableCallback((message: ChatMessage) => props.onEditMessage?.(openEditor(message)));
   const messages: MessageActions = {
     editingMessage: props.editingMessage, onEditMessage: props.onEditMessage ? openMessage : undefined, onCancelEditMessage: props.onCancelEditMessage,
     editPrefillText: props.editPrefillText, onEditPrefillTextChange: props.onEditPrefillTextChange,
-    onSwitchMessageVersion: props.onSwitchMessageVersion, onEditMessageSubmit: props.onEditMessageSubmit, onSendMessage: props.onSendMessage,
+    onEditMessageSubmit: props.onEditMessageSubmit, onSendMessage: props.onSendMessage,
   };
   const steer = useSteerPresentation({
     ...messages, state, index, withdrawals, locked: locked && !admittedInput,
@@ -296,7 +297,8 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
     state: sourceState, activity, selectedNode, selectedState: node.selectedState, selectedMerger,
     latestAttempt: node.execution?.id === node.attempts.at(-1)?.id,
     publicationMergerSelected: node.publicationMergerSelected, isNodeMergerSelected: node.isNodeMergerSelected,
-    nodeMergerTarget, locked, isPlanning,
+    nodeMergerTarget, locked,
+    localPlanning: !!props.streamingPlanner && plannerStream.runId === sourceState.runId && plannerStream.stage === "planning",
     onControl: props.onControl, onOpenApproval: props.onOpenApproval,
   });
   const fileReview = useFileReviewPane({ state, node: nodeView ? selectedNode.id : undefined, attempts,

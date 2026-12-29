@@ -27,7 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Embedded Pi extension UI.** Direct, Compile and graph node sessions can show Pi's interactive menus, overlays, dynamic widgets, headers and footers inside the composer. Plugins can open a setup screen before the first Run. Closing it returns keyboard focus to the draft.
 - **Agent-to-agent collaboration (A2A 1.0).** Direct, the Planner and graph nodes can delegate work to configured agents. A2A is off by default and has its own switch in **Settings → Integrations**, independent of ACP. Enabling it does not start a server.
 - **Incoming A2A tasks.** Start a separate loopback listener to serve Direct or Compile over JSON-RPC, with streaming, task lookup and cancellation. The public Direct Agent Card lists available tools. **Anyone with the bearer token can run those tools with the server user's permissions.** See [A2A setup](docs/a2a.md).
-- **Claude and Codex quota rings.** Signed-in subscribers can check five-hour and weekly limits, reset times and available credits or extra usage from the sidebar. Both rings default on in **Settings → UI**. The Codex card also lets you switch accounts. App windows share readings for the same login. A failed refresh keeps the last valid values and respects `Retry-After`.
+- **Claude and Codex quota rings.** Signed-in subscribers can check five-hour and weekly limits, reset times and available credits or extra usage from the sidebar. Both rings default on in **Settings → UI**. Both cards show the signed-in email when available instead of a **Manage usage** link. The Codex card also lets you switch accounts. App windows share readings for the same login. A failed refresh keeps the last valid values and respects `Retry-After`.
 - **Desktop drag and drop.** Drop project files or folders into the composer to insert editable `@` references without copying them. External files remain attachments. Image batches keep their original order and preserve original bytes where the turn budget allows.
 - **Image previews.** Pinch or scroll to zoom, drag to pan and double-click to switch between fit and 2×.
 - **Unread conversations.** The Windows taskbar shows a blue pin and the macOS Dock shows a count across workspaces. Background results and pauses count; starting work, streaming output and changing settings do not. Opening a conversation clears its contribution.
@@ -117,6 +117,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Removed
 
+- Removed message version switching and the `versionIndex` edit selector. Editing and retrying an active message and forking a conversation remain available.
 - Removed the history-only `message_node` control action. The workbench continues to use `intervene` for follow-ups and queued input.
 - The mandatory Compile checklist, its Planner instructions, tool and workbench card.
 - Batch-based workspace isolation and the separate switch for the Planner’s standard `write` and `edit` tools.
@@ -125,7 +126,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The composer switches directly from Continue to Stop without flashing a spinner.
+- Planner recovery follows the current Run and attempt even after clock changes. A failure reported on disk waits for confirmation from the Run, and revising a draft hides the previous proposal's approval buttons.
+- Compile can send messages to an active Planner or continue an eligible Merger during an unrelated write-back.
+- Compile uses backend activity, recovery and notification decisions instead of inferring them from displayed rows or settings. Unrelated progress no longer cancels targeted controls, and a poll arriving before the message receipt no longer prevents a paused Run from resuming.
+- Compile now rejects empty feedback at worker completion as well as during protocol repair, so a marker alone cannot spend feedback budget or trigger rework.
+- Turning off Auto Approve while the Planner revises a Compile draft now produces the manual approval notification for that revision without changing the Run's original configuration.
+- Renaming a Run no longer prevents saving an open rejected or empty graph draft. The backend still checks the original edit cursor.
+- Compile keeps a committed plan available for manual approval if automatic approval fails, instead of marking the Planner turn as failed.
+- With Feedback off, Planner node deletions can no longer silently remove hidden feedback routes.
 - The frontend and backend resource TypeScript projects now resolve their import aliases without `baseUrl`, which TypeScript 7 removed.
+- A delayed edit reply no longer transfers file badges to a later edit or resumes a message that another window has replaced.
+- Direct keeps Stop and Continue targeted across unrelated updates. A paused follow-up still resumes once if polling shows the accepted message before its reply arrives.
+- Preparing a Direct attachment no longer cancels the send when another reply finishes on the same branch.
+- Direct shows the backend’s recovery options after a restart even when the interrupted Run’s event cursor has not advanced.
+- Saved Direct sessions accept text-only plugin turns when an input hook returns an empty image list.
 - Direct ignores stale New Direct and Copy to Draft clicks if a later check changes the recovery action.
 - Direct now uses the backend's `workbench.directStop` target. Pressing Stop immediately after editing a message pauses the replacement turn even if the previous execution is still exiting.
 - Compile tasks named `merger` or `merge:…` can upload and delete attachments independently of actual Merger attempts. Composer commands preserve literal node IDs, including spaces.

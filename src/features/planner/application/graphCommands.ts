@@ -29,6 +29,12 @@ type Mutation = {
 export type GraphCommand = Control | Mutation;
 export type Approval = Control & { action: "approve"; draftSequence: number };
 
+// An approval is versioned by the proposal. Rejected and empty drafts have
+// no proposal; Rust checks the editor's original cursor for graph changes.
+export function sameProposal(owner: Owner, view: Snapshot) {
+  return owner.runId === view.runId && owner.approvalSequence === view.approvalSequence;
+}
+
 function allowed(view: Snapshot, action: GraphCommand["action"], node?: string) {
   const permissions = runCapabilities(view);
   if (!permissions || view.planType !== "graph") return false;
@@ -100,11 +106,18 @@ export function createGraphExecutor(ports: RunCommandPorts & { recoverStopped(sn
       return execute(command, {
         creating: action === "create_graph",
         allowed(view) {
-          if (!allowed(view, action, command.node)) return false;
+          const latest = ports.snapshots.latest(owner.runId);
+          if (!latest || !allowed(view, action, command.node) ||
+              (latest !== view && !allowed(latest, action, command.node))) return false;
           if ((action === "save_graph" || action === "create_graph") && !owner.editGraph) return false;
-          // Only the reviewed proposal can survive unrelated cursor changes.
-          if (action === "approve" || action === "reject" || (action === "save_graph" && owner.approvalSequence)) {
-            return owner.approvalSequence === view.approvalSequence &&
+          // The backend checks intervening events against the original recovery
+          // or branch sequence. Never replace the captured token with a poll's.
+          if (action === "resume" || action === "retry_publication" || action === "resolve" ||
+              action === "update_unstarted_node_task") {
+            return sameVisit(owner.source, view, ports.foregroundGeneration.current);
+          }
+          if (action === "approve" || action === "reject" || action === "save_graph") {
+            return sameProposal(owner, view) && sameProposal(owner, latest) &&
               sameVisit(owner.source, view, ports.foregroundGeneration.current);
           }
           if (action === "add_manual_node" && !owner.addManualNode) return false;

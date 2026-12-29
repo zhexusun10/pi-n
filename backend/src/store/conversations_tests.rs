@@ -418,7 +418,6 @@ fn sidebar_title_edits_use_the_canonical_reducer() {
                     retained_steer_sequences: vec![],
                     old_instruction: "Original".into(),
                     first_turn,
-                    selected_version: None,
                     source_direct: true,
                 },
             )
@@ -442,7 +441,6 @@ fn sidebar_title_edits_use_the_canonical_reducer() {
                 instruction: "Planner first turn".into(),
                 old_instruction: "Original".into(),
                 first_turn: true,
-                selected_version: None,
                 from_message_timestamp: None,
                 from_occurrence: None,
                 planner_cut: crate::model::PlannerCut::default().for_attempt("next"),

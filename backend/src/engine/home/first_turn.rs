@@ -46,7 +46,7 @@ pub(crate) fn reserve(
     let host = candidate.current()?;
     let input = match (host.commands.opening().map_err(|_| changed())?, &workbench.opening_ticket) {
         (Some(turn), Some(ticket)) if turn.instance == slot.id && turn.ticket == *ticket
-            && turn.goal == goal && turn.images.as_deref() == images => WorkbenchInput::Prepared,
+            && turn.matches_input(goal, images) => WorkbenchInput::Prepared,
         (None, None) if !host.commands.executing() => WorkbenchInput::Prompt,
         _ => return Err(changed()),
     };

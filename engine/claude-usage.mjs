@@ -42,16 +42,20 @@ export async function readClaudeUsage(runtime, signal, cached) {
   const resolved = await runtime.getAuth("anthropic", { signal });
   if (resolved?.source !== "OAuth" || !resolved.auth.apiKey) return null;
   const token = resolved.auth.apiKey;
+  const headers = {
+    Authorization: `Bearer ${token}`,
+    "anthropic-beta": "oauth-2025-04-20",
+    "User-Agent": "Pi-n",
+    Accept: "application/json",
+  };
   return cached(token, async () => {
-    const response = await fetch(`${ANTHROPIC_BASE}/api/oauth/usage`, {
-      signal, redirect: "error",
-      headers: {
-        Authorization: `Bearer ${token}`,
-        "anthropic-beta": "oauth-2025-04-20",
-        "User-Agent": "Pi-n",
-        Accept: "application/json",
-      },
-    });
+    const response = await fetch(`${ANTHROPIC_BASE}/api/oauth/usage`, { signal, redirect: "error", headers });
     return usageResponse(response, "Claude", claudeUsageSnapshot);
+  }, async () => {
+    const response = await fetch(`${ANTHROPIC_BASE}/api/oauth/profile`, {
+      signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]), redirect: "error", headers,
+    });
+    if (!response.ok) return response.body?.cancel();
+    return (await response.json())?.account?.email;
   });
 }

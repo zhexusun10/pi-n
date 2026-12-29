@@ -709,8 +709,7 @@ fn completed_runs_release_only_snapshots_with_no_pending_downstream() {
     // A Graph Run that completed without publishing keeps its only copy.
     runtime.state.phase = "completed".into();
     assert!(!runtime.shadow_reclaimable(&source).unwrap());
-    // A Direct Run cannot reclaim another Run's graph snapshot, even if
-    // its projection carries an unrelated publication head.
+    // A completed Direct Run sharing the source cannot reclaim the Graph Run's snapshot.
     let mut direct = runtime.open_run("").unwrap();
     direct.open_direct_fixture("work".into(), runtime.state.mode.compile_view().config.clone().unwrap(), None).unwrap();
     let task = direct.jobs().unwrap().remove(0);
@@ -718,7 +717,7 @@ fn completed_runs_release_only_snapshots_with_no_pending_downstream() {
     assert!(direct.jobs().unwrap().is_empty());
     assert_eq!(direct.state.phase, "completed");
     assert_direct_slot(&direct.state, "work");
-    direct.state.mode.compile_mut().published.head = Some("unrelated-head".into());
+    assert!(direct.state.mode.compile().is_none());
     assert!(!direct.shadow_reclaimable(&source).unwrap());
     direct.reclaim_shadow(&source).unwrap();
     assert!(workspace::shadow_repo_if_exists(&source).unwrap().is_some());

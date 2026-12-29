@@ -391,30 +391,29 @@ test('stale, superseded and foreign planning hints cannot resurrect or combine R
     'an old running phase without a running Planner is not sufficient');
 });
 
-test('a newer live Planner turn retires the recovered snapshot instead of keeping it marked running', () => {
-  const running = {
-    planningId: 'review', roles: {}, totalPlanningDuration: 0, modelDuration: 0, status: 'running',
-  };
-  assert.equal(recoveredPlanningForDisplay(running, null, false, false)?.planningId, 'review');
-  // A poll can discover a turn before its Run snapshot has a planning summary;
-  // an absent snapshot summary must not erase that discovery.
-  assert.equal(recoveredPlanningForDisplay(null, running, false, false), undefined);
-  // A run switch can pair the previous run's terminal summary with the newly
-  // discovered running turn; the older snapshot must not erase it.
-  const previousRun = { ...running, planningId: 'old-run', status: 'failed', createdAt: 1 };
-  const discovered = { ...running, planningId: 'new-run', status: 'running', createdAt: 2 };
-  assert.equal(recoveredPlanningForDisplay(previousRun, discovered, false, false), undefined, 'keep the poll-discovered turn');
-  // The browser owns a new stream: its live transcript is authoritative.
-  assert.equal(recoveredPlanningForDisplay(running, running, true, false), null);
-  // A request is in flight: an existing recovery stays (no unmount flash),
-  // and a not-yet-adopted turn is not adopted mid-request.
-  assert.equal(recoveredPlanningForDisplay(running, running, false, true)?.planningId, 'review');
-  assert.equal(recoveredPlanningForDisplay(running, null, false, true), undefined);
-  // Terminal snapshots never remain a recovered live turn.
-  assert.equal(recoveredPlanningForDisplay({ ...running, status: 'failed' }, running, false, false), null);
-  // A newer snapshot supersedes the recovered ID (the stale-display bug).
-  const staleReview = { ...running, planningId: 'review', createdAt: 1 };
-  const continuation = { ...running, planningId: 'continue', createdAt: 2 };
-  assert.equal(recoveredPlanningForDisplay(continuation, staleReview, false, false)?.planningId, 'continue');
-  assert.equal(recoveredPlanningForDisplay(continuation, staleReview, true, false), null);
+test('Planner recovery follows the current Run and attempt, not discovery timestamps', () => {
+  const runId = 'graph-run';
+  const running = { runId, planningId: 'review', roles: {}, totalPlanningDuration: 0, modelDuration: 0,
+    status: 'running', createdAt: 100 };
+  const snapshot = (planning: PlanningSummary): Snapshot => ({
+    ...emptySnapshot, ...runFixture(runId, 7, planningActivity), planType: 'graph', approved: true,
+    phase: 'running', planningId: planning.planningId, planning,
+  });
+  const view = snapshot(running);
+  assert.equal(recoveredPlanningForDisplay(view, null, false, false), running);
+  assert.equal(recoveredPlanningForDisplay(view, running, true, false), null, 'live stream owns display');
+  assert.equal(recoveredPlanningForDisplay(view, running, false, true), running, 'keep attached during a request');
+  assert.equal(recoveredPlanningForDisplay(view, null, false, true), null);
+  assert.equal(recoveredPlanningForDisplay(view, { ...running, runId: 'other' }, false, true), null);
+  assert.equal(recoveredPlanningForDisplay({ ...view, planning: null }, running, false, false), null);
+  assert.equal(recoveredPlanningForDisplay({ ...view, ...runFixture(runId, 8) }, running, false, false), null);
+  for (const createdAt of [undefined, 0, 100, 200]) {
+    const current = { ...running, planningId: 'continue', createdAt };
+    assert.equal(recoveredPlanningForDisplay(snapshot(current), running, false, false), current);
+    assert.equal(recoveredPlanningForDisplay(snapshot(current), running, true, false), null);
+    assert.equal(recoveredPlanningForDisplay(snapshot(current), running, false, true), null);
+    for (const status of ['failed', 'success']) {
+      assert.equal(recoveredPlanningForDisplay(snapshot({ ...current, status }), running, false, false), null);
+    }
+  }
 });

@@ -120,7 +120,7 @@ export interface GraphEvent {
   prepared_session?: string;
   // The backend owns verification of the edit's session boundary.
   session_cut?: object;
-  invalidated?: string[]; removed_nodes?: string[]; retained_steer_sequences?: number[]; planner_cut?: PlannerCut; user_turn_offset?: number; path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node" | "mergerTarget">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; reason?: string; queued?: true; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; selected_version?: number; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
+  invalidated?: string[]; removed_nodes?: string[]; retained_steer_sequences?: number[]; planner_cut?: PlannerCut; user_turn_offset?: number; path?: string; required_bytes?: number; available_bytes?: number | null; opening_timestamp?: number; planner_history_bytes?: number; lineage?: { parent: string; ordinal: number; entry_id: string }[]; sequence: number; timestamp: number; type: string; node?: string; nodes?: string[]; heads?: string[]; consumers?: string[]; from?: string; to?: string; accepted?: boolean; count?: number; limit?: number; error?: string; execution?: Pick<Execution, "id" | "node" | "mergerTarget">; instruction?: string; images?: ImageAttachment[]; target?: string; execution_id?: string; execution_ids?: string[]; reason?: string; queued?: true; message_sequences?: number[]; from_execution_id?: string; from_event_sequence?: number; from_output_offset?: number; old_instruction?: string; literal_slash?: boolean; from_message_timestamp?: number; from_occurrence?: number; first_turn?: boolean; fresh_restart?: boolean; human?: boolean; planning_id?: string; request_id?: string; receipt_in_metadata?: boolean; status?: string; planning?: PlanningSummary; plan_type?: string }
 export interface Publication { repository: string; heads: string[]; status: "publishing" | "merging" | "completed" | "failed"; head: string | null; error: string | null; startedAt: number; completedAt: number | null }
 export interface TokenUsage {
   /** Included in totals, but not in the foreground cache hit rate. */
@@ -251,15 +251,6 @@ export interface FileAttachment {
   content?: string;
 }
 
-export interface ChatMessageVersion {
-  id: string;
-  text: string;
-  images?: ImageAttachment[];
-  files?: FileAttachment[];
-  timestamp: number;
-  executionId?: string;
-}
-
 /** A saved Planner selection is local to one immutable UTF-8 log. */
 export type PlannerTurnSource = {
   planningId: string;
@@ -283,7 +274,7 @@ export interface ChatMessage {
   executionId?: string;
   /** Absolute cursor in executionId's durable log, never a text-match index. */
   userTurnOffset?: number;
-  /** Transient edit selector, never inherited by a replacement or a version. */
+  /** Transient edit selector, never inherited by a replacement. */
   plannerSource?: PlannerTurnSource;
   piMessageTimestamp?: number;
   /** A durable turn that has not yet been claimed by an execution. */
@@ -298,8 +289,8 @@ export interface ChatMessage {
   plannerAttemptId?: string;
   plannerSteerStatus?: "submitting" | "submitted" | "queued" | "accepted" | "consumed" | "handled" | "failed" | "unknown" | "withdrawn";
   plannerSteerError?: string;
-  versions?: ChatMessageVersion[];
-  currentVersionIndex?: number;
+  /** Local file badges belong only to this committed opening edit. */
+  openingEditSequence?: number;
   /** A just-sent or just-appended turn; one-shot entrance animation only. */
   animateAppear?: boolean;
 }

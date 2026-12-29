@@ -86,13 +86,17 @@ test('quota cache shares reads, restores only the same grant and rejects expired
     type: 'oauth', access, refresh: 'private-refresh', expires: Date.now() + 3600_000,
   }));
   await login('private-first-grant');
-  const api = t.mock.method(globalThis, 'fetch', async () => Response.json({
-    five_hour: { utilization: 35, resets_at: new Date(Date.now() + 90_000).toISOString() },
-    email: 'private@example.org',
-  }));
+  const api = t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/profile')) return Response.json({ account: { email: 'private@example.org' } });
+    return Response.json({
+      five_hour: { utilization: 35, resets_at: new Date(Date.now() + 90_000).toISOString() },
+      email: 'private@example.org',
+    });
+  });
   const request = { version: 1, operation: 'claude_usage', cacheFirst: true };
   const first = await adapter.dispatch(request);
   assert.equal(first.fiveHour.remaining, 65);
+  assert.equal(first.email, 'private@example.org');
   assert.deepEqual((await adapter.dispatch(request)).cached, first);
   const path = join(dir, 'usage-anthropic.json');
   const saved = readFileSync(path, 'utf8');
@@ -101,18 +105,18 @@ test('quota cache shares reads, restores only the same grant and rejects expired
   const restarted = create();
   t.after(() => restarted.close());
   assert.deepEqual(await restarted.dispatch(request), { cached: first, ageMs: 32_000 });
-  assert.equal(api.mock.callCount(), 1);
+  assert.equal(api.mock.callCount(), 2, 'only the email needs a fresh lookup after restart');
   advance(60);
   assert.equal((await restarted.dispatch(request)).fiveHour.remaining, 65);
-  assert.equal(api.mock.callCount(), 2, 'past the reset, even a cache-first request must revalidate');
+  assert.equal(api.mock.callCount(), 3, 'past the reset, even a cache-first request must revalidate');
   await login('private-next-grant');
   assert.equal((await restarted.dispatch(request)).fiveHour.remaining, 65);
-  assert.equal(api.mock.callCount(), 3, 'grant change cannot reuse the last reading');
+  assert.equal(api.mock.callCount(), 4, 'grant change cannot reuse the last reading');
   writeFileSync(path, readFileSync(path, 'utf8').replace('"remaining":65', '"remaining":11'));
   const other = create();
   t.after(() => other.close());
   assert.equal((await other.dispatch(request)).fiveHour.remaining, 65);
-  assert.equal(api.mock.callCount(), 4);
+  assert.equal(api.mock.callCount(), 5);
   await other.logout('anthropic');
   assert.equal(existsSync(path), false);
 });
@@ -156,6 +160,24 @@ for (const change of ['logout', 'new login']) test(`quota cache fences a slow sh
   }
 });
 
+test('logout fences shared email lookups even after the quota has arrived', async t => {
+  setup(t);
+  const cache = new ProviderUsageCache();
+  const profile = Promise.withResolvers<string>();
+  const started = Promise.withResolvers<void>();
+  const loadEmail = t.mock.fn(() => {
+    started.resolve();
+    return profile.promise;
+  });
+  const read = () => cache.read('anthropic', 'grant', {}, async () => ({ weekly: { remaining: 80 } }), loadEmail);
+  const pending = Promise.all([read(), read()]);
+  await started.promise;
+  cache.clear('anthropic');
+  profile.resolve('old@example.org');
+  assert.deepEqual(await pending, [null, null]);
+  assert.equal(loadEmail.mock.callCount(), 1);
+});
+
 test('quota cache keeps an unexpired week across a five-hour reset, restart and cooldown', async t => {
   const { credentials, adapter, create, advance } = setup(t);
   await credentials.modify('anthropic', async () => ({
@@ -170,15 +192,15 @@ test('quota cache keeps an unexpired week across a five-hour reset, restart and 
   advance(4);
   const restarted = create();
   t.after(() => restarted.close());
-  api.mock.mockImplementationOnce(async () => new Response(null, { status: 429, headers: { 'Retry-After': '120' } }));
   const valid = { ...first, fiveHour: null };
   assert.deepEqual(await restarted.dispatch(request), { cached: valid, ageMs: 4_000, revalidate: true });
-  assert.equal(api.mock.callCount(), 1);
+  assert.equal(api.mock.callCount(), 3, 'one quota read and a profile lookup for each host');
+  api.mock.mockImplementationOnce(async () => new Response(null, { status: 429, headers: { 'Retry-After': '120' } }));
   assert.equal((await restarted.dispatch({ ...request, cacheFirst: false })).retryAfterSeconds, 120);
   assert.deepEqual((await restarted.dispatch(request)).cached, valid);
   advance(90);
   assert.equal((await restarted.dispatch(request)).cached, undefined);
-  assert.equal(api.mock.callCount(), 2, 'retiring the week cannot bypass the provider cooldown');
+  assert.equal(api.mock.callCount(), 4, 'retiring the week cannot bypass the provider cooldown');
 });
 
 test('a service outage enforces Retry-After across windows for both delay and date headers', async t => {
@@ -221,7 +243,6 @@ test('Claude quota uses only native Pi subscription credentials, rejects redirec
   const { credentials, adapter, dir, advance } = setup(t);
   const read = () => adapter.dispatch({ version: 1, operation: 'claude_usage' });
   const fetch = t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
-    assert.equal(url, 'https://api.anthropic.com/api/oauth/usage');
     assert.equal(init.method ?? 'GET', 'GET');
     assert.equal(init.redirect, 'error');
     const headers = new Headers(init.headers);
@@ -229,6 +250,8 @@ test('Claude quota uses only native Pi subscription credentials, rejects redirec
     assert.equal(headers.get('anthropic-beta'), 'oauth-2025-04-20');
     assert.equal(headers.get('chatgpt-account-id'), null);
     assert.equal(headers.get('x-api-key'), null);
+    if (url === 'https://api.anthropic.com/api/oauth/profile') return Response.json({ account: { email: 'claude@example.org', uuid: 'secret' } });
+    assert.equal(url, 'https://api.anthropic.com/api/oauth/usage');
     return Response.json({ seven_day: { utilization: 25 }, seven_day_sonnet: { utilization: 80 },
       extra_usage: { is_enabled: false, used_credits: 0 } });
   });
@@ -239,6 +262,7 @@ test('Claude quota uses only native Pi subscription credentials, rejects redirec
   assert.equal(fetch.mock.callCount(), 0);
   await credentials.modify('anthropic', async () => ({ type: 'oauth', access: 'fixture-claude', refresh: 'unused', expires: Date.now() + 3600_000 }));
   assert.deepEqual(await read(), {
+    email: 'claude@example.org',
     weekly: { remaining: 75, resetsAt: null }, fiveHour: null, sonnet: { remaining: 20, resetsAt: null }, opus: null, extra: null,
   });
   advance(16);
@@ -249,12 +273,40 @@ test('Claude quota uses only native Pi subscription credentials, rejects redirec
   await assert.rejects(read(), { message: 'Claude usage unavailable' });
   writeFileSync(join(dir, 'disabled-providers.json'), JSON.stringify(['anthropic']));
   assert.equal(await read(), null);
-  assert.equal(fetch.mock.callCount(), 3);
+  assert.equal(fetch.mock.callCount(), 4);
 });
 
-test('Codex usage reads only the Pi Codex login and never projects account data or sends a model request', async t => {
+test('Claude shares a profile lookup per grant and keeps quota on profile failure', async t => {
+  const { credentials, adapter, advance, dir } = setup(t);
+  const login = (access: string) => credentials.modify('anthropic', async () => ({
+    type: 'oauth', access, refresh: 'unused', expires: Date.now() + 3600_000,
+  }));
+  let profiles = 0;
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/usage')) return Response.json({ seven_day: { utilization: 20 } });
+    if (++profiles === 1) return Response.json({ account: { email: 'one@example.org' } });
+    throw new Error('profile unavailable');
+  });
+  const read = () => adapter.dispatch({ version: 1, operation: 'claude_usage' });
+  await login('first');
+  const first = await read();
+  assert.equal(first.email, 'one@example.org');
+  assert.deepEqual((await read()).cached, first);
+  advance(20);
+  assert.deepEqual(await read(), first);
+  assert.equal(profiles, 1);
+  assert.doesNotMatch(readFileSync(join(dir, 'usage-anthropic.json'), 'utf8'), /example.org/);
+  await login('second');
+  const second = await read();
+  assert.equal(second.email, undefined);
+  assert.equal(second.weekly.remaining, 80);
+  assert.equal(profiles, 2);
+});
+
+test('Codex usage exposes only the signed-in email alongside quota, never account IDs or credentials', async t => {
   const { credentials, adapter, dir, advance } = setup(t);
-  const claims = { 'https://api.openai.com/auth': { chatgpt_account_id: 'fixture-account' } };
+  const claims = { 'https://api.openai.com/auth': { chatgpt_account_id: 'fixture-account' },
+    'https://api.openai.com/profile': { email: 'claim@example.org' } };
   const access = 'test.' + Buffer.from(JSON.stringify(claims)).toString('base64url') + '.fixture';
   const grant = { type: 'oauth' as const, access, refresh: 'fixture-refresh', expires: Date.now() + 3600_000 };
   const read = () => adapter.dispatch({ version: 1, operation: 'codex_usage' });
@@ -276,8 +328,10 @@ test('Codex usage reads only the Pi Codex login and never projects account data 
   assert.equal(fetch.mock.callCount(), 0);
   await credentials.modify('openai-codex', async () => grant);
   assert.deepEqual(await read(), {
-    plan: 'Pro', weekly: { remaining: 80, resetsAt: week.reset_at }, fiveHour: null, credits: 0,
+    plan: 'Pro', email: 'private@example.org', weekly: { remaining: 80, resetsAt: week.reset_at }, fiveHour: null, credits: 0,
   });
+  assert.equal((await read()).cached.email, 'private@example.org');
+  assert.doesNotMatch(readFileSync(join(dir, 'usage-openai-codex.json'), 'utf8'), /example.org|fixture/);
   advance(16);
   fetch.mock.mockImplementationOnce(async () => new Response('private error', { status: 429, headers: { 'Retry-After': '180' } }));
   assert.deepEqual(await read(), { retryAfterSeconds: 180 });
@@ -287,7 +341,10 @@ test('Codex usage reads only the Pi Codex login and never projects account data 
   advance(80);
   deny = true;
   await assert.rejects(read(), { message: 'Codex usage unavailable' });
+  fetch.mock.mockImplementationOnce(async () => Response.json({ rate_limit: { primary_window: week } }));
+  await credentials.modify('openai-codex', async () => ({ ...grant, access: access + '2' }));
+  assert.equal((await read()).email, 'claim@example.org');
   writeFileSync(join(dir, 'disabled-providers.json'), JSON.stringify(['openai-codex']));
   assert.equal(await read(), null);
-  assert.equal(fetch.mock.callCount(), 3);
+  assert.equal(fetch.mock.callCount(), 4);
 });

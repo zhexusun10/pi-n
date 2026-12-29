@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { advanceCursor } from './fixtures/wire-snapshot.ts';
 import { runFixture } from './fixtures/run-snapshot.ts';
 import { executionFixture } from './fixtures/execution.ts';
-import { activeLocalNodeMessages, branchEditedMessageEntries, buildConversationTurns, claimRecordedTurns, findBranchTargetIndex, indexConversationBranch, nodeConversationExecutions, executionIdForMessage, sessionEntriesAfterNodeEdit, versionsForEdit, type ConversationTurnShape } from '../src/services/conversationBranch.ts';
+import { activeLocalNodeMessages, branchEditedMessageEntries, buildConversationTurns, claimRecordedTurns, findBranchTargetIndex, indexConversationBranch, nodeConversationExecutions, executionIdForMessage, sessionEntriesAfterNodeEdit, type ConversationTurnShape } from '../src/services/conversationBranch.ts';
 import { emptySnapshot, type ChatMessage, type GraphEvent, type Snapshot } from '../src/types.ts';
 import { indexExecutionEvents } from '../src/services/executionIndex.ts';
 import { applySnapshotDelta, validateSnapshot } from '../src/services/snapshotDelta.ts';
@@ -78,7 +78,7 @@ test('Direct replay keeps image-only openings and follow-ups without using the s
   }
 });
 
-test('Direct keeps the original image-only version when an edited opening is reloaded', () => {
+test('Direct reload displays only the replacement of an image-only opening', () => {
   const node = { id: 'task', task: 'replacement' };
   const image = { type: 'image' as const, mimeType: 'image/png', data: 'AAAA' };
   const state: Snapshot = { ...emptySnapshot, runId: 'run', originalGoal: node.task, graph: { nodes: [node], edges: [] }, events: [
@@ -89,7 +89,7 @@ test('Direct keeps the original image-only version when an edited opening is rel
   ] };
   const [turn] = projectSerialTurns({ state, index: indexExecutionEvents(state.events), effectiveMessages: [] }, node, []);
   assert.equal(turn.userMessage.images, undefined);
-  assert.deepEqual(turn.userMessage.versions?.map(v => [v.text, v.images]), [['', [image]], [node.task, undefined]]);
+  assert.equal(turn.userMessage.text, node.task);
 });
 
 test('replaying a Direct opening retry never restores removed or replaced images', () => {
@@ -234,7 +234,7 @@ test('request and event sequence identities cannot transfer local files or edits
   const locals: ChatMessage[] = [
     named, { ...named, role: 'assistant' }, { ...named, node: 'wrong' }, { ...named, plannerSteerId: 'plan' },
     { ...local, id: 'event-99' }, { ...local, delivery: 'node_messaged' }, { ...local, images: [image('x')] },
-    { ...local, files: named.files }, { ...local, delivery: undefined, versions: [{ id: 'v', text: 'edit', timestamp: 1 }] },
+    { ...local, files: named.files }, { ...local, delivery: undefined },
   ];
   assert.equal(claimRecordedTurns(locals, [prior, other, sent('different', 2)]).size, 0);
   assert.equal(claimRecordedTurns(locals, [sent('new', 0)]).get(2), named);
@@ -331,7 +331,7 @@ test('a different Merger opening cannot acknowledge any identified send by time 
   assert.equal(rows[0].id, 'event-2');
 });
 
-test('a version resend and its recall on a Merger retry never reparent the first live request', () => {
+test('an edited resend and its recall on a Merger retry never reparent the first live request', () => {
   const retry = { ...work, id: 'retry', attempt: 2 };
   const mergers = [{ ...work, mergerTarget: publication, status: 'failed' }, { ...retry, mergerTarget: publication }];
   const state = { ...run, executions: [], mergers };
@@ -370,15 +370,10 @@ test('a plain legacy log cannot acknowledge an unconfirmed send or steal a tagge
   }
 });
 
-test('versions and retries cannot inherit another same-text edit or a superseded delivery', () => {
+test('edits and retries cannot inherit a superseded delivery', () => {
   const original = { ...pending('original', 1), userTurnOffset: 11 };
   const edit: GraphEvent = { type: 'conversation_edited', target: task.id, nodes: [task.id], sequence: 4, timestamp: 4,
-    from_event_sequence: 2, from_execution_id: work.id, old_instruction: 'Repeat', instruction: 'Repeat', images: [image('version')] };
-  const sibling = { ...edit, sequence: 5, from_event_sequence: 3, images: [image('other')] };
-  const selected = { ...edit, sequence: 6, selected_version: 0, images: original.images };
-  const events = [started, sent('original', 0), sent('other', 1), edit, sibling, selected];
-  const snapshot = { ...run, events };
-  assert.deepEqual(versionsForEdit(snapshot, selected).map(v => v.images?.[0].data), [undefined, 'version']);
+    from_event_sequence: 2, from_execution_id: work.id, old_instruction: 'Repeat', instruction: 'Repeat', images: [image('edit')] };
   const { updatedMsg } = branchEditedMessageEntries([original], original, { text: 'Repeat', files: [], images: undefined });
   const restored = withoutSteerIdentity(original);
   for (const copy of [updatedMsg, restored]) {
@@ -473,7 +468,6 @@ test('editing a later Steer preserves earlier Steers from the superseded executi
   assert.deepEqual(activeEvents(replayed, 'task').filter(event => event.instruction).map(event => event.instruction),
     ['keep this steer', 'edited steer']);
   assert.equal(executionIdForMessage(replayed, replayed.events[3]), replacement.id);
-  assert.deepEqual(versionsForEdit(replayed, replayed.events[3]).map(version => version.text), ['replace this steer', 'edited steer']);
   const edit = replayed.events[3];
   for (const [first, second] of [[0, undefined], [undefined, 0]]) {
     const recut = { ...replayed, events: [...replayed.events.slice(0, 3),
@@ -820,54 +814,6 @@ test('edited messages point at the new active execution, not the superseded anch
   };
   assert.equal(executionIdForMessage(state, state.events[0]), 'new');
 });
-test('version lookup can recover a superseded branch anchor', () => {
-  const state: Snapshot = {
-    ...emptySnapshot,
-    events: [
-      { sequence: 1, timestamp: 10, type: 'invalidated', target: 'task', instruction: 'original' },
-      { sequence: 2, timestamp: 20, type: 'started', execution: { id: 'old', node: 'task' } },
-      { sequence: 3, timestamp: 30, type: 'conversation_edited', target: 'task', nodes: ['task'], instruction: 'replacement', old_instruction: 'original', from_execution_id: 'old' },
-      { sequence: 4, timestamp: 40, type: 'started', execution: { id: 'new', node: 'task' } },
-    ],
-  };
-  assert.equal(executionIdForMessage(state, state.events[2]), 'new');
-  assert.equal(versionsForEdit(state, state.events[2])[0].executionId, 'old');
-});
-
-test('selecting an existing branch does not append another version', () => {
-  const state: Snapshot = {
-    ...emptySnapshot,
-    events: [
-      { sequence: 1, timestamp: 10, type: 'invalidated', target: 'task', instruction: 'original' },
-      { sequence: 2, timestamp: 20, type: 'conversation_edited', target: 'task', instruction: 'replacement', old_instruction: 'original', from_event_sequence: 1 },
-      { sequence: 3, timestamp: 30, type: 'conversation_edited', target: 'task', instruction: 'original', old_instruction: 'replacement', from_event_sequence: 1, selected_version: 0 },
-    ],
-  };
-  const selected = state.events[2];
-  assert.deepEqual(versionsForEdit(state, selected).map(version => version.text), ['original', 'replacement']);
-  assert.equal(selected.selected_version, 0);
-
-  const continued: GraphEvent = {
-    sequence: 4, timestamp: 40, type: 'conversation_edited', target: 'task', instruction: 'continued',
-    old_instruction: 'original', from_event_sequence: 3,
-  };
-  const continuedState = { ...state, events: [...state.events, continued] };
-  assert.deepEqual(versionsForEdit(continuedState, continued).map(version => version.text), ['original', 'continued']);
-});
-
-test('message versions survive reload and nested edits', () => {
-  const state: Snapshot = {
-    ...emptySnapshot,
-    events: [
-      { sequence: 1, timestamp: 10, type: 'invalidated', target: 'task', instruction: 'original' },
-      { sequence: 2, timestamp: 20, type: 'conversation_edited', target: 'task', instruction: 'replacement', old_instruction: 'original', from_event_sequence: 1 },
-      { sequence: 3, timestamp: 30, type: 'conversation_edited', target: 'task', instruction: 'third', old_instruction: 'replacement', from_event_sequence: 2 },
-    ],
-  };
-  assert.deepEqual(versionsForEdit(state, state.events[2]).map(version => version.text),
-    ['original', 'replacement', 'third']);
-});
-
 test('edit pruning preserves an earlier identical request and input accepted after the edit', () => {
   const earlier: ChatMessage = { id: 'msg-earlier', role: 'user', text: 'same', steerRequestId: 'earlier' };
   const target: ChatMessage = { id: 'msg-target', role: 'user', text: 'same', steerRequestId: 'target' };
@@ -899,7 +845,7 @@ test('editing and restoring a repeated turn prefers its message ID over earlier 
   assert.equal(branched.updatedMsg.id, 'second');
   assert.equal(JSON.stringify(branched.updatedMsg).includes('later request'), false);
   const latest = { ...run, events: [started] };
-  assert.deepEqual(sessionEntriesAfterNodeEdit({ entries, snapshot: latest, targetNode: 'task',
+  assert.deepEqual(sessionEntriesAfterNodeEdit({ entries, snapshot: latest,
     targetMsg: target, updatedMsg: branched.updatedMsg, dropTargetNodeEntries: true }), entries,
     'a response without a committed edit cannot roll back the local suffix');
   assert.deepEqual(entries.map(entry => entry.text), ['[@task] same request', '[@task] same request', 'later request']);
@@ -920,7 +866,6 @@ test('message rollback uses stable IDs across node prefix display changes', () =
   const branched = branchEditedMessageEntries(baseEntries, targetMsg, { text: 'revised resolution', files: undefined, images: undefined });
   assert.equal(branched.previousEntries.length, 0);
   assert.equal(branched.updatedMsg.text, 'revised resolution');
-  assert.equal(branched.updatedMsg.versions?.length, 2);
   assert.equal(JSON.stringify(branched.updatedMsg).includes('steer-1'), false);
   assert.equal(baseEntries[1].plannerSteerId, 'steer-1', 'the original evidence remains untouched');
 });
@@ -1041,10 +986,9 @@ test('editing an older durable message not in local session entries prunes all l
   const nextEntries = sessionEntriesAfterNodeEdit({
     entries: [initial, keptEarlier, later1, later2, later3, legacy, postEdit],
     snapshot,
-    targetNode: 'task',
+    receipt: events.at(-1),
     targetMsg,
     updatedMsg,
-    previousEventSequence: 11,
     preEditIds: new Set(['msg-initial-goal', 'msg-early', 'msg-u1', 'msg-u2', 'msg-u3', 'legacy-local']),
   });
   assert.deepEqual(nextEntries.map(m => [m.id, m.text]), [
@@ -1088,10 +1032,9 @@ test('earlier edit after a previous edit drops the previously edited copy and do
   const next = sessionEntriesAfterNodeEdit({
     entries: [initial, otherNodeMsg, downstreamMsg, prevEdited],
     snapshot,
-    targetNode: 'a',
+    receipt: events.at(-1),
     targetMsg: { id: 'event-2', role: 'user', text: 'turn 1', node: 'a', runId: 'run-1' },
     updatedMsg: { id: 'event-2', role: 'user', text: 'turn 1 revised', node: 'a', runId: 'run-1' },
-    previousEventSequence: 8,
     preEditIds: new Set(['msg-initial-goal', 'msg-other', 'msg-down', 'event-6']),
   });
   assert.deepEqual(next.map(m => [m.id, m.node]), [

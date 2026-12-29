@@ -826,7 +826,6 @@ fn search_respects_conversation_edited_output_prefix_and_excludes_abandoned_suff
                 retained_steer_sequences: vec![kept_sequence],
                 old_instruction: "被替换的旧追问".into(),
                 first_turn: false,
-                selected_version: None,
                 source_direct: false,
             },
         )
@@ -896,7 +895,7 @@ fn search_and_publication_keep_only_retained_execution_steers_after_replay() {
             writer_execution_id: None, session_cut: None, from_execution_id: id.into(),
             from_event_sequence: start, from_output_offset: Some(end),
             retained_steer_sequences: retained, old_instruction: "same".into(),
-            first_turn: false, selected_version: None, source_direct: false,
+            first_turn: false, source_direct: false,
         }).unwrap();
     };
     let check = |s: &Snapshot, present: &[&str], absent: &[&str]| {
@@ -1054,7 +1053,7 @@ fn projected_history_never_reopens_an_unavailable_log() {
         instruction: "edited".into(), images: None, writer_execution_id: None, session_cut: None,
         from_execution_id: execution.id.clone(), from_event_sequence: 4, from_output_offset,
         retained_steer_sequences: vec![], old_instruction: "same".into(),
-        first_turn: false, selected_version: None, source_direct: false,
+        first_turn: false, source_direct: false,
     };
     for offset in [None, Some(0)] {
         let removed = json!([2, 3, 4, 6]);
@@ -1106,7 +1105,7 @@ fn replayed_worker_cuts_cannot_grow_either_cursor_or_grant_new_receipts() {
                 }),
                 from_execution_id: "exec".into(), from_event_sequence: 1, from_output_offset: end,
                 retained_steer_sequences: ids, old_instruction: "same".into(),
-                first_turn: false, selected_version: None, source_direct: false,
+                first_turn: false, source_direct: false,
             },
         });
     };
@@ -1216,7 +1215,7 @@ fn delivery_search_and_publication_follow_the_first_valid_receipts_after_reload(
     store.append_batch(&mut state, vec![
         EventKind::PlannerConversationEdited {
             literal_slash: false, old_instruction: "planner-turn".into(), instruction: "replacement".into(),
-            first_turn: false, selected_version: None, from_message_timestamp: None, from_occurrence: None,
+            first_turn: false, from_message_timestamp: None, from_occurrence: None,
             planner_cut: cut.for_attempt("replacement"),
         },
         duplicate,
@@ -1328,7 +1327,7 @@ fn search_worker_graph_reset_and_pre_cursor_edit_do_not_reopen_cached_history() 
         instruction: instruction.into(), images: None, writer_execution_id: None, session_cut: None,
         from_execution_id: id.into(), from_event_sequence: seq, from_output_offset: end,
         retained_steer_sequences: end.map_or_else(Vec::new, |_| vec![seq]), old_instruction: "same".into(),
-        first_turn: false, selected_version: None, source_direct: false,
+        first_turn: false, source_direct: false,
     };
     store.append(&mut state, edit("old", seq, Some(reply.len()), "old-edit")).unwrap();
     let visible = |text| !search_workspace_root(root.path(), "/repo", text, RoleFilter::All, 5)
@@ -1376,7 +1375,7 @@ fn search_mixed_planner_edits_keep_the_same_branch_warm_cold_and_after_publicati
     };
     let edit = |old: &str, text: &str, attempt: &str, planner_cut: PlannerCut| EventKind::PlannerConversationEdited {
         literal_slash: false, old_instruction: old.into(), instruction: text.into(),
-        first_turn: false, selected_version: None, from_occurrence: None, from_message_timestamp: None,
+        first_turn: false, from_occurrence: None, from_message_timestamp: None,
         planner_cut: planner_cut.for_attempt(attempt),
     };
     let reply = |text: &str| format!("{}\n", serde_json::json!({
@@ -1536,7 +1535,7 @@ fn search_and_publication_respect_planner_cut_without_reopening_an_unresolved_pr
     // A missing log boundary says nothing about the indexed input sequences.
     store.append(&mut state, EventKind::PlannerConversationEdited {
         literal_slash: false, old_instruction: "retained-request".into(),
-        instruction: "replacement".into(), first_turn: false, selected_version: None,
+        instruction: "replacement".into(), first_turn: false,
         from_message_timestamp: None, from_occurrence: None,
         planner_cut: PlannerCut {
             removed_input_sequences: BTreeSet::from([removed]),
@@ -1625,7 +1624,6 @@ fn search_excludes_withdrawn_planner_steers_abandoned_planner_edits_and_survives
                 old_instruction: "初始规划目标".into(),
                 instruction: "编辑后的规划目标".into(),
                 first_turn: true,
-                selected_version: None,
                 from_message_timestamp: None,
                 from_occurrence: None,
                 planner_cut: PlannerCut { removed_planning_ids: [pid_old.clone()].into(), ..Default::default() }.for_attempt(&pid_new),
@@ -2225,7 +2223,6 @@ fn check_planner_edit_search(old_prompt: &str) {
                 old_instruction: old_prompt.into(),
                 instruction: "新的第二轮追问".into(),
                 first_turn: false,
-                selected_version: None,
                 from_message_timestamp: None,
                 from_occurrence: None,
                 planner_cut: PlannerCut { removed_planning_ids: [pid2_old.clone()].into(), ..Default::default() }.for_attempt(&pid2_new),

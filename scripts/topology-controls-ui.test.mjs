@@ -203,7 +203,9 @@ test("server permissions bind topology controls, editor locks and publication re
   } finally { await context.close(); }
 });
 
-test("newer polls preserve graph editing, node creation and approval acknowledgements", { timeout: 55_000 }, async () => {
+for (const renamed of [false, true]) test(renamed
+  ? "a rejected graph draft stays editable across a rename without changing its save cursor"
+  : "newer polls preserve graph editing, node creation and approval acknowledgements", { timeout: 55_000 }, async () => {
   const runId = "poll-first";
   const config = { repository: "/project", model: "test/old", maxParallel: 2, maxFeedback: 0, autoApprove: false };
   const empty = homeFixture();
@@ -217,6 +219,8 @@ test("newer polls preserve graph editing, node creation and approval acknowledge
   let state = { ...empty, ...draft(1), config, planType: "graph", phase: "awaiting_approval", originalGoal: "A graph",
     graph: { nodes: [{ id: "task", task: "Initial task" }], edges: [] }, nodes: { task: waiting },
     events: [{ type: "created", sequence: 1, timestamp: 1 }] };
+  if (renamed) state = { ...state, ...runFixture(runId, 2, { allow: ["editGraph"] }), phase: "rejected",
+    events: [...state.events, { type: "rejected", sequence: 2, timestamp: 2 }] };
   const errors = [], writes = [];
   const replies = { save_graph: deferred(), add_manual_node: deferred(), control: deferred() };
   const context = await ui.browser.newContext({ viewport: { width: 1360, height: 960 }, locale: "en-US", reducedMotion: "reduce" });
@@ -232,7 +236,7 @@ test("newer polls preserve graph editing, node creation and approval acknowledge
       const graph = body.graph ?? (adding ? { ...state.graph, nodes: [...state.graph.nodes, body.request.node] } : state.graph);
       const events = [...state.events, { type: approval ? "approved" : "draft_edited", sequence, timestamp: sequence }];
       result = { ...state, graph, events, nodes: adding ? { ...state.nodes, added: waiting } : state.nodes,
-        phase: approval ? "running" : state.phase, approved: approval,
+        phase: approval ? "running" : "awaiting_approval", approved: approval,
         ...(approval ? progress(sequence) : draft(sequence)) };
       // Poll a later graph or the newly started worker before releasing the write.
       const next = sequence + 1;
@@ -281,6 +285,18 @@ test("newer polls preserve graph editing, node creation and approval acknowledge
     const task = page.locator('[data-node-id="task"]');
     await button("Edit Graph IR").click();
     await page.locator(".json-editor").fill(JSON.stringify({ nodes: [{ id: "task", task: "Applied" }], edges: [] }));
+    if (renamed) {
+      const title = "Renamed draft";
+      state = { ...state, ...runFixture(runId, 3, { allow: ["editGraph"] }), title,
+        events: [...state.events, { type: "conversation_renamed", title, sequence: 3, timestamp: 3 }] };
+      await page.locator('[data-run-id="poll-first"] .run-title-text').filter({ hasText: title }).waitFor({ state: "attached" });
+      replies.save_graph.resolve();
+      await button("Validate and apply").click();
+      await page.locator(".json-editor").waitFor({ state: "detached" });
+      assert.deepEqual(writes, [["save_graph", runId, undefined, 2]]);
+      assert.deepEqual(errors, []);
+      return;
+    }
     await button("Validate and apply").click();
     await task.getByText("Updated in another window 3").waitFor();
     replies.save_graph.resolve();

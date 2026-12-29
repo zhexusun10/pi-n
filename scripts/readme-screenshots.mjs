@@ -1257,7 +1257,7 @@ try {
 
     const errors = [];
     let voiceWidget;
-    let codexUsage = { plan: null, weekly: quotaWindow(80, 72), fiveHour: quotaWindow(62, 2.5) };
+    let codexUsage = { plan: null, email: 'pi@example.org', weekly: quotaWindow(80, 72), fiveHour: quotaWindow(62, 2.5) };
     const snapshots = new Map([minimalSnapshot, directSnapshot, terminalSnapshot, graphSnapshot]
       .map(view => [view.runId, view]));
     await routeFixtureApi(context, async route => {

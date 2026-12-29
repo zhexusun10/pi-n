@@ -400,11 +400,25 @@ pub fn apply_graph_patch(
 
     let mut missing = Vec::new();
     for edit in &patch.nodes {
-        if edit.delete && !graph.nodes.iter().any(|node| node.id == edit.id) {
+        if !edit.delete {
+            continue;
+        }
+        if !graph.nodes.iter().any(|node| node.id == edit.id) {
             missing.push(Diagnostic {
                 code: "not-found".into(),
                 message: format!(
                     "Node {} does not exist; nothing to delete.",
+                    json_string(&edit.id)
+                ),
+                dependency_path: None,
+            });
+        } else if !feedback_enabled && graph.edges.iter().any(|edge| {
+            edge.feedback && (edge.from == edit.id || edge.to == edit.id)
+        }) {
+            missing.push(Diagnostic {
+                code: "retained-constraint".into(),
+                message: format!(
+                    "Node {} is required by a retained graph constraint. Ask the user to repair the graph in the Graph IR editor before deleting it. The graph is unchanged.",
                     json_string(&edit.id)
                 ),
                 dependency_path: None,

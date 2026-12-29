@@ -120,15 +120,16 @@ fn pending_rejection_must_be_verified_before_signalling_a_live_peer() {
     let owner = process_control::execution_owner(&rt.state.run_id, "peer", &peer.execution.id);
     let stopped =
         || process_control::with_owner(&owner, process_control::check_current_owner_stop).is_err();
-    replace_verdict(&rt, &review.execution.id, VERDICT, ACCEPT);
     let cursor = rt.state.event_cursor();
-    let result = rt.drain_feedback();
-    assert!(!stopped(), "unverified verdict stopped the other worker");
-    assert!(result.is_err());
-    assert_eq!(rt.state.event_cursor(), cursor);
-    invariants::check(&rt, &receipts, 0);
-
-    replace_verdict(&rt, &review.execution.id, ACCEPT, VERDICT);
+    for invalid in [ACCEPT, "      \n<FEEDBACK>"] {
+        replace_verdict(&rt, &review.execution.id, VERDICT, invalid);
+        let result = rt.drain_feedback();
+        assert!(!stopped(), "unverified verdict stopped the other worker");
+        assert!(result.is_err());
+        assert_eq!(rt.state.event_cursor(), cursor);
+        invariants::check(&rt, &receipts, 0);
+        replace_verdict(&rt, &review.execution.id, invalid, VERDICT);
+    }
     rt.drain_feedback().unwrap();
     assert!(stopped());
     assert_eq!(rt.state.mode.compile_view().feedback.pending.len(), 1);

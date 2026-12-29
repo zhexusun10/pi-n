@@ -92,7 +92,7 @@ impl RunCommand<'_> {
             }
             EditTarget::Node { node, execution_id, images, user_turn_offset } => {
                 let plan = runtime.prepare_node_edit(
-                    &node, &execution_id, &edit.old_text, &edit.instruction, images, edit.version_index, user_turn_offset,
+                    &node, &execution_id, &edit.old_text, &edit.instruction, images, user_turn_offset,
                 )?;
                 let session = plan.session().to_owned();
                 saved_session::Access::edit(self.service, runtime, &session, Some(&node), |access, mut runtime| {
@@ -139,7 +139,7 @@ fn prepare_planner(
     let repository = PathBuf::from(state.repository().ok_or("Missing config")?);
     crate::workspace::validate_binding(&repository)?;
     crate::session_branch::ensure_planner_marker(&runtime.root, state)?;
-    let (branch, cut) = planner_edit::prepare(runtime, &repository, edit.old_text.trim(), selector, edit.version_index)?;
+    let (branch, cut) = planner_edit::prepare(runtime, &repository, edit.old_text.trim(), selector)?;
     Ok(PlannerEdit { repository, branch, cut, request_id, images })
 }
 
@@ -169,7 +169,6 @@ impl PlannerEdit {
             old_instruction: edit.old_text.trim().into(),
             instruction: edit.instruction.trim().into(),
             first_turn,
-            selected_version: edit.version_index,
             from_message_timestamp: branch.as_ref().and_then(|b| b.selected_timestamp),
             from_occurrence: branch.as_ref().map(|b| b.selected_occurrence),
             planner_cut: self.cut.reserve_replacement(self.request_id, self.images, branch.map(|b| b.session_cut)),

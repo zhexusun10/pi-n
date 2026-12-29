@@ -433,9 +433,10 @@ fn reservations_require_the_same_unclaimed_current_delivery() {
 #[test]
 fn review_events_require_only_the_delivery_identity() {
     for kind in ["planner_review_started", "planner_review_finished"] {
-        let mut row = serde_json::json!({
-            "type":kind, "planning":plan(), "approval_required":false,
-        });
+        let mut row = json!({"type":kind, "planning":plan()});
+        if kind == "planner_review_finished" {
+            row["approval_required"] = json!(false);
+        }
         let error = serde_json::from_value::<EventKind>(row.clone()).unwrap_err();
         assert!(error.to_string().contains("Unsupported Planner review"));
         let mut obsolete = row.clone();
@@ -444,7 +445,12 @@ fn review_events_require_only_the_delivery_identity() {
 
         row["planning"]["review"] = json!({"executionId":"first"});
         let event = serde_json::from_value::<EventKind>(row.clone()).unwrap();
-        assert_eq!(serde_json::to_value(event).unwrap()["planning"], row["planning"]);
+        assert_eq!(serde_json::to_value(event).unwrap(), row);
+        if kind == "planner_review_started" {
+            let mut premature = row.clone();
+            premature["approval_required"] = json!(false);
+            assert!(serde_json::from_value::<EventKind>(premature).is_err());
+        }
         row["planning"]["review"]["items"] = json!([]);
         assert!(serde_json::from_value::<EventKind>(row).is_err());
     }

@@ -13,15 +13,16 @@ pub(super) fn lock_env() -> std::sync::MutexGuard<'static, ()> {
 #[test]
 fn empty_feedback_verdict_is_rejected_and_uses_rule_prompt() {
     assert_eq!(
-        validate_feedback_verdict("<FEEDBACK>").unwrap_err(),
+        feedback("<FEEDBACK>").unwrap_err(),
         "Feedback cannot be empty."
     );
     assert_eq!(
-        validate_feedback_verdict("   \n  <FEEDBACK>  \n").unwrap_err(),
+        feedback_body("   \n  <FEEDBACK>  \n").unwrap_err(),
         "Feedback cannot be empty."
     );
-    assert!(validate_feedback_verdict("<ACCEPT>").is_ok());
-    assert!(validate_feedback_verdict("Fix auth.rs.\n<FEEDBACK>").is_ok());
+    assert!(!feedback("<ACCEPT>").unwrap());
+    assert!(feedback("Fix auth.rs.\n<FEEDBACK>").unwrap());
+    assert_eq!(feedback_body("  Fix auth.rs.\r\n  <FEEDBACK>  ").unwrap(), "  Fix auth.rs.");
     assert!(EMPTY_FEEDBACK_REPAIR_PROMPT.starts_with("Feedback cannot be empty.\n"));
     assert!(EMPTY_FEEDBACK_REPAIR_PROMPT.contains(
             "End your response with exactly one standalone final line:\n<ACCEPT>\nor\n<FEEDBACK>\nIf sending <FEEDBACK>, clearly describe the additional instruction for the target before the marker."

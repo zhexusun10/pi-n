@@ -1,4 +1,4 @@
-import { canDispatchFrom } from "../../../lib/runCapabilities";
+import { sameVisit } from "../../../lib/runCapabilities";
 import { recoveryTarget } from "../../../services/snapshotOrdering";
 import type { RunControl } from "../../../services/runControls";
 import type { Snapshot } from "../../../types";
@@ -10,8 +10,7 @@ import { captureRunOwner, createRunExecutor, type RunCommandPorts } from "./runC
 export function captureNodeRecovery(view: Snapshot, node: string | undefined, generation: number,
   fallbackRepository: string, connection?: AbortSignal) {
   const owner = captureRunOwner(view, generation, connection);
-  if (!node || !Object.hasOwn(view.nodes, node) || !nodeRecoveryAllowed(view, view.nodes[node]) ||
-      !canDispatchFrom(owner.source, view, generation)) return;
+  if (!owner.source || !node || !Object.hasOwn(view.nodes, node) || !nodeRecoveryAllowed(view, view.nodes[node])) return;
   const target = recoveryTarget(view);
   return {
     owner, node, action: "resume_node" as const, startsWork: true,
@@ -29,7 +28,9 @@ export function createNodeExecutor(ports: RunCommandPorts) {
     execute(command: NodeRecovery) {
       return execute(command, {
         allowed(view) {
-          if (!canDispatchFrom(command.owner.source, view, ports.foregroundGeneration.current)) return false;
+          // A rename or unrelated progress need not cancel Continue. Rust
+          // checks the original recoverySequence against the intervening events.
+          if (!sameVisit(command.owner.source, view, ports.foregroundGeneration.current)) return false;
           // A held foreground view and the latest poll can have the same
           // event cursor, even after a live host or recovery grant is lost.
           const latest = ports.snapshots.latest(command.owner.runId);

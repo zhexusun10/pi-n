@@ -8,6 +8,12 @@ import { currentUsage, usageAge, usageProviders, usageRetryDelay, usageWindows }
 const allowedAges = new Set(Object.values(usageAge));
 const MAX_AGE = 24 * 60 * 60_000;
 
+function displayEmail(value) {
+  if (typeof value !== "string") return;
+  const email = value.trim();
+  if (email.length <= 254 && /^[^\s@]+@[^\s@]+$/.test(email)) return email;
+}
+
 function pathFor(provider) {
   return join(resolveAgentDir(), `usage-${provider}.json`);
 }
@@ -57,13 +63,29 @@ export class ProviderUsageCache {
     try { rmSync(pathFor(provider), { force: true }); } catch { /* Best effort. */ }
   }
 
-  async read(provider, token, request, load) {
+  async read(provider, token, request, load, loadEmail) {
     const owner = tag(token, provider, null);
     let slot = this.slots.get(provider);
     if (slot?.owner !== owner) {
       slot = { owner, record: restore(provider, token), retryAt: 0, failures: 0 };
       this.slots.set(provider, slot);
     }
+    const result = await this.readQuota(slot, provider, token, request, load);
+    if (!result || (result.retryAfterSeconds && !result.cached)) return result;
+
+    // Profile lookups are optional and shared once per grant, never persisted.
+    if (loadEmail && !result.retryAfterSeconds) {
+      slot.email ??= Promise.resolve().then(loadEmail).then(displayEmail).catch(() => undefined);
+    }
+    const email = await slot.email;
+    if (this.slots.get(provider) !== slot) return null;
+    if (!email) return result;
+    return result.cached
+      ? { ...result, cached: { ...result.cached, email } }
+      : { ...result, email };
+  }
+
+  async readQuota(slot, provider, token, request, load) {
     const now = Date.now();
     const hit = cachedUsage(slot.record, now);
     const maxAge = allowedAges.has(request.maxAgeMs) ? request.maxAgeMs : usageAge.hover;
@@ -78,13 +100,14 @@ export class ProviderUsageCache {
       if (!data || data.retryAfterSeconds) return data;
       return { cached: data, ageMs: 0, durationMs: slot.record.durationMs };
     }
-    slot.pending = load().then(data => {
+    slot.pending = load().then(({ email, ...data }) => {
       // A replaced grant can no longer publish to any waiting window or disk.
       if (this.slots.get(provider) !== slot) return null;
       if (data.retryAfterSeconds) {
         slot.retryAt = Date.now() + data.retryAfterSeconds * 1000;
         return data;
       }
+      slot.email = displayEmail(email) ?? slot.email;
       slot.failures = 0;
       const at = Date.now();
       const record = { at, durationMs: Math.max(0, at - now), data };

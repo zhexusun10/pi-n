@@ -24,7 +24,6 @@ export interface EditActions {
   onEditMessage?: (message: ChatMessage) => void;
   onCancelEditMessage?: () => void;
   onEditMessageSubmit?: EditMessage;
-  onSwitchMessageVersion?: (message: ChatMessage, targetIndex: number) => void;
 }
 
 export interface MessageActions extends EditActions {
@@ -80,7 +79,7 @@ function useInlineTurns(view: string) {
 export function useSteerPresentation({ state, withdrawals, index, turns,
   selected, selectedMerger, destination, pendingPlannerSteers, locked, loadingExecutionIds,
   composerDrafts, cancelTaskEdit, editingMessage, editPrefillText, onEditPrefillTextChange,
-  onEditMessage, onCancelEditMessage, onEditMessageSubmit, onSwitchMessageVersion, onSendMessage,
+  onEditMessage, onCancelEditMessage, onEditMessageSubmit, onSendMessage,
   onWithdrawMessages }: Options) {
   const { windows, handleInlineUserTurns } = useInlineTurns(`${state.runId}\u0000${selected}`);
   const [liveSteers, setLiveSteers] = useState<LiveSteerMarker[]>([]);
@@ -145,8 +144,7 @@ export function useSteerPresentation({ state, withdrawals, index, turns,
         onQueueAction={target && queueAction ? action => queueAction({ id: target, action }) : undefined}
         onCancel={() => onCancelEditMessage?.()}
         onSend={(value, edit) => onEditMessageSubmit ? onEditMessageSubmit(steer, value, edit) : false}
-        disabled={locked} versions={steer.versions} currentVersionIndex={steer.currentVersionIndex}
-        onSwitchVersion={idx => onSwitchMessageVersion?.(steer, idx)} />
+        disabled={locked} />
       {label && status !== "accepted" && <div className="planner-steer-state">{label}</div>}
     </AnimatedUserTurn>;
   }

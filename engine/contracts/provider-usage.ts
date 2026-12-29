@@ -3,6 +3,7 @@ export const usageProviders = ["anthropic", "openai-codex"] as const;
 export type UsageProvider = typeof usageProviders[number];
 export interface UsageWindow { remaining: number; resetsAt: number | null }
 export interface ProviderUsage {
+  email?: string;
   weekly: UsageWindow | null;
   fiveHour: UsageWindow | null;
   plan?: string | null;

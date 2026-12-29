@@ -15,7 +15,7 @@ import { captureGraphCommands, createGraphExecutor, type GraphCommand } from "..
 import { directSnapshot } from "./fixtures/wire-snapshot.ts";
 import { runFixture, workerActivity } from "./fixtures/run-snapshot.ts";
 import { RUN_ACTION_KEYS } from "../engine/contracts/run-vocabulary.generated.ts";
-import { graphDraft, recoveryTarget } from "../engine/contracts/run-decision.ts";
+import { editableGraphDraft, graphDraft, recoveryTarget } from "../src/services/snapshotOrdering.ts";
 import { createRunControl, directStopTarget, openingStop } from "../src/services/runControls.ts";
 import { revokeDecisions } from "../src/lib/runCapabilities.ts";
 import { canRestartDirect } from "../src/features/conversation/domain/nodeRecovery.ts";
@@ -50,8 +50,9 @@ function running(runId: string) {
   return { approved, started };
 }
 
-function operation(action: GraphCommand["action"] | NodeRecovery["action"] = "approve", initial: Snapshot = draft("R")) {
-  const snapshots = new RunSnapshotStore(initial);
+function operation(action: GraphCommand["action"] | NodeRecovery["action"] = "approve", initial: Snapshot = draft("R"),
+  atDispatch: Snapshot = initial) {
+  const snapshots = new RunSnapshotStore(atDispatch);
   const runNavigation = { pendingId: null as string | null };
   const errors: string[] = [], indexed: string[] = [], stops: Snapshot[] = [], bodies: unknown[] = [];
   const foreground = createForeground(() => {}, () => {}, error => { if (error) errors.push(error); });
@@ -72,8 +73,11 @@ function operation(action: GraphCommand["action"] | NodeRecovery["action"] = "ap
   const capture = captureGraphCommands(initial, "graph", "task", 0, repository);
   const command = (): GraphCommand | NodeRecovery => {
     switch (action) {
+      case "save_graph": {
+        const target = editableGraphDraft(initial);
+        return { owner: capture.owner, action, send: () => send({ action, ...target }) };
+      }
       case "create_graph":
-      case "save_graph":
       case "update_unstarted_node_task":
       case "add_manual_node":
         return { owner: capture.owner, action, node: "task", send: () => send({ action }) };
@@ -89,6 +93,32 @@ function operation(action: GraphCommand["action"] | NodeRecovery["action"] = "ap
     : createGraphExecutor(ports).execute(captured);
   return { snapshots, runNavigation, foreground, sent: sent.promise, reply, result, errors, indexed, stops, bodies, poll };
 }
+
+test("the proposal token, not the phase label, binds Compile approval and editing", () => {
+  const original = draft("R");
+  const view: WireSnapshot = { ...original, phase: "draft", eventCursor: 7,
+    capabilities: { ...original.capabilities, version: 7 } };
+  const commands = captureGraphCommands(view, "graph", "", 0, repository);
+  assert.equal(commands.review?.draftSequence, 1);
+  assert.deepEqual(editableGraphDraft(view), { runId: "R", draftSequence: 1 });
+});
+
+test("an editor opened after rejection preserves its original cursor across a rename", async () => {
+  const rejected: WireSnapshot = { ...draft("R"), ...runFixture("R", 2, { allow: ["editGraph"] }),
+    phase: "rejected", events: [...draft("R").events, { type: "rejected", sequence: 2, timestamp: 2 }] };
+  const renamed: WireSnapshot = { ...rejected, ...runFixture("R", 3, { allow: ["editGraph"] }), title: "renamed",
+    events: [...rejected.events, { type: "conversation_renamed", sequence: 3, timestamp: 3 }] };
+  const saving = operation("save_graph", rejected, renamed);
+  saving.reply.resolve(renamed);
+  assert.equal((await saving.result).status, "accepted");
+  assert.deepEqual(saving.bodies, [{ action: "save_graph", runId: "R", draftSequence: 2 }]);
+  const replacement: WireSnapshot = { ...renamed, ...runFixture("R", 4, { allow: ["editGraph"], approvalSequence: 4 }),
+    phase: "awaiting_approval", events: [...renamed.events, { type: "draft_edited", sequence: 4, timestamp: 4 }] };
+  const stale = operation("save_graph", rejected, replacement);
+  stale.reply.resolve(replacement);
+  assert.equal((await stale.result).status, "skipped");
+  assert.deepEqual(stale.bodies, []);
+});
 
 test("two windows keep their own draft even when the same Run returns to approval", async () => {
   const original = draft("R");
@@ -121,10 +151,18 @@ test("hidden progress never refreshes recovery authority or changes the reviewed
   const paused = { ...running("R").approved, ...runFixture("R", 7, { allow: ["resume"] }),
     paused: true, phase: "paused" as const };
   const retry = operation("resume", paused);
-  retry.poll({ ...paused, ...runFixture("R", 8, { allow: ["resume"] }) });
-  assert.equal((await retry.result).status, "skipped");
-  assert.deepEqual(retry.bodies, []);
+  const updated = { ...paused, ...runFixture("R", 8, { allow: ["resume"] }) };
+  retry.poll(updated);
+  retry.reply.resolve(updated);
+  assert.equal((await retry.result).status, "accepted");
+  assert.deepEqual(retry.bodies, [{ action: "resume", ...recoveryTarget(paused) }]);
   assert.deepEqual(recoveryTarget(paused), { runId: "R", recoverySequence: 7 });
+
+  const denied = operation("resume", paused);
+  denied.poll({ ...paused, ...runFixture("R", 8) });
+  denied.reply.resolve(updated);
+  assert.equal((await denied.result).status, "skipped");
+  assert.deepEqual(denied.bodies, []);
 });
 
 test("a background decision can invalidate but never upgrade a visible approval", async () => {
@@ -232,6 +270,19 @@ test("navigation releases the foreground without handing a detached Stop to the 
     { action: "stop", fields: { runId: "direct", directStartIndex: 0, directStartSequence: 0 } });
   current.finish();
   assert.equal(starts.pendingStarts.size, 0);
+});
+
+test("Direct Continue preserves the original recovery target across a rename during preflight", async () => {
+  const paused = (cursor: number): WireSnapshot => ({
+    ...directSnapshot("D", cursor), ...runFixture("D", cursor, { direct: "resume", allow: ["resume"], canResume: true }),
+    phase: "paused", paused: true,
+    nodes: { task: { status: "waiting", revision: 1, head: null, instruction: "", error: null, canResume: true } },
+  });
+  const fx = operation("resume_node", paused(7));
+  fx.poll({ ...paused(8), title: "renamed" });
+  fx.reply.resolve(directSnapshot("D", 9));
+  assert.equal((await fx.result).status, "accepted");
+  assert.deepEqual(fx.bodies, [{ action: "resume_node", runId: "D", node: "task", recoverySequence: 7 }]);
 });
 
 test("Direct node recovery needs no graph command and rechecks the live grant after preflight", async () => {

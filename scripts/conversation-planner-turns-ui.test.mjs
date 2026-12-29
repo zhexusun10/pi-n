@@ -56,7 +56,7 @@ for (const mode of ["graph", "serial"]) {
 }
 
 for (const mode of ["graph", "serial"]) {
-  test(`${mode}: a discarded version cannot hide a new durable turn with the same text`, { timeout: 30_000 }, async () => {
+  test(`${mode}: a discarded branch cannot hide a new durable turn with the same text`, { timeout: 30_000 }, async () => {
     const { context, page, errors } = await newPage(async route => {
       const body = route.request().postDataJSON();
       return route.fulfill({ json: { result: fixtureExecutionPage(body, [{ runId: "footer-run", executions: [
@@ -75,10 +75,7 @@ for (const mode of ["graph", "serial"]) {
         window.audit.finish();
         window.audit.setMessages([
           { id: "initial", role: "user", text: "Initial task" },
-          { id: "edited", role: "user", text: "revised request", node, runId, currentVersionIndex: 1, versions: [
-            { id: "v1", text: "original request", timestamp: 1, subsequentEntries: [{ id: "discarded-message", role: "user", text: "reused instruction", node, runId }] },
-            { id: "v2", text: "revised request", timestamp: 6, subsequentEntries: [] },
-          ] },
+          { id: "edited", role: "user", text: "revised request", node, runId, timestamp: 6 },
         ]);
         window.audit.setBatchSnapshot({ supersededExecutionIds: [old.id, discarded.id], events: [
           { type: "started", sequence: 1, timestamp: 1, execution: opening, message_sequences: [] },
@@ -1104,12 +1101,9 @@ test("an edited Planner follow-up keeps its turn and the failure notice", { time
     configured = false;
     await refreshCatalog();
     editResponse.resolve();
-    // The rename already advanced the observed cursor. A stale launch cannot
-    // borrow that newer decision; retry explicitly from the saved edit.
-    await page.getByText("This action is out of date. Refresh and try again.", { exact: true }).first().waitFor();
-    assert.equal(edited, null);
+    // Renaming the Run does not retire the pending edit. Its automatic launch
+    // must reach provider preflight without repeating the history cut.
     const retry = page.getByRole("button", { name: "Retry starting the replacement turn" });
-    await retry.click();
     await page.locator(".settings-modal").getByRole("button", { name: "Cancel", exact: true }).click();
     assert.equal(edited, null, "failed local preflight has not contacted the Planner");
     configured = true;

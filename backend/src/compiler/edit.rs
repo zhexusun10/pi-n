@@ -233,6 +233,27 @@ mod tests {
     }
 
     #[test]
+    fn hidden_routes_survive_node_deletion_cascades() {
+        for id in ["build", "test"] {
+            let mut input = request(json!({
+                "nodes": [{"id":id,"delete":true}],
+                "edges": [{"from":"build","to":"test","delete":true}]
+            }));
+            input["graph"]["edges"].as_array_mut().unwrap()
+                .push(json!({"from":"test","to":"build","feedback":true}));
+            let refused = edit(&input);
+            assert_eq!(refused["diagnostics"][0]["code"], "retained-constraint", "{refused}");
+            assert!(!refused.to_string().to_lowercase().contains("feedback"));
+            assert!(refused.get("graph").is_none());
+
+            input["feedbackEnabled"] = json!(true);
+            let applied = edit(&input);
+            assert_eq!(applied["ok"], true);
+            assert_eq!(applied["graph"]["edges"], json!([]));
+        }
+    }
+
+    #[test]
     fn offline_hidden_routes_still_protect_their_dependency_path() {
         let mut input = request(json!({"edges":[{"from":"build","to":"test","delete":true}]}));
         input["graph"]["edges"]

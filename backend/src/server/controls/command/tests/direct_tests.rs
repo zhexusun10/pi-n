@@ -96,7 +96,7 @@ fn direct_stop_projects_the_edited_slot_while_the_old_writer_drains() {
             old_instruction: "work".into(), first_turn: true, literal_slash: false, images: None,
             writer_execution_id: None, session_cut: None, from_execution_id: old.id.clone(),
             from_event_sequence: start, from_output_offset: None, retained_steer_sequences: vec![],
-            selected_version: None, source_direct: false,
+            source_direct: false,
         }).unwrap();
         assert!(rt.jobs().unwrap().is_empty());
         let target = rt.browser_metadata().unwrap()["workbench"]["directStop"].clone();

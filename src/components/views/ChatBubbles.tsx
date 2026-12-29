@@ -4,7 +4,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState, useMemo } from "re
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronUp, Clock, Copy, Pencil, X } from "lucide-react";
 import { isMacosPlatform } from "../../services/desktopPlatform";
 import type { QueuedMessageAction } from "../../services/composerDrafts";
-import type { ChatMessageVersion, ImageAttachment, FileAttachment } from "../../types";
+import type { ImageAttachment, FileAttachment } from "../../types";
 import { MarkdownRenderer } from "../MarkdownRenderer";
 import { visibleAssistantText } from "../../services/streamingMarkdown";
 import { MessageTime } from "../MessageTime";
@@ -155,9 +155,6 @@ export function EditableUserBubble({
   onCancel,
   onSend,
   disabled,
-  versions: _versions,
-  currentVersionIndex: _currentVersionIndex,
-  onSwitchVersion: _onSwitchVersion,
 }: {
   text: string;
   timestamp?: number;
@@ -174,9 +171,6 @@ export function EditableUserBubble({
   onCancel: () => void;
   onSend: (value: string, edit: BodyEdit) => SubmissionResult;
   disabled?: boolean;
-  versions?: ChatMessageVersion[];
-  currentVersionIndex?: number;
-  onSwitchVersion?: (targetIndex: number) => void;
 }) {
   const captureView = React.useContext(SubmissionViewContext);
   const editRestriction = React.useContext(PlannerEditRestriction);

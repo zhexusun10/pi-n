@@ -311,7 +311,7 @@ fn durable_turn_matrix() {
     cases.push(("answer", completed.clone()));
     completed.push(E::PlannerConversationEdited {
         first_turn: false, instruction: "new".into(), old_instruction: "previous".into(),
-        literal_slash: false, selected_version: None, from_message_timestamp: None,
+        literal_slash: false, from_message_timestamp: None,
         from_occurrence: None,
         planner_cut: crate::model::PlannerCut {
             removed_planning_ids: ["old".into()].into(), ..Default::default()
@@ -399,7 +399,7 @@ fn retired_attempts_and_partial_logs_never_become_new_answers() {
         events.push(answer("retired"));
         events.push(E::PlannerConversationEdited {
             first_turn: false, instruction: "replacement".into(), old_instruction: "previous".into(),
-            literal_slash: false, selected_version: None, from_message_timestamp: None, from_occurrence: None,
+            literal_slash: false, from_message_timestamp: None, from_occurrence: None,
             planner_cut: crate::model::PlannerCut {
                 prefix: Some(crate::model::PlannerPrefix {
                     planning_id: "retired".into(), request_id: None, end_offset,

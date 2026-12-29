@@ -854,6 +854,11 @@ test(`Planner ${interrupt ? "interrupt" : "ordinary"} steer keeps its click owne
       events: [...events, { type: "planner_workspace_selected", sequence, timestamp: sequence, planning }] };
   };
   let current = running("A", 1);
+  // An active Planner can still receive input during a disjoint write-back.
+  // Only history edits are fenced by blocksEdits.
+  if (inFlight) current = { ...current, approved: true, phase: "publishing",
+    ...runFixture(runId, 1, { ...planningActivity, activity: ["plannerRunning", "publishing"],
+      workbench: { blocksEdits: true, publication: "publishing" } }) };
   const controls = [], launches = [], conflict = Promise.withResolvers(), replay = Promise.withResolvers();
   const { context, page, errors } = await newPage(async route => {
     const command = new URL(route.request().url()).pathname.slice(5), body = route.request().postDataJSON();

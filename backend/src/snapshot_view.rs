@@ -263,7 +263,7 @@ fn metadata_event(event: &Event, include_planning_goal: bool) -> Value {
         // Keep the replacement payload in the Run. Reconnecting clients
         // claim its sequence, without downloading or re-uploading images.
         EventKind::PlannerConversationEdited {
-            literal_slash, old_instruction, instruction, first_turn, selected_version,
+            literal_slash, old_instruction, instruction, first_turn,
             from_message_timestamp, from_occurrence, planner_cut,
         } => {
             let mut cut = json!(planner_cut.cut);
@@ -275,7 +275,7 @@ fn metadata_event(event: &Event, include_planning_goal: bool) -> Value {
                 "type": "planner_conversation_edited", "sequence": seq, "timestamp": ts,
                 "literal_slash": literal_slash, "first_turn": first_turn,
                 "old_instruction": old_instruction, "instruction": instruction,
-                "selected_version": selected_version, "from_message_timestamp": from_message_timestamp,
+                "from_message_timestamp": from_message_timestamp,
                 "from_occurrence": from_occurrence,
                 "planner_cut": cut,
             });

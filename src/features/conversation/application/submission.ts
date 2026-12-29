@@ -77,8 +77,8 @@ export function commandSubmission(request: ComposerSubmission, opening: CommandO
   return { ...input, opening: { ...opening, sessionBinding: ref.sessionBinding } };
 }
 
-// A body hides its managed file references. The task editor and version
-// selector supply complete instructions. [] explicitly removes all images.
+// A body hides its managed file references. The task editor supplies
+// complete instructions. [] explicitly removes all images.
 // Standalone preview bubbles do not dispatch durable commands. The command
 // boundary requires both the opening session and the Save click cursor.
 interface EditSubmission extends SubmissionId {
@@ -86,8 +86,5 @@ interface EditSubmission extends SubmissionId {
   isCurrent?: () => boolean;
 }
 export type BodyEdit = EditSubmission & { kind: "body"; images: "keep" | ImageAttachment[] };
-export type MessageEdit = BodyEdit | (EditSubmission & (
-  | { kind: "task" }
-  | { kind: "version"; index: number }
-));
+export type MessageEdit = BodyEdit | (EditSubmission & { kind: "task" });
 export type EditMessage = (message: ChatMessage, text: string, edit: MessageEdit) => SubmissionResult;

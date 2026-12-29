@@ -837,6 +837,7 @@ pub fn feedback_body(output: &str) -> Result<&str, String> {
 pub fn feedback(output: &str) -> Result<bool, String> {
     match output.trim().lines().last().map(str::trim) {
         Some("<ACCEPT>") => Ok(false),
+        Some("<FEEDBACK>") if is_empty_feedback(output) => Err("Feedback cannot be empty.".into()),
         Some("<FEEDBACK>") => Ok(true),
         _ => {
             Err("Feedback protocol error: final line must be exactly <ACCEPT> or <FEEDBACK>".into())
@@ -844,23 +845,16 @@ pub fn feedback(output: &str) -> Result<bool, String> {
     }
 }
 
+// A marker with only whitespace around it has no instruction for the target.
+fn is_empty_feedback(output: &str) -> bool {
+    output.trim() == "<FEEDBACK>"
+}
+
 /// Push bounded protocol-repair turns into the node's own session until its
 /// verdict is readable. The pushed turn resumes the same Pi session, so the
 /// node only restates its verdict; it never repeats the task. Exhausted
 /// repairs propagate the original protocol error so completion still fails
 /// closed.
-fn is_empty_feedback(output: &str) -> bool {
-    feedback(output) == Ok(true)
-        && feedback_body(output).is_ok_and(|body| body.trim().is_empty())
-}
-
-fn validate_feedback_verdict(output: &str) -> Result<(), String> {
-    if is_empty_feedback(output) {
-        return Err("Feedback cannot be empty.".into());
-    }
-    feedback(output).map(|_| ())
-}
-
 pub fn repair_feedback_verdict(
     run_id: &str,
     config: &ExecutionConfig,
@@ -874,7 +868,7 @@ pub fn repair_feedback_verdict(
 ) -> Result<String, ExecutionFailure> {
     let mut output = output;
     for attempt in 1..=FEEDBACK_REPAIR_ATTEMPTS {
-        if validate_feedback_verdict(&output).is_ok() {
+        if feedback(&output).is_ok() {
             return Ok(output);
         }
         process_control::check_current_owner_stop_typed()?;
@@ -908,7 +902,7 @@ pub fn repair_feedback_verdict(
             #[cfg(not(feature = "fixture"))] None,
         )?;
     }
-    validate_feedback_verdict(&output)
+    feedback(&output)
         .map_err(|message| ExecutionFailure::new(FailureKind::Protocol, message))?;
     Ok(output)
 }

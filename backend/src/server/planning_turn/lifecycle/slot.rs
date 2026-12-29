@@ -145,6 +145,7 @@ impl Target<'_> {
             changes: runtime.changes.clone(),
             review: None,
             pause_sequence: None,
+            approval_attempted: false,
             released: false,
         }))
     }

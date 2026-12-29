@@ -55,7 +55,7 @@ interface Refined {
   };
   NodeEdit: Wire.BranchEdit & { node: string; images?: App.ImageAttachment[] } & (
     | { executionId: string; pendingSequence?: never; userTurnOffset?: number }
-    | { pendingSequence: number; executionId?: never; userTurnOffset?: never; versionIndex?: never }
+    | { pendingSequence: number; executionId?: never; userTurnOffset?: never }
   );
   Fork: Run & { checkpoint?: App.ReplyCheckpoint; mode?: App.PlanMode };
   DirectRequest: Wire.DirectRequest & (Wire.WorkbenchSessionRef | (NoWorkbench & { openingTicket?: never }));

@@ -55,7 +55,7 @@ export type ModelSelection = { runId: string, node?: string, role: ModelRole, se
 export type UpdateTask = { runId: string, node: string, oldTask: string, task: string, branchSequence: number, };
 export type RunTarget = { runId: string, };
 export type WorkspaceTarget = { repository: string, };
-export type BranchEdit = { runId: string, branchSequence: number, oldText: string, instruction: string, versionIndex?: number, };
+export type BranchEdit = { runId: string, branchSequence: number, oldText: string, instruction: string, };
 export type WorkbenchSessionRef = { workbenchSessionId: string, sessionBinding: string, };
 export type DirectRequest = { goal: string, config: DirectConfig, images?: ImageAttachment[], literalSlash?: boolean, workbenchSessionId?: string, sessionBinding?: string, openingTicket?: string, };
 export type PlannerRequest = { goal: string, config: Config, mode?: "graph", images?: ImageAttachment[], literalSlash?: boolean, revisionRunId?: string, continuePlanningId?: string, editSequence?: number, workbenchSessionId?: string, sessionBinding?: string, openingTicket?: string, commandInstance?: string, requestId?: string, };
@@ -146,8 +146,8 @@ export type InputFields = {
   AddNode: { runId: string; request: object };
   SaveConfig: { config: Config; runId?: string; hideCompileMode?: boolean };
   ControlRequest: { runId: string; action: string; node?: string; executionId?: string; planningId?: string; draftSequence?: number; recoverySequence?: number; branchSequence?: number; directStartIndex?: number; directStartSequence?: number; instruction?: string; images?: readonly unknown[]; literalSlash?: boolean; requestId?: string; streamingBehavior?: StreamingBehavior; commandInstance?: string };
-  PlannerEdit: { runId: string; branchSequence: number; oldText: string; instruction: string; versionIndex?: number; requestId?: string; images?: readonly unknown[]; messageTimestamp?: number; plannerSteerId?: string; hasImages?: boolean; planningId?: string; userTurnOffset?: number };
-  NodeEdit: { runId: string; branchSequence: number; node: string; oldText: string; instruction: string; executionId?: string; pendingSequence?: number; versionIndex?: number; images?: readonly unknown[]; userTurnOffset?: number };
+  PlannerEdit: { runId: string; branchSequence: number; oldText: string; instruction: string; requestId?: string; images?: readonly unknown[]; messageTimestamp?: number; plannerSteerId?: string; hasImages?: boolean; planningId?: string; userTurnOffset?: number };
+  NodeEdit: { runId: string; branchSequence: number; node: string; oldText: string; instruction: string; executionId?: string; pendingSequence?: number; images?: readonly unknown[]; userTurnOffset?: number };
   Fork: { runId: string; checkpoint?: object; mode?: 'serial' | 'graph' };
   DirectRequest: { goal: string; config: object; images?: readonly unknown[]; literalSlash?: boolean; workbenchSessionId?: string; sessionBinding?: string; openingTicket?: string };
   PlannerRequest: { goal: string; config: object; mode?: 'graph'; images?: readonly unknown[]; literalSlash?: boolean; revisionRunId?: string; continuePlanningId?: string; editSequence?: number; workbenchSessionId?: string; sessionBinding?: string; openingTicket?: string; commandInstance?: string; requestId?: string };
@@ -239,8 +239,8 @@ type CheckRunVocabulary = [
 ];
 
 export const API_MAJOR = 1;
-export const API_CONTRACT_ID = "6404fafdc7f9c717fb7fadb51e788dbd39daa7d452b57bea8d4f05b1be702a51";
-export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v1.6404fafdc7f9c717fb7fadb51e788dbd39daa7d452b57bea8d4f05b1be702a51+json";
+export const API_CONTRACT_ID = "d476fe3e4074b6a779b62531a50eeae97b1b686e1e87db8000a6398979eecc07";
+export const BROWSER_API_MEDIA_TYPE = "application/vnd.pi-n.v1.d476fe3e4074b6a779b62531a50eeae97b1b686e1e87db8000a6398979eecc07+json";
 
 export const CONTROL_FORMS = {"approve":[{"optional":[],"required":["draftSequence"]}],"cancel":[{"optional":[],"required":[]}],"continue_merger":[{"optional":["images","literalSlash","streamingBehavior"],"required":["node","executionId","requestId","instruction"]}],"interrupt_steer":[{"optional":["images","literalSlash","streamingBehavior"],"required":["node","executionId","requestId","instruction"]}],"interrupt_steer_planner":[{"optional":["images","literalSlash","streamingBehavior"],"required":["planningId","requestId","instruction"]}],"intervene":[{"optional":["branchSequence","images","literalSlash","streamingBehavior","commandInstance"],"required":["node","requestId","instruction"]},{"optional":["images","literalSlash","streamingBehavior","commandInstance"],"required":["node","requestId","instruction","executionId"]}],"pause":[{"optional":[],"required":[]}],"reject":[{"optional":[],"required":["draftSequence"]}],"resolve":[{"optional":[],"required":["node","recoverySequence"]}],"resume":[{"optional":[],"required":["recoverySequence"]}],"resume_after_intervention":[{"optional":[],"required":["recoverySequence"]}],"resume_node":[{"optional":[],"required":["node","recoverySequence"]}],"retry_publication":[{"optional":[],"required":["recoverySequence"]}],"steer":[{"optional":["images","literalSlash","streamingBehavior"],"required":["node","executionId","requestId","instruction"]}],"steer_planner":[{"optional":["images","literalSlash","streamingBehavior"],"required":["planningId","requestId","instruction"]}],"stop":[{"optional":[],"required":[]},{"optional":["node"],"required":["executionId"]},{"optional":[],"required":["directStartIndex","directStartSequence"]}],"stop_merger":[{"optional":[],"required":["node","executionId"]}],"stop_planner":[{"optional":[],"required":["planningId"]}]} as const;
 export const COMMAND_CONTRACTS = {

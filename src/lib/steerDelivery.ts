@@ -32,12 +32,6 @@ export function ownsStoppedDraft(snapshot: Snapshot, node: string, id: string, r
     owner.recoveredBy === requestId && (merger === undefined || owner.merger === merger)) === true;
 }
 
-export function sameImages(first: ChatMessage["images"], second: ChatMessage["images"]): boolean {
-  if (!first?.length || !second?.length) return !first?.length && !second?.length;
-  return first.length === second.length && first.every((image, i) =>
-    image.data === second[i].data && image.mimeType === second[i].mimeType);
-}
-
 export function inlineSteerKey(message: ChatMessage): string | null {
   return isExecutionSteer(message) && message.steerRequestId
     ? requestKey(message.executionId, message.steerRequestId) : null;

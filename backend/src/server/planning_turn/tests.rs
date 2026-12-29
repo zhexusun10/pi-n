@@ -33,6 +33,72 @@ pub(super) fn start(service: &Arc<Service>, config: &Config) -> (Lifecycle, Turn
 }
 
 #[test]
+fn failed_auto_approval_keeps_the_committed_plan_available_for_manual_approval() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = primary(&temp.path().join("data"));
+    let mut cfg = config(temp.path());
+    cfg.auto_approve = true;
+    service.runtime.lock().unwrap().save_default_config(&cfg).unwrap();
+    let (mut lifecycle, turn) = start(&service, &cfg);
+    let db = rusqlite::Connection::open(turn.input.root.join("events.sqlite")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER reject_approval BEFORE INSERT ON events WHEN NEW.kind='approved'
+         BEGIN SELECT RAISE(ABORT, 'approval failed'); END;",
+    ).unwrap();
+    let candidate = execution::Candidate { graph: graph(), metrics: None };
+    let committed = commit::commit(&mut lifecycle, &turn, candidate).unwrap();
+    // A transient fault must not cause an implicit retry at slot release.
+    db.execute_batch("DROP TRIGGER reject_approval").unwrap();
+    let state = lifecycle.finish(Ok(committed)).unwrap();
+    assert!(state.approvable_draft());
+    assert!(!service.driving.load(Ordering::SeqCst));
+    let mut runtime = service.runtime.lock().unwrap();
+    runtime.store.check_replay_cuts(&runtime.state, |_, replay| {
+        assert!(replay.approvable_draft());
+        assert_eq!(replay.mode.compile_view().planning.as_ref().unwrap().status.as_deref(), Some("success"));
+        assert!(replay.executions.is_empty());
+    });
+    runtime.approve().unwrap();
+    assert!(runtime.state.approved());
+}
+
+#[test]
+fn revised_draft_uses_commit_time_approval_for_notifications_and_replay() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = primary(&temp.path().join("data"));
+    let mut cfg = config(temp.path());
+    cfg.auto_approve = true;
+    let run = {
+        let mut runtime = service.runtime.lock().unwrap();
+        // An empty Planner answer completes without approving anything.
+        runtime.create(Graph::default(), cfg.clone()).unwrap();
+        runtime.set_route("graph").unwrap();
+        runtime.state.run_id.clone()
+    };
+    let mut lifecycle = Lifecycle::acquire_revision(&service, &run).unwrap();
+    let request = TurnRequest::literal_message(
+        "add work".into(), cfg.clone(), None, "graph", Some(run),
+    ).unwrap();
+    let turn = submission::publish_turn(&lifecycle, request, PendingAdmission::default()).unwrap();
+    cfg.auto_approve = false;
+    service.runtime.lock().unwrap().save_default_config(&cfg).unwrap();
+    let candidate = execution::Candidate { graph: graph(), metrics: None };
+    let committed = commit::commit(&mut lifecycle, &turn, candidate).unwrap();
+    let draft = lifecycle.finish(Ok(committed)).unwrap();
+    let check = |state: &Snapshot| {
+        assert!(state.approvable_draft());
+        let view = crate::snapshot_view::snapshot_metadata(state).unwrap();
+        let notice = &view["turnOutcome"]["notification"];
+        assert_eq!(notice["sequence"], view["approvalSequence"]);
+        assert_eq!(notice["source"]["planningId"], turn.running.planning_id);
+        assert_eq!(view["config"]["autoApprove"], true, "a revision must not rewrite the Run configuration");
+    };
+    check(&draft);
+    let runtime = service.runtime.lock().unwrap();
+    runtime.store.check_replay_cuts(&runtime.state, |_, replay| check(replay));
+}
+
+#[test]
 fn batched_output_preserves_delivery_offsets_and_one_metrics_fold() {
     let temp = tempfile::tempdir().unwrap();
     let service = primary(&temp.path().join("data"));

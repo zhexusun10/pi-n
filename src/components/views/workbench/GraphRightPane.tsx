@@ -207,11 +207,11 @@ export function GraphRightPane({
                                           : phaseText[graphPhase] ?? (state.approved ? graphPhase : "")}
                           </FooterStatusLabel>
                           <FooterControlsGroup token={footerControlKey} disabled={reduceMotion}>
-                            {publicationFailedNow ? (
+                            {footerControlKey === "publication:failed" ? (
                               <button key="retry-publication-btn" type="button" className="primary" disabled={locked || !canRetryPublication} title={footer.retryReason} onClick={onRetryPublication}>
                                 {t("重试回写")}
                               </button>
-                            ) : graphPhase === "awaiting_approval" ? (
+                            ) : footerControlKey === "approval" ? (
                               <>
                                 <button key="reject-btn" type="button" className="text-button" disabled={locked || !footer.canReject} title={footer.rejectReason} onClick={onReject}>
                                   {t("拒绝")}
@@ -220,7 +220,7 @@ export function GraphRightPane({
                                   <Play size={13} fill="currentColor" aria-hidden="true" />{t("批准")}
                                 </button>
                               </>
-                            ) : state.approved && !publicationWorking ? (
+                            ) : footerControlKey === "execution" ? (
                               <button
                                 key="execution-control-btn"
                                 type="button"

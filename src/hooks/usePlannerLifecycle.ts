@@ -1,7 +1,7 @@
 import { beginOpening, type OpeningView } from "../features/conversation/application/openingLifecycle";
 import { planningFailureDisposition } from "../services/planningErrors";
 import { t } from "../i18n";
-import { canDispatchFrom, captureDecision, currentObservation } from "../lib/runCapabilities";
+import { canDispatchFrom, captureDecision, currentObservation, sameVisit } from "../lib/runCapabilities";
 import { type ChatMessage, type PlanMode, type PlanningSummary, type Snapshot } from "../types";
 import type { ConversationSession } from "../features/conversation/useConversationSession";
 import { isExpiredSession, sessionProblem } from "../features/conversation/application/workbenchRefs";
@@ -63,7 +63,8 @@ export function usePlannerLifecycle({
       const owner = { runId: target.runId, generation: visit };
       if (!revisionId || revisionId !== state.runId || !ownsForegroundRun({ foregroundGeneration, runNavigation, snapshots }, owner)) return false;
       const view = snapshots.getView();
-      if (!canDispatchFrom(launch.source, view, visit) || !currentObservation(view, snapshots.latest(view.runId)) ||
+      const ownsTarget = target.kind === "replacement" || target.kind === "continue" ? sameVisit : canDispatchFrom;
+      if (!ownsTarget(launch.source, view, visit) || !currentObservation(view, snapshots.latest(view.runId)) ||
           view.planType === "serial") return false;
       if (target.kind === "replacement") return view.plannerHistory?.pendingEditSequence === target.editSequence;
       if (target.kind === "continue") return plannerContinuation(view)?.planningId === target.planningId;

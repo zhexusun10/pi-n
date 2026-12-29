@@ -41,11 +41,9 @@ export function codexUsageSnapshot(data, now = Date.now()) {
 }
 
 // As in Pi's Codex transport, use the workspace claim for account routing.
-function codexAccountId(token) {
+function codexClaims(token) {
   try {
-    const claims = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
-    const account = claims?.["https://api.openai.com/auth"]?.chatgpt_account_id;
-    return typeof account === "string" ? account : null;
+    return JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
   } catch {
     return null;
   }
@@ -58,13 +56,14 @@ export async function readCodexUsage(runtime, signal, cached) {
   const resolved = await runtime.getAuth("openai-codex", { signal });
   if (resolved?.source !== "OAuth") return null;
   const token = resolved.auth.apiKey;
-  const account = codexAccountId(token);
-  if (!account) throw new Error("Missing Codex account");
+  const claims = codexClaims(token);
+  const account = claims?.["https://api.openai.com/auth"]?.chatgpt_account_id;
+  if (typeof account !== "string" || !account) throw new Error("Missing Codex account");
   return cached(token, async () => {
     const response = await fetch(`${CODEX_BASE}/wham/usage`, {
       signal, redirect: "error",
       headers: { Authorization: `Bearer ${token}`, "ChatGPT-Account-Id": account, Accept: "application/json" },
     });
     return usageResponse(response, "Codex", codexUsageSnapshot);
-  });
+  }, () => claims["https://api.openai.com/profile"]?.email ?? claims.email);
 }

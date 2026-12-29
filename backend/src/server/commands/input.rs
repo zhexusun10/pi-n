@@ -137,11 +137,11 @@ inputs! {
     ControlRequest { runId: Id, action: Id; node: Node, executionId: Id, planningId: Id,
         draftSequence: Cursor, recoverySequence: Cursor, branchSequence: Cursor, directStartIndex: Uint, directStartSequence: Uint,
         instruction: Text, images: Array, literalSlash: Bool, requestId: Uuid, streamingBehavior: Behavior, commandInstance: Id }
-    PlannerEdit { runId: Id, branchSequence: Cursor, oldText: Text, instruction: Text; versionIndex: Uint,
+    PlannerEdit { runId: Id, branchSequence: Cursor, oldText: Text, instruction: Text;
         requestId: Uuid, images: Array, messageTimestamp: Uint, plannerSteerId: Id, hasImages: Bool,
         planningId: Id, userTurnOffset: Uint }
     NodeEdit { runId: Id, branchSequence: Cursor, node: Node, oldText: Text, instruction: Text;
-        executionId: Id, pendingSequence: Cursor, versionIndex: Uint, images: Array, userTurnOffset: Uint }
+        executionId: Id, pendingSequence: Cursor, images: Array, userTurnOffset: Uint }
     Fork { runId: Id; checkpoint: Object, mode: Mode }
     DirectRequest { goal: Text, config: Object; images: Array, literalSlash: Bool,
         workbenchSessionId: WorkbenchId, sessionBinding: Uuid, openingTicket: Uuid }

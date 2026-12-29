@@ -316,7 +316,10 @@ try {
     assert.doesNotMatch(multiple.content[0].text, /feedback/i);
     writeFileSync(process.env.PI_N_GRAPH_PATH!, valid);
     const deleted = await nodeTool.execute("off-delete", nodeTool.prepareArguments!({ id: "a", delete: true }) as any, undefined, undefined, context);
+    assert.equal(deleted.isError, true);
+    assert.deepEqual(deleted.details.diagnosticCodes, ["retained-constraint"]);
     assert.doesNotMatch(deleted.content[0].text, /feedback/i);
+    assert.equal(readFileSync(process.env.PI_N_GRAPH_PATH!, "utf8"), valid);
   }
   process.env.PI_N_FEEDBACK_ENABLED = "true";
   writeFileSync(process.env.PI_N_GRAPH_PATH!, JSON.stringify({ nodes: [], edges: [] }));

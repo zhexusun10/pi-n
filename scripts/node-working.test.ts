@@ -41,6 +41,11 @@ test("Run capabilities govern work indicators, polling, editor actions and recov
       resume: grant, continuePlanner: grant, addManualNode: grant } };
   assert.equal(manualNodeControl(changed).allowed, true);
   assert.equal(graphControls(changed, false).canToggle, true);
+  assert.equal(graphControls(changed, true).canToggle, true, "a local Planner indicator cannot revoke Resume");
+  assert.equal(graphControls({ ...changed, phase: "awaiting_approval" }, true).footerControlKey, "execution");
+  const retry = graphControls({ ...changed, capabilities: { ...changed.capabilities, retryPublication: grant } }, true);
+  assert.equal(retry.canRetryPublication, true);
+  assert.equal(retry.footerControlKey, "publication:failed");
   assert.equal(plannerContinuation(changed), planning);
   assert.equal(store.commit(changed), true);
   assert.equal(store.commit(state), false);
@@ -97,6 +102,8 @@ test("optimistic Run changes stay revoked through spreads and revisits until the
   const draft = { ...emptySnapshot, planType: "graph" as const, approved: false, runId, phase: "awaiting_approval" as const };
   const original = { ...draft, ...runFixture(runId, 5, { approvalSequence: 3, allow: ["approve"] }),
     events: [{ type: "created", sequence: 3, timestamp: 1 }] };
+  assert.equal(graphControls(original, false).footerControlKey, "approval");
+  assert.equal(graphControls(original, true).footerControlKey, "none", "do not approve the draft being replaced");
   const store = new RunSnapshotStore(original);
   store.updateView(previous => ({ ...previous, graph: { ...previous.graph } }));
   assert.equal(permissionSource(store.getView()), "revoked");

@@ -485,7 +485,6 @@ static COMMANDS: &[Command] = &[
             branch_sequence: input.branch_sequence,
             old_text: input.old_task,
             instruction: input.task,
-            version_index: None,
         };
         let target = EditTarget::Unstarted { node: input.node };
         r.mutate(|command, _| command.edit(edit, target))
@@ -544,7 +543,7 @@ static COMMANDS: &[Command] = &[
         let target = match (r.arg("executionId")?, r.arg("pendingSequence")?, r.arg("userTurnOffset")?) {
             (Some(execution_id), None, user_turn_offset) =>
                 EditTarget::Node { node, execution_id, images, user_turn_offset },
-            (None, Some(sequence), None) if edit.version_index.is_none() && sequence <= edit.branch_sequence =>
+            (None, Some(sequence), None) if sequence <= edit.branch_sequence =>
                 EditTarget::Pending { node, sequence, images },
             _ => return Err(ApiError::invalid("Invalid node edit selector")),
         };

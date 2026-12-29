@@ -18,7 +18,7 @@ fn node_edit_reserves_the_marker_before_touching_pi_and_recovers_the_same_writer
              BEGIN SELECT RAISE(ABORT,'edit denied'); END;"
         ).unwrap();
         let interrupt = |rt: &mut Runtime| {
-            rt.prepare_node_edit("task", &e.id, &first.task, "replacement", None, None, None)?
+            rt.prepare_node_edit("task", &e.id, &first.task, "replacement", None, None)?
                 .apply_exclusive(rt, |rt, events| -> Result<(), String> {
                     assert_eq!(fs::read(&file).unwrap(), before, "marker visible before COMMIT");
                     rt.emit_outputs(events)?;
@@ -212,7 +212,6 @@ fn editing_a_repeated_steer_uses_its_log_cursor_and_can_reedit_the_retained_pref
                 "继续 中文🚀",
                 "wrong",
                 None,
-                None,
                 Some(later + 1)
             )
             .is_err());
@@ -227,7 +226,6 @@ fn editing_a_repeated_steer_uses_its_log_cursor_and_can_reedit_the_retained_pref
                 &first.execution.id,
                 "继续 中文🚀",
                 "edited later",
-                None,
                 None,
                 Some(later),
             )
@@ -275,7 +273,6 @@ fn editing_a_repeated_steer_uses_its_log_cursor_and_can_reedit_the_retained_pref
                 "继续 中文🚀",
                 "abandoned",
                 None,
-                None,
                 Some(later)
             )
             .is_err());
@@ -313,7 +310,6 @@ fn editing_a_repeated_steer_uses_its_log_cursor_and_can_reedit_the_retained_pref
                 &first.execution.id,
                 "继续 中文🚀",
                 "edited earlier",
-                None,
                 None,
                 Some(earlier),
             )
@@ -425,7 +421,7 @@ fn reordered_execution_edits_keep_only_prior_deliveries_after_replay() {
         ("second", "", vec![submissions["first"]]),
         ("first", "before message_end", vec![]),
     ] {
-        runtime.edit_node_message_at("task", &e.id, text, "replacement", None, None, Some(offsets[id])).unwrap();
+        runtime.edit_node_message_at("task", &e.id, text, "replacement", None, Some(offsets[id])).unwrap();
         runtime.state = runtime.store.load(&runtime.state.run_id).unwrap();
         let edit = serde_json::to_value(&runtime.state.events.last().unwrap().kind).unwrap();
         assert_eq!(edit["from_event_sequence"], start);
@@ -433,7 +429,7 @@ fn reordered_execution_edits_keep_only_prior_deliveries_after_replay() {
         assert_eq!(edit["retained_steer_sequences"], json!(kept));
     }
 
-    // A fork can display this prefix, but a version selector cannot grant
+    // A fork can display this prefix, but its cursor cannot grant
     // write access to the former session or stop the new writer.
     let mut fork = e.clone();
     fork.id = Uuid::new_v4().to_string();
@@ -442,9 +438,9 @@ fn reordered_execution_edits_keep_only_prior_deliveries_after_replay() {
         execution: fork.clone(), message_sequences: None, fresh_restart: false,
     }).unwrap();
     let before = fs::read(&file).unwrap();
-    for (version, offset) in [(None, Some(offsets["opening"])), (Some(0), None)] {
+    for offset in [Some(offsets["opening"]), None] {
         assert!(runtime.edit_node_message_at("task", &e.id, &job.task, "wrong session", None,
-            version, offset).is_err());
+            offset).is_err());
     }
     assert!(!runtime.state.execution_stop_requests.contains(&fork.id));
     assert_eq!(fs::read(file).unwrap(), before);
@@ -566,7 +562,6 @@ fn inherited_edits_cut_the_delivery_log_and_only_move_the_current_writer() {
             "again",
             id,
             None,
-            None,
             Some(offsets[id]),
         )
     };
@@ -640,24 +635,11 @@ fn inherited_edits_cut_the_delivery_log_and_only_move_the_current_writer() {
         "message":{"role":"user","content":"selected","timestamp":active.started_at}}),
     );
     let updated = fs::read_to_string(&file).unwrap();
-    for (text, version, cursor) in [
-        ("again", None, Some(offsets["selected"])),
-        ("again", Some(0), None),
-        (first.task.as_str(), Some(0), None),
-    ] {
-        assert!(
-            rt.edit_node_message_at(
-                "task",
-                &original.id,
-                text,
-                "discarded",
-                None,
-                version,
-                cursor
-            )
-            .is_err(),
-            "accepted {text:?} version={version:?} cursor={cursor:?}"
-        );
+    // The retained "kept" row has the same body; only a cursor identifies
+    // either of the two discarded rows.
+    for cursor in [offsets["selected"], offsets["later"]] {
+        assert!(rt.edit_node_message_at("task", &original.id, "again", "discarded", None, Some(cursor)).is_err(),
+            "accepted discarded user at {cursor}");
         assert!(!rt.state.execution_stop_requests.contains(&active.id));
         assert_eq!(fs::read_to_string(&file).unwrap(), updated);
     }
@@ -700,7 +682,7 @@ fn inherited_edits_cut_the_delivery_log_and_only_move_the_current_writer() {
 
 #[cfg(feature = "fixture")]
 #[test]
-fn previous_node_version_is_owned_by_its_edit_not_the_next_fresh_start() {
+fn an_edit_cannot_target_an_abandoned_turn_even_after_a_fresh_start() {
     use serde_json::{json, Value};
     let (_temp, _, mut rt) = setup_direct(true);
     let job = rt.jobs().unwrap().remove(0);
@@ -719,18 +701,13 @@ fn previous_node_version_is_owned_by_its_edit_not_the_next_fresh_start() {
     rt.finish(&second.execution, Ok((String::new(), "done".into())))
         .unwrap();
     let restore = |rt: &mut Runtime| {
-        rt.edit_node_message_with_version("task", &first.id, &job.task, &job.task, None, Some(0))
+        rt.edit_node_message("task", &first.id, &job.task, "discarded", None)
     };
-    restore(&mut rt).unwrap();
-    rt.state = rt.store.load(&rt.state.run_id).unwrap();
-    let restored = rt.jobs().unwrap().remove(0);
-    assert_eq!(restored.task, job.task);
-    assert_eq!(restored.execution.session_id, first.session_id);
-    rt.finish(&restored.execution, Ok((String::new(), "restored".into())))
-        .unwrap();
+    let before = fs::read(&file).unwrap();
+    assert!(restore(&mut rt).is_err());
+    assert_eq!(fs::read(&file).unwrap(), before);
 
-    // A subsequent revision starts an independent chain, even if its
-    // opening has the same timestamp and body as this saved version.
+    // A fresh session with identical input cannot authorize the retired writer.
     let mut fresh = job.clone();
     fresh.execution.id = Uuid::new_v4().to_string();
     fresh.execution.session_id = Uuid::new_v4().to_string();
@@ -798,7 +775,6 @@ fn a_text_only_edit_scans_only_the_retained_prefix() {
             &first.execution.id,
             "again",
             "edited later",
-            None,
             None,
             Some(later),
         )

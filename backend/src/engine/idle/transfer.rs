@@ -331,8 +331,7 @@ impl SavedLaunch {
         let commands = &self.host().commands;
         let expected = commands.attempt.as_ref().map_or(self.writer().checkout.key.repository.as_path(), |a| a.cwd.as_path());
         crate::path_identity::same_path(expected, cwd)
-            && commands.opening().is_ok_and(|turn| turn.is_some_and(|turn|
-                turn.goal == text && turn.images.as_deref() == images))
+            && commands.opening().is_ok_and(|turn| turn.is_some_and(|turn| turn.matches_input(text, images)))
     }
 
     pub(in crate::engine) fn promote(
@@ -426,7 +425,7 @@ fn check_input(
     let turn = commands.opening()?.ok_or("Another Pi command is running")?;
     let (instance, request_id) = opening.ok_or("A prepared Pi input is waiting for admission")?;
     if instance != commands.instance { return Err(EXPIRED.into()); }
-    if turn.ticket != request_id || turn.goal != text || turn.images.as_deref() != images {
+    if turn.ticket != request_id || !turn.matches_input(text, images) {
         return Err("The resident Pi session has a different pending input".into());
     }
     if commands.admitted() { return Err("Pi command input was already admitted".into()); }

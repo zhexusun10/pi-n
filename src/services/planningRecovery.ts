@@ -4,7 +4,6 @@ import type { PlannerQueries } from "./runQueries";
 import type { PlannerQueue } from "./composerDrafts";
 import type { PlannerStreamState } from "./plannerStream";
 import { workspaceKey } from "./workspaceConversations";
-import { deduceRouteType } from "./executionRoute";
 import { runCapabilities, runPermissions } from "../lib/runCapabilities";
 
 /** The same projection supplies the visible action and the attempt it
@@ -36,6 +35,16 @@ export function hasCurrentPlanningRun(snapshot: Snapshot, repository: string) {
   return workspaceKey(snapshot.config.repository) === workspaceKey(repository);
 }
 
+// Only the selected Run can identify a live attempt. A directory timestamp
+// is neither a revision number nor evidence that the Planner is still running.
+function currentRunningPlanner(snapshot: Snapshot) {
+  const planning = snapshot.planning;
+  if (snapshot.planType !== "graph" || !runCapabilities(snapshot) || !snapshot.activityFacts?.plannerRunning ||
+      planning?.status !== "running" || planning.planningId !== snapshot.planningId ||
+      (planning.runId !== undefined && planning.runId !== snapshot.runId)) return;
+  return planning;
+}
+
 /** Directory summaries are discovery hints, not Run snapshots. A linked turn
  * must still be current and running in its own repository's durable snapshot. */
 export function runningPlanningFromSnapshot(
@@ -43,16 +52,12 @@ export function runningPlanningFromSnapshot(
   snapshot: Snapshot,
   repository: string,
 ): PlanningSummary | null {
-  if (!runCapabilities(snapshot) || summary.status !== "running" || !summary.runId || snapshot.runId !== summary.runId ||
-    !snapshot.config?.repository || workspaceKey(snapshot.config.repository) !== workspaceKey(repository) ||
-    workspaceKey(summary.repository || "") !== workspaceKey(repository)) return null;
-  const planning = snapshot.planning;
-  if (!planning || planning.planningId !== summary.planningId || snapshot.planningId !== summary.planningId ||
-      (planning.runId !== undefined && planning.runId !== snapshot.runId) ||
-      planning.status !== "running" || !snapshot.activityFacts?.plannerRunning) return null;
-  const route = deduceRouteType(snapshot);
-  return { ...summary, ...planning, runId: snapshot.runId,
-    planType: route === "undecided" ? planning?.planType ?? summary.planType : route };
+  const planning = currentRunningPlanner(snapshot);
+  if (!planning || planning.planningId !== summary.planningId || summary.status !== "running" ||
+      snapshot.runId !== summary.runId || !snapshot.config?.repository ||
+      workspaceKey(snapshot.config.repository) !== workspaceKey(repository) ||
+      workspaceKey(summary.repository || "") !== workspaceKey(repository)) return null;
+  return { ...planning, runId: snapshot.runId, planType: snapshot.planType };
 }
 
 /** Resolve the viewed queue, never the most recent historical log. A local
@@ -99,32 +104,18 @@ export function planningRecoveryDelay(planningId: string | undefined, idleAttemp
   return planningId ? 1500 : idleAttempts === 0 ? 15000 : 30000;
 }
 
-/** The snapshot's persisted running Planner is only a display recovery while no
- * live turn owns the browser stream. A new turn (or a final status) must retire
- * it; otherwise its ID keeps the whole conversation marked as running.
- *
- * `undefined` means "keep the current recovery": a durable `list_plannings`
- * poll can discover a running turn whose run snapshot has no planning summary
- * yet, and erasing that discovery would stop its transcript from mounting. */
+/** Recovery displays the current snapshot, never a second cached summary.
+ * An in-flight request may keep its existing attachment but not create one. */
 export function recoveredPlanningForDisplay(
-  planning: PlanningSummary | null | undefined,
-  recovered: PlanningSummary | null,
+  snapshot: Snapshot,
+  attached: PlannerQueue | null,
   live: boolean,
   busy: boolean,
-): PlanningSummary | null | undefined {
-  if (!planning) return live ? null : undefined;
-  const same = recovered?.planningId === planning.planningId;
-  // A run switch can briefly pair a poll-discovered newer turn with the
-  // previous run's terminal summary. Do not let the older snapshot erase it.
-  if (recovered && !same && (planning.createdAt ?? 0) <= (recovered.createdAt ?? 0)) return undefined;
-  if (planning.status !== "running") return null;
-  // A live stream owns the turn; retire the display-only recovery instead of
-  // letting its ID keep the conversation marked as running.
+): PlanningSummary | null {
   if (live) return null;
-  // A request is already in flight: keep an existing recovery instead of
-  // clearing (unmount flash) or adopting a new one mid-request.
-  if (busy) return same ? planning : undefined;
-  return planning;
+  const current = currentRunningPlanner(snapshot);
+  if (!current || (busy && (attached?.runId !== snapshot.runId || attached.planningId !== current.planningId))) return null;
+  return current;
 }
 
 type Scope = { repository?: string; generation: number };

@@ -87,7 +87,8 @@ export function decisionError(view: unknown): string | undefined {
     const tail = events[events.length - 1];
     if (!Object.hasOwn(events, events.length - 1) || !eventOfRun(tail, runId) || tail.sequence > eventCursor) return invalid;
   }
-  if (approvalSequence !== undefined && (view.approved || view.phase !== "awaiting_approval" ||
+  // A draft is addressed by the backend's proposal sequence, not a display phase.
+  if (approvalSequence !== undefined && (view.approved ||
       !validSequence(approvalSequence) || approvalSequence > eventCursor ||
       visibleEventIndex(events, approvalSequence, runId) < 0)) return invalid;
   for (const key in c) if (!capabilityKeys.has(key)) return invalid;

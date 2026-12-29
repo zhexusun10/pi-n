@@ -762,7 +762,7 @@ mod tests {
         let edit = Event {
             sequence: 2, timestamp: 1, kind: EventKind::PlannerConversationEdited {
                 first_turn: true, old_instruction: "same".into(), instruction: "new".into(),
-                literal_slash: false, selected_version: None, from_message_timestamp: None,
+                literal_slash: false, from_message_timestamp: None,
                 from_occurrence: None, planner_cut: PlannerCut {
                     removed_planning_ids: BTreeSet::from(["plan".into()]), ..Default::default()
                 }.for_attempt("replacement"),
@@ -794,7 +794,7 @@ mod tests {
         let edit = Event {
             sequence: 2, timestamp: 1, kind: EventKind::PlannerConversationEdited {
                 first_turn: false, old_instruction: "same".into(), instruction: "new".into(),
-                literal_slash: false, selected_version: None, from_message_timestamp: None,
+                literal_slash: false, from_message_timestamp: None,
                 from_occurrence: None, planner_cut: PlannerCut::default().for_attempt("reserved"),
             },
         };
@@ -838,6 +838,18 @@ mod tests {
                 assert!(serde_json::from_value::<EventKind>(event).is_err());
             }
         }
+    }
+
+    #[test]
+    fn edit_history_rejects_unsupported_selectors() {
+        let mut edit = serde_json::json!({
+            "type":"conversation_edited", "target":"task", "nodes":["task"],
+            "instruction":"replacement", "old_instruction":"original", "first_turn":true,
+            "from_execution_id":"attempt", "from_event_sequence":1, "retained_steer_sequences":[]
+        });
+        assert!(serde_json::from_value::<EventKind>(edit.clone()).is_ok());
+        edit["selected_version"] = 0.into();
+        assert!(serde_json::from_value::<EventKind>(edit).is_err());
     }
 
     #[test]

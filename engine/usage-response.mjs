@@ -1,6 +1,9 @@
 // Neither provider's raw error body belongs in the adapter response.
 export async function usageResponse(response, provider, snapshot) {
-  if (response.ok) return snapshot(await response.json());
+  if (response.ok) {
+    const data = await response.json();
+    return { ...snapshot(data), email: data.email };
+  }
   await response.body?.cancel();
   // Retry-After also applies to temporary outages (notably HTTP 503).
   // Let the shared host cache enforce the same deadline for every window.

@@ -56,7 +56,7 @@ export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, isInit
       if (summary.runId && summary.runId !== state.runId) setSelected("");
     },
   });
-  const plannerRunning = state.planType !== "serial" && (isPlanning || backendPlanning || !!recoveredPlanning || state.planning?.status === "running");
+  const plannerRunning = state.planType !== "serial" && (isPlanning || backendPlanning);
   // Preserve output even before the lazy workbench mounts. Only identity
   // changes affect navigation, polling and commands in the application shell.
   const stream = useFrameBatchedStore(initialPlannerStream);

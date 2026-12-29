@@ -40,12 +40,8 @@
   padding: 0 11px;
 }
 
-.provider-usage-plan,
-.provider-usage-actions button {
-  padding: 11px 0;
-}
-
 .provider-usage-plan {
+  padding: 11px 0;
   color: var(--text-secondary);
   border-bottom: var(--border-width) solid var(--border-default);
 }
@@ -74,13 +70,22 @@
 .provider-usage-actions {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   column-gap: 8px;
+  padding: 5px 0;
   border-top: var(--border-width) solid var(--border-default);
 }
 
-.provider-usage-actions button:only-child {
-  width: 100%;
-  text-align: left;
+.provider-usage-actions button,
+.provider-usage-email {
+  padding: 6px 0;
+}
+
+.provider-usage-email {
+  margin-right: auto;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
 .provider-usage-actions button:hover {

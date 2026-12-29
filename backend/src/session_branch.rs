@@ -931,7 +931,6 @@ pub struct UserBranch {
     pub(crate) selected_occurrence: usize,
     pub(crate) planner_user: Option<PlannerUser>,
     pub(crate) retained_requests: HashSet<String>,
-    pub(crate) active: bool,
     /// Nearest editable user ancestor, excluding an inherited Direct prefix.
     pub(crate) previous_user: Option<PlannerUser>,
     parent: Option<String>,
@@ -994,7 +993,6 @@ fn retain_tip(tree: EditTree, run: &str, first_turn: bool) -> Result<UserBranch,
         selected_occurrence: 0,
         planner_user: None,
         retained_requests: HashSet::new(),
-        active: true,
         previous_user: None,
         parent: leaf,
         first_user_turn: first_turn,
@@ -1056,8 +1054,8 @@ fn prepare_user_branch(
     )?;
     let entries = &tree.index.topology.entries;
     let users = &mut tree.users;
-    // /tree can select a node from an abandoned branch, so search the whole
-    // durable tree instead of following only the current leaf's parent chain.
+    // Count matching rows in the durable tree for edit evidence, but only
+    // the current leaf's ancestors are eligible for a new edit.
     // An inherited prefix was not delivered in this session. Conversely,
     // after a cross-session cut the abandoned suffix can *still be active*
     // in the sealed delivery. Align ordinals only inside the retained range.
@@ -1166,8 +1164,8 @@ fn prepare_user_branch(
     };
     let selected = &entries[candidate];
     let parent = selected.parent;
-    if planner && !selected.active && parent.is_some_and(|index| !entries[index].active) {
-        return Err("This saved Planner version no longer has an active parent".into());
+    if !selected.active {
+        return Err("The selected user turn is no longer active".into());
     }
     // One execution can contain the opening prompt and many consumed steers.
     // A native opening also owns the original task, even without a user row.
@@ -1194,7 +1192,6 @@ fn prepare_user_branch(
         selected_occurrence: matches.iter().position(|&index| index == candidate).unwrap_or(0),
         planner_user: user.planner,
         retained_requests,
-        active: selected.active,
         previous_user,
         parent: parent.map(|index| entries[index].id.to_string()),
         first_user_turn: selected.opens_conversation(),
@@ -1228,11 +1225,10 @@ impl UserBranch {
             ancestor.recheck_ancestor()?;
         }
         let tree = self.writer.recheck_writer(self.writer_index)?;
-        if self.active && self.selected_index.is_some() {
+        if self.selected_index.is_some() {
             tree.require_active(&self.selected_id)?;
         } else if tree.pin.history != self.writer.history {
-            // Neither a saved version nor an undelivered input can reselect
-            // a different tip, even after append-only progress.
+            // An undelivered input must keep the exact original tip.
             return Err("Pi session changed while selecting the edit boundary".into());
         }
         let marker = json!({
@@ -1538,6 +1534,7 @@ mod tests {
         )
         .unwrap();
         assert!(!branch.first_user_turn);
+        branch.rollback().unwrap();
         let stripped = branch_before_user(temp.path(), &id, temp.path(), "inspect", 0, 10).unwrap();
         assert!(!stripped.first_user_turn);
         assert_eq!(stripped.path, path);
@@ -2020,7 +2017,7 @@ mod tests {
     }
 
     #[test]
-    fn editing_a_turn_from_an_abandoned_tree_branch_keeps_the_old_path() {
+    fn editing_an_abandoned_turn_is_rejected_without_touching_the_tree() {
         let dir = tempfile::tempdir().unwrap();
         let id = Uuid::new_v4().to_string();
         let path = dir.path().join(format!("test_{id}.jsonl"));
@@ -2040,13 +2037,11 @@ mod tests {
                 .collect::<String>(),
         )
         .unwrap();
-        let branch = branch_before_user(dir.path(), &id, dir.path(), "edit me", 90, 150).unwrap();
-        let marker: Value =
-            serde_json::from_str(fs::read_to_string(&path).unwrap().lines().last().unwrap())
-                .unwrap();
-        assert_eq!(marker["parentId"], "root");
-        branch.rollback().unwrap();
+        let before = fs::read(&path).unwrap();
+        assert!(branch_before_user(dir.path(), &id, dir.path(), "edit me", 90, 150).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
     }
+
     #[test]
     fn editing_a_turn_branches_without_deleting_the_abandoned_path() {
         let dir = tempfile::tempdir().unwrap();

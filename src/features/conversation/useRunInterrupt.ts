@@ -1,6 +1,6 @@
 import { latestMergerFor } from "../../lib/graphNodeIdentity";
 import { useCallback } from "react";
-import { canDispatchFrom, captureDecision, currentObservation } from "../../lib/runCapabilities";
+import { captureDecision, currentObservation, sameVisit } from "../../lib/runCapabilities";
 import { directStopTarget, openingStop } from "../../services/runControls";
 import type { RunForeground } from "../../hooks/useRunForeground";
 import type { Snapshot } from "../../types";
@@ -62,7 +62,9 @@ export function useRunInterrupt(state: Snapshot, workbench: Pick<ConversationWor
         stoppedSnapshot = await conversation.control(stop.action, stop.fields);
       } else {
         const view = snapshots.getView();
-        if (!canDispatchFrom(observed, view, foregroundGeneration.current) || !currentObservation(view, snapshots.latest(runId))) return;
+        // Each Stop names a dispatch, writer or Planner attempt. An unrelated
+        // commit does not change that address or authorize a replacement.
+        if (!sameVisit(observed, view, foregroundGeneration.current) || !currentObservation(view, snapshots.latest(runId))) return;
         if (targetNode) {
           if (!executionId) return;
           const writer = kind === "merger"

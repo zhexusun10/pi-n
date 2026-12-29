@@ -22,10 +22,9 @@ export function mergerEditTarget(state: Snapshot, edit: MessageEdit, node: strin
   if (!writer) throw unavailable();
   const current = executionDestination(state, "merger", writer.node, writer);
   if (current?.kind !== "continue" && current?.kind !== "steer") throw new Error(t("merger 已结束，只能查看执行记录"));
-  // Only a version switch resolves the writer synchronously. Both the
-  // editor opening and Save must refer to the same live writer and mode.
-  const clicked = edit.kind === "version" ? current : edit.session?.destination;
-  const saved = edit.kind === "version" ? current : edit.cursor?.destination;
+  // Both the editor opening and Save must refer to the same writer and mode.
+  const clicked = edit.session?.destination;
+  const saved = edit.cursor?.destination;
   if ([clicked, saved].some(destination => !destination || destination.kind !== current.kind ||
       destination.target.executionId !== writer.id || destination.target.node !== writer.node ||
       (destination.kind === "steer" && destination.role !== "merger"))) {
@@ -34,34 +33,28 @@ export function mergerEditTarget(state: Snapshot, edit: MessageEdit, node: strin
   return current;
 }
 
-/** An execution or version selection never follows equal text to another writer. */
-export function nodeEditTarget(state: Snapshot, node: string, message: ChatMessage, original: string,
-  opening: boolean, versionIndex?: number) {
-  if (opening && versionIndex === undefined) {
+/** An edit never follows equal text to another writer. */
+export function nodeEditTarget(state: Snapshot, node: string, message: ChatMessage, opening: boolean) {
+  if (opening) {
     const first = nodeConversationExecutions(state, node)[0];
     if (!first || !["completed", "failed", "paused"].includes(first.status)) {
       throw new Error(t("请等待当前执行结束后再修改初始消息。"));
     }
     return { node, executionId: first.id, oldText: state.originalGoal };
   }
-  if (versionIndex === undefined && message.pendingSequence !== undefined) {
+  const original = message.text.trim();
+  if (message.pendingSequence !== undefined) {
     return { node, pendingSequence: message.pendingSequence, oldText: original };
   }
   const superseded = (id: string) => state.supersededExecutionIds?.includes(id);
-  let id: string | undefined;
-  if (versionIndex !== undefined) {
-    id = message.versions?.[versionIndex]?.executionId;
-  } else {
-    const sequence = message.id.startsWith("event-") ? Number(message.id.slice(6)) : NaN;
-    const event = Number.isInteger(sequence) ? state.events.find(item => item.sequence === sequence) : undefined;
-    id = event ? executionIdForMessage(state, event) ?? message.executionId : message.executionId;
-    if (id && superseded(id) && !nodeConversationExecutions(state, node)
-        .some(item => item.id === id && item.historyEndOffset !== undefined)) throw unavailable();
-  }
+  const sequence = message.id.startsWith("event-") ? Number(message.id.slice(6)) : NaN;
+  const event = Number.isInteger(sequence) ? state.events.find(item => item.sequence === sequence) : undefined;
+  const id = event ? executionIdForMessage(state, event) ?? message.executionId : message.executionId;
+  if (id && superseded(id) && !nodeConversationExecutions(state, node)
+      .some(item => item.id === id && item.historyEndOffset !== undefined)) throw unavailable();
   const execution = state.executions.find(item => item.id === id);
   if (!execution || execution.node !== node || !["completed", "failed", "paused", "running"].includes(execution.status)) {
     throw unavailable();
   }
-  return { node, executionId: execution.id, oldText: original,
-    ...(versionIndex === undefined ? { userTurnOffset: message.userTurnOffset } : { versionIndex }) };
+  return { node, executionId: execution.id, oldText: original, userTurnOffset: message.userTurnOffset };
 }

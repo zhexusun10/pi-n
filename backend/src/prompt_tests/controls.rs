@@ -942,7 +942,7 @@ fn edit_planner_api_cuts_repeated_extension_users_at_their_own_raw_frame() {
     let (_, pending) = submit("queued earlier but never delivered");
     let (request, delivered) = submit("overtakes the queue");
     let user = json!({"role":"user","content":"Repeat","timestamp":10});
-    let later = json!({"role":"user","content":"saved version","timestamp":11});
+    let later = json!({"role":"user","content":"later user","timestamp":11});
     let steer = json!({"role":"user","content":"Repeat","timestamp":10,"piNPlannerSteerId":request});
     let reply = json!({"role":"assistant","content":[{"type":"text","text":"保留 🚀"}]});
     let session = root.join("planner-sessions").join(&run);
@@ -1055,22 +1055,20 @@ fn edit_planner_api_cuts_repeated_extension_users_at_their_own_raw_frame() {
         assert!(bytes.starts_with(&original));
         serde_json::from_str::<serde_json::Value>(bytes.lines().last().unwrap()).unwrap()
     };
-    // Existing clients only send the Pi timestamp. A distinct extension
+    // A timestamp can identify a distinct extension
     // turn is still inline rather than a second opening of this attempt.
     let old = dispatch(&service, "edit_planner", json!({
-        "runId":run, "branchSequence":branch_sequence(&service), "oldText":"saved version", "instruction":"earlier edit", "messageTimestamp":11,
+        "runId":run, "branchSequence":branch_sequence(&service), "oldText":"later user", "instruction":"earlier edit", "messageTimestamp":11,
     })).unwrap();
     let old = old["events"].as_array().unwrap().last().unwrap();
     assert_eq!(marker()["parentId"], "again");
     assert_eq!(old["planner_cut"]["prefix"], json!({"planning_id":plan,"end_offset":before_later.len()}));
     assert_eq!(old["planner_cut"]["removed_input_sequences"], json!([pending]));
-    let version = dispatch(&service, "edit_planner", json!({
-        "runId":run,"branchSequence":branch_sequence(&service), "oldText":"saved version","instruction":"saved version","versionIndex":0,
-    })).unwrap();
-    let version = version["events"].as_array().unwrap().last().unwrap();
-    assert_eq!(version["planner_cut"]["removed_input_sequences"], json!([old["sequence"]]));
-    assert_eq!(version["planner_cut"]["removed_planning_ids"], json!([]));
-    assert_eq!(marker()["parentId"], "again");
+    let before = fs::read(&path).unwrap();
+    assert!(dispatch(&service, "edit_planner", json!({
+        "runId":run, "branchSequence":branch_sequence(&service), "oldText":"later user","instruction":"discarded",
+    })).is_err());
+    assert_eq!(fs::read(&path).unwrap(), before);
     let result = dispatch(&service, "edit_planner", projected_edit("cards", 2)).unwrap();
     let event = result["events"].as_array().unwrap().last().unwrap();
     assert_eq!(marker()["parentId"], "b");
@@ -1079,7 +1077,7 @@ fn edit_planner_api_cuts_repeated_extension_users_at_their_own_raw_frame() {
     let cut = &event["planner_cut"];
     assert_eq!(cut["prefix"], json!({"planning_id":plan,"end_offset":prefix.len()}));
     assert_eq!(cut["removed_planning_ids"], json!([]));
-    assert_eq!(cut["removed_input_sequences"], json!([version["sequence"]]));
+    assert_eq!(cut["removed_input_sequences"], json!([old["sequence"]]));
     reject(edit(prefix.len())); // The original bytes are still present, but no longer selectable.
     let result = dispatch(&service, "edit_planner", projected_edit("summary", 1)).unwrap();
     let cut = &result["events"].as_array().unwrap().last().unwrap()["planner_cut"];
@@ -1372,24 +1370,20 @@ fn edit_failed_planning(has_session: bool) {
     let edited = result["events"].as_array().unwrap().last().unwrap();
     assert_eq!(edited["type"], "planner_conversation_edited");
     assert_eq!(edited["planner_cut"]["removed_planning_ids"], serde_json::json!([id]));
-    // The same version index is a valid selector on the new branch, but
-    // cannot authorize an edit captured before the branch changed.
+    // An edit captured before the branch changed must not replace it.
     let marker = fs::read(&path).ok();
     let error = dispatch(&service, "edit_planner", serde_json::json!({
         "runId":run_id, "branchSequence":before_edit, "oldText":"original",
-        "instruction":"original", "versionIndex":0,
+        "instruction":"discarded",
     })).unwrap_err();
     assert_eq!(error.code, ErrorCode::Conflict);
     assert_eq!(fs::read(&path).ok(), marker);
     assert_eq!(branch_sequence(&service), edited["sequence"].as_i64().unwrap());
-    // Choosing a saved version is the explicit exception to active-only
-    // selection. Retire the unsent replacement without reopening its suffix.
-    let result = dispatch(&service, "edit_planner", serde_json::json!({
-        "runId":run_id, "branchSequence":branch_sequence(&service), "oldText":"original", "instruction":"original", "versionIndex":0,
-    })).unwrap();
-    let selected = result["events"].as_array().unwrap().last().unwrap();
-    assert_eq!(selected["selected_version"], 0);
-    assert_eq!(selected["planner_cut"]["removed_input_sequences"], serde_json::json!([edited["sequence"]]));
+    assert!(dispatch(&service, "edit_planner", serde_json::json!({
+        "runId":run_id, "branchSequence":branch_sequence(&service), "oldText":"original", "instruction":"discarded",
+    })).is_err());
+    assert_eq!(fs::read(&path).ok(), marker);
+    assert_eq!(branch_sequence(&service), edited["sequence"].as_i64().unwrap());
 }
 
 #[cfg(feature = "fixture")]

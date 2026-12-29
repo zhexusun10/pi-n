@@ -18,13 +18,17 @@ export function useRunReceipts(
   const publish = createRunPublication({
     snapshots, repository: config.repository, recordRunToWorkspace: index.recordRunToWorkspace,
   }, foregroundGeneration, hasPreview, runNavigation);
-  // The two callbacks travel together with the originating submission.
-  // A newer poll may satisfy current() for display, but does not give an
-  // old acknowledgement a second opportunity to start work.
+  // One resume per submission. Polling may show the accepted turn
+  // before its reply; the cache winner is not the owner of the gesture.
   const resumable = new WeakMap<Snapshot, AbortSignal>();
   const publishRunReceipt: typeof publish = (snapshot, owner, options) => {
     const receipt = publish(snapshot, owner, options);
-    if (!options?.mode && receipt.published && receipt.current() && snapshot.paused) resumable.set(snapshot, snapshots.connection);
+    if (!options?.mode && snapshot.paused) {
+      const current = receipt.current();
+      if (current && (receipt.published || currentObservation(snapshot, current))) {
+        resumable.set(snapshot, snapshots.connection);
+      }
+    }
     return receipt;
   };
   type Retry = { decision: NonNullable<ReturnType<typeof captureDecision>>; connection: AbortSignal; error: string };

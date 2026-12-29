@@ -164,7 +164,7 @@ fn pending_feedback_blocks_review_consumers_but_not_independent_work() {
     runtime
         .finish(
             &review.execution,
-            Ok((runtime.state.mode.compile_view().base.clone(), "<FEEDBACK>".into())),
+            Ok((runtime.state.mode.compile_view().base.clone(), "Fix the result\n<FEEDBACK>".into())),
         )
         .unwrap();
     assert!(runtime.feedback_source_busy("review"));
@@ -293,7 +293,7 @@ fn resolved_feedback_allows_ready_descendants_while_sibling_runs() {
 
 #[test]
 fn queued_feedback_keeps_scope_blocked_until_related_workers_drain() {
-    for verdict in ["<ACCEPT>", "<FEEDBACK>"] {
+    for verdict in ["<ACCEPT>", "Fix the result\n<FEEDBACK>"] {
         let graph = Graph {
             nodes: [
                 "owner",

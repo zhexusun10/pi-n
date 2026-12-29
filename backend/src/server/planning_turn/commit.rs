@@ -38,19 +38,19 @@ pub(super) fn commit(
         summary.roles.insert("planner".into(), m);
     }
 
+    let service = lifecycle.service.clone();
     let change = if turn.input.kind.initial() {
         PendingGraph::Initial(graph)
     } else {
         let plan = RevisionPlan::prepare_from(
             graph, &lifecycle.owner, &turn.input.request.config, turn.input.original_graph.as_ref(),
         )?;
-        let service = lifecycle.service.clone();
         drain_revision(lifecycle, &plan, service.runtime.lock()?)?;
         PendingGraph::Revision(plan)
     };
     let (snapshot, prune, repository) = {
         let _source = turn.input.source.lock()?;
-        let mut runtime = lifecycle.service.runtime.lock()?;
+        let mut runtime = service.runtime.lock()?;
         check_owner(&runtime, lifecycle)?;
         if turn.input.kind == TurnKind::Review
             && !runtime.state.planner_projection().allows_commit(&summary)
@@ -59,7 +59,7 @@ pub(super) fn commit(
                 "Delivery changed while the Planner was reviewing it.",
             ));
         }
-        apply(&mut runtime, &turn.input, change, &summary)?;
+        apply(lifecycle, &mut runtime, &turn.input, change, &mut summary)?;
         let repository = if runtime.state.phase == RunPhase::Completed
             && !lifecycle.service.driving.load(Ordering::SeqCst)
         {
@@ -134,10 +134,11 @@ fn drain_revision(
 }
 
 fn apply(
+    lifecycle: &mut Lifecycle,
     runtime: &mut Runtime,
     input: &Admitted,
     change: PendingGraph,
-    summary: &PlanningSummary,
+    summary: &mut PlanningSummary,
 ) -> ApiResult<()> {
     let request = &input.request;
     // A settings save during Pi execution must decide this draft's approval.
@@ -152,10 +153,14 @@ fn apply(
             let policy = if input.kind == TurnKind::Review {
                 RevisionPolicy::Review { auto_approve }
             } else {
+                if !runtime.state.approved() {
+                    summary.draft_auto_approve = Some(auto_approve);
+                }
                 RevisionPolicy::Edit
             };
             plan.commit(runtime, summary.clone(), policy)?;
         }
     }
-    lifecycle::approve_committed(runtime, auto_approve)
+    lifecycle.approve_committed(runtime, auto_approve);
+    Ok(())
 }

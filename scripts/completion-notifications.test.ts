@@ -251,14 +251,16 @@ test('only the bound outcome distinguishes completed turns, manual approval, aut
   const automatic = makeSnapshot({ ...draft, config: { ...draft.config!, autoApprove: true },
     turnOutcome: { status: 'awaiting_approval', sequence: 2 } });
   assert.equal(runCompletionEvidence(automatic), undefined);
-  assert.equal(runCompletionEvidence({ ...automatic, turnOutcome: draft.turnOutcome }), undefined, 'forged automatic approval');
+  // The bound notice, not a possibly earlier Auto Approve preference, owns the decision.
+  assert.equal(runCompletionEvidence({ ...automatic, turnOutcome: draft.turnOutcome })?.key, 'event:2');
   const review = (autoApprove: boolean, approval_required?: boolean): WireSnapshot => ({
     ...draft, config: { ...draft.config!, autoApprove },
     events: [{ type: 'planner_review_finished', sequence: 2, timestamp: 1, planning, approval_required }],
   });
   assert.equal(runCompletionEvidence(review(true, true))?.key, 'event:2', 'review committed a manual gate');
-  assert.equal(runCompletionEvidence(review(false, false)), undefined, 'review did not require approval');
-  assert.equal(runCompletionEvidence(review(false)), undefined, 'review lacks gate evidence');
+  assert.equal(runCompletionEvidence(review(false, false))?.key, 'event:2');
+  assert.equal(runCompletionEvidence(review(false))?.key, 'event:2');
+  assert.equal(runCompletionEvidence({ ...review(false, true), turnOutcome: automatic.turnOutcome }), undefined);
   const opening = validateSnapshot(directSnapshot('run-1'));
   assert.equal(runCompletionEvidence(opening), undefined);
   assert.throws(() => validateSnapshot({ ...draft, planType: 'serial', turnOutcome: { status: 'pending' } }));
@@ -432,7 +434,9 @@ test('Compile keeps one delivery notification across live, failed and successful
     ...runFixture('run-1', 3, { live: true, active: true, activity: ['plannerRunning'], turnOutcome }),
     events: [...delivered.events, { type: 'planner_review_started', planning, sequence: 3, timestamp: 12 }],
   });
-  assert.throws(() => validateSnapshot({ ...live, events: delivered.events }), /Invalid turn outcome/);
+  // An activity update need not include a visible review-start row.
+  const compact = validateSnapshot({ ...live, events: delivered.events });
+  assert.equal(runCompletionEvidence(compact)?.key, 'event:2');
   for (const status of ['failed', 'success']) {
     const end = { ...planning, status };
     const done = makeSnapshot({ ...delivered, planning: end, planningId: end.planningId,

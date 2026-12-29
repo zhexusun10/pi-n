@@ -100,6 +100,7 @@ pub(in crate::server) struct Lifecycle {
     changes: Arc<crate::runtime::RunChanges>,
     pub(super) review: Option<ReviewTarget>,
     pause_sequence: Option<i64>,
+    approval_attempted: bool,
     released: bool,
 }
 
@@ -178,6 +179,17 @@ impl Lifecycle {
         turn.and_then(|turn| turn.stop)
     }
 
+    /// The Planner already committed its successful terminal event. A failed
+    /// approval leaves a reviewable draft, not a second, failed Planner turn.
+    pub(super) fn approve_committed(&mut self, runtime: &mut Runtime, auto_approve: bool) {
+        if auto_approve && runtime.state.awaiting_approval() {
+            self.approval_attempted = true;
+            if let Err(error) = runtime.approve() {
+                eprintln!("Cannot auto-approve committed Planner draft: {error}");
+            }
+        }
+    }
+
     pub fn finish(mut self, mut result: TurnResult) -> TurnResult {
         let service = self.service.clone();
         let (stop, scheduled) = {
@@ -226,7 +238,7 @@ impl Lifecycle {
         };
         // A settings save during post-commit cleanup deferred to the Planner.
         // Recheck the exact draft only after releasing the planning slot.
-        if stop.is_none() && !scheduled {
+        if stop.is_none() && !scheduled && !self.approval_attempted {
             if let Ok(snapshot) = &mut result {
                 match reconcile_approval(&service, snapshot) {
                     Ok(Some(approved)) => *snapshot = approved,
@@ -244,16 +256,6 @@ impl Drop for Lifecycle {
         // Covers panic unwinding as well as admission and preparation errors.
         self.release();
     }
-}
-
-pub(super) fn approve_committed(
-    runtime: &mut Runtime,
-    auto_approve: bool,
-) -> ApiResult<()> {
-    if auto_approve && !runtime.state.approved() && !runtime.state.mode.compile_view().graph.nodes.is_empty() {
-        runtime.approve()?;
-    }
-    Ok(())
 }
 
 /// Capture the draft identity before dropping Runtime to wait for the source lock.

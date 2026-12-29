@@ -10,11 +10,6 @@ import type { UsageSession } from "../../services/providerUsage";
 import type { RunIndicator } from "../../services/runIndicators";
 import "./ProviderUsageRings.css";
 
-const dashboards = {
-  anthropic: "https://claude.ai/settings/usage",
-  "openai-codex": "https://chatgpt.com/settings/usage?tab=overview",
-};
-
 type Props = { runIndicators: Record<string, RunIndicator> };
 type RingProps = Props & { accountSwitch?: ReturnType<typeof useCodexAccountSwitch> };
 
@@ -121,7 +116,6 @@ function UsageIndicator({ session, runIndicators, accountSwitch }: RingProps & {
   const label = claude ? t("Claude 剩余额度") : t("Codex 剩余额度");
   const triggerRef = useRef<HTMLSpanElement>(null);
   const actionsRef = useRef<HTMLDivElement>(null);
-  const manageUsage = () => { void openExternalUrl(dashboards[provider]); };
   const signInUrl = accountSwitch?.url;
   const [anchor, setAnchor] = useState<ReturnType<typeof flyoutPosition> | null>(null);
   const showDetails = (trigger: HTMLElement) => {
@@ -174,9 +168,11 @@ function UsageIndicator({ session, runIndicators, accountSwitch }: RingProps & {
           if (!anchor && event.currentTarget.matches(":focus-visible")) showDetails(event.currentTarget);
         }}
         onKeyDown={event => {
-          if (event.key === "Tab" && !event.shiftKey && actionsRef.current) {
+          if (event.key !== "Tab" || event.shiftKey) return;
+          const first = actionsRef.current?.querySelector("button");
+          if (first) {
             event.preventDefault();
-            actionsRef.current.querySelector("button")?.focus();
+            first.focus();
           }
         }}>
         <UsageGlyph provider={provider} usage={data} />
@@ -205,21 +201,21 @@ function UsageIndicator({ session, runIndicators, accountSwitch }: RingProps & {
             {accountSwitch?.error && <div className="provider-usage-error" role="alert">
               {localizeError(accountSwitch.error)}
             </div>}
-            <div ref={actionsRef} className="provider-usage-actions" onKeyDown={event => {
+            {(data?.email || accountSwitch) && <div ref={actionsRef} className="provider-usage-actions" onKeyDown={event => {
               if (event.key !== "Tab" || !(event.target instanceof HTMLButtonElement)) return;
               const next = event.shiftKey ? event.target.previousElementSibling : event.target.nextElementSibling;
               // Resume the sidebar's tab order instead of the portal's at the end of body.
-              if (next || event.shiftKey) event.preventDefault();
-              (next instanceof HTMLElement ? next : triggerRef.current)?.focus();
+              if (next instanceof HTMLButtonElement || event.shiftKey) event.preventDefault();
+              (next instanceof HTMLButtonElement ? next : triggerRef.current)?.focus();
             }}>
-              <button type="button" onClick={manageUsage} tabIndex={-1}>{t("管理用量")}</button>
+              {data?.email && <span className="provider-usage-email">{data.email}</span>}
               {accountSwitch && <button type="button" onClick={accountSwitch.toggle} tabIndex={-1}>
                 {accountSwitch.switching ? t("取消登录") : t("切换账号")}
               </button>}
               {signInUrl && <button type="button" tabIndex={-1} onClick={() => void openExternalUrl(signInUrl)}>
                 {t("在浏览器中打开授权页面")}
               </button>}
-            </div>
+            </div>}
           </div>
         </div>,
         document.body,

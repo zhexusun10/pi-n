@@ -674,8 +674,6 @@ pub(crate) struct BranchEdit {
     pub branch_sequence: i64,
     pub old_text: String,
     pub instruction: String,
-    #[ts(optional)]
-    pub version_index: Option<usize>,
 }
 
 /// Dependency-free runtime literals for browser and private protocol decoders.

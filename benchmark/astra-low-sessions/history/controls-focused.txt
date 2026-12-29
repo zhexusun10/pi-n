@@ -1,0 +1,3 @@
+base: 4 passed, 346 deselected in 0.77s
+base-with-new-tests: 9 failed, 18 passed, 346 deselected in 5.64s
+merged: 27 passed, 346 deselected in 5.34s

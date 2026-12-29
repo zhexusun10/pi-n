@@ -1,0 +1,12 @@
+{
+  "default": true,
+  "env": true,
+  "cli": true,
+  "ini": true,
+  "toml": true,
+  "env_addopts": true,
+  "explicit": true,
+  "ini_explicit": true,
+  "env_explicit": true,
+  "plain": true
+}

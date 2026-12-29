@@ -1,0 +1,8 @@
+{
+  "status": 1,
+  "counts": "2 failed, 349 passed, 1 xfailed in 19.53s",
+  "failed": [
+    "FAILED testing/test_config.py::test_disable_plugin_autoload_flag[False]",
+    "FAILED testing/test_config.py::test_disable_plugin_autoload_flag[True]"
+  ]
+}

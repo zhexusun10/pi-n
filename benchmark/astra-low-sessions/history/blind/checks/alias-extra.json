@@ -1,0 +1,65 @@
+{
+  "base": {
+    "env": "plain"
+  },
+  "reference": {
+    "flag": "plain",
+    "env": "plain",
+    "padded": "plain",
+    "no_record": "plain"
+  },
+  "A": {
+    "flag": "rewritten",
+    "env": "rewritten",
+    "padded": "plain",
+    "no_record": "plain"
+  },
+  "B": {
+    "flag": "plain",
+    "env": "plain",
+    "padded": "plain",
+    "no_record": "plain"
+  },
+  "C": {
+    "flag": "plain",
+    "env": "plain",
+    "padded": "plain",
+    "no_record": "plain"
+  },
+  "D": {
+    "flag": "rewritten",
+    "env": "rewritten",
+    "padded": "rewritten",
+    "no_record": "plain"
+  },
+  "E": {
+    "flag": "rewritten",
+    "env": "rewritten",
+    "padded": "plain",
+    "no_record": "plain"
+  },
+  "F": {
+    "flag": "rewritten",
+    "env": "rewritten",
+    "padded": "plain",
+    "no_record": "plain"
+  },
+  "G": {
+    "flag": "plain",
+    "env": "plain",
+    "padded": "plain",
+    "no_record": "plain"
+  },
+  "H": {
+    "flag": "rewritten",
+    "env": "rewritten",
+    "padded": "plain",
+    "no_record": "plain"
+  },
+  "I": {
+    "flag": "rewritten",
+    "env": "rewritten",
+    "padded": "plain",
+    "no_record": "plain"
+  }
+}

@@ -1,0 +1,92 @@
+[
+  {
+    "id": "01",
+    "behavior": 18,
+    "design": 17,
+    "tests": 22,
+    "docs": 14,
+    "strength": "同一个安装插件场景分别走默认加载、显式入口点和环境模块，并保留 plain 与 rewrite 两种模式。",
+    "concern": "重写筛选直接比较原始参数，加载前却会去掉两端空白。传入 -p ' spam ' 时仍可加载入口点，但其实际模块 spamplugin 会漏掉重写。重写测试也只匹配一条输出，无法判断两个夹具是否都被重写。",
+    "evidence": "config/__init__.py 的 _mark_plugins_for_rewrite 用 requested 匹配 ep.name，原 consider_preparse 则执行 parg.strip()。test_installed_plugin_rewrite 用 spam 和 spamplugin 覆盖两个不同名字，最终仅执行 fnmatch_lines([expected])。"
+  },
+  {
+    "id": "02",
+    "behavior": 18,
+    "design": 18,
+    "tests": 23,
+    "docs": 15,
+    "strength": "单独借助插件管理器取出环境变量指定的插件，调用带实参的检查函数，输出里的实参值可以证明发生了重写。",
+    "concern": "显式入口点的重写依赖发行包文件列表。若入口点名与模块名不同且 dist.files 为 None，插件可被加载，实际模块却没有重写标记。此外指定普通模块时仍会先遍历一次发行包。",
+    "evidence": "_mark_plugins_for_rewrite 对 selected 中的入口点取 dist.files or []，原 import_plugin 只标记传入的 importspec。test_disable_plugin_autoload_with_pytest_plugins 从 explicit_plugin 调用 check(1) 并匹配 assert 1 == 42。"
+  },
+  {
+    "id": "03",
+    "behavior": 18,
+    "design": 17,
+    "tests": 23,
+    "docs": 15,
+    "strength": "针对环境模块直接断言注册结果和异常内容，避免把普通断言失败误判成改写生效。环境变量参考页还可直接跳到新选项示例。",
+    "concern": "入口点的预筛选没有采用加载时的名称规范化。带空格的 -p ' spam ' 可以载入 spamplugin，却无法通过入口点匹配标记该模块。另有正向 -p 时，即使仅指定普通模块也会另扫一次发行包。",
+    "evidence": "_mark_plugins_for_rewrite 从 known_args_namespace.plugins 原样构造 requested，原 consider_preparse 会先 strip。test_disable_autoload_with_pytest_plugins 显式开启 rewrite，验证插件非空及 pytest.raises 的具体内容。"
+  },
+  {
+    "id": "04",
+    "behavior": 18,
+    "design": 17,
+    "tests": 23,
+    "docs": 14,
+    "strength": "同一次启动既要求别名入口点和环境模块都能改写断言，又用指向不存在模块的第二入口点捕获误加载。项目配置用例把选项和 -p 一起写入 addopts。",
+    "concern": "没有单独检验仅传新开关且没有正向 -p 时是否跳过自动加载。实现中显式入口点的匹配还依赖文件列表，若 selected 指向 selected_plugin 且发行包缺少 files 记录，重写会漏掉真实模块。",
+    "evidence": "test_disable_plugin_autoload_flag 的两种 use_ini 都会选择 selected，检查两个 check() 的异常文本，另设 unwanted 指向 missing_plugin。_mark_plugins_for_rewrite 仅从 dist.files or [] 取得候选模块。"
+  },
+  {
+    "id": "05",
+    "behavior": 19,
+    "design": 17,
+    "tests": 20,
+    "docs": 13,
+    "strength": "对正向 -p 参数执行 strip，能让带外侧空白的入口点与实际加载时使用的名称一致，并沿用已有发行包重写逻辑。",
+    "concern": "PYTEST_PLUGINS 只选择内置 pytester 并检查注册，未验证环境指定的外部模块能重写断言。入口点别名缺少发行包文件清单时仍无法从别名推知模块。",
+    "evidence": "test_disable_plugin_autoload 增加 hasplugin('pytester')，test_installed_plugin_rewrite 仅区分默认和 -p spam。_mark_plugins_for_rewrite 使用 name.strip() 和 dist.files or []，但 no: 过滤发生在去空白之前。"
+  },
+  {
+    "id": "06",
+    "behavior": 15,
+    "design": 20,
+    "tests": 20,
+    "docs": 14,
+    "strength": "复用预解析后的命名空间，两个启动分支共用一个布尔判断，禁用时无需为断言重写再枚举发行包。",
+    "concern": "通过别名显式选择已安装插件时会漏掉实际模块的断言重写。例如原测试的 -p spam 加载 spamplugin，只标记 spam 对它无效。新测试只传模块本名。",
+    "evidence": "_mark_plugins_for_rewrite 在设置 rewrite_hook 后直接返回，原 import_plugin 在入口点加载前只标记 importspec。test_explicit_plugin_rewrite_without_autoload 的两个来源均指定 explicit_plugin，并核对重写后的错误行。"
+  },
+  {
+    "id": "07",
+    "behavior": 15,
+    "design": 20,
+    "tests": 21,
+    "docs": 15,
+    "strength": "隔离子进程验证插件夹具能注入并输出实际值，文档明确区分 -p 可接受的入口点和 PYTEST_PLUGINS 所需的模块名。",
+    "concern": "若 -p 指定的名称是入口点别名，禁用自动加载后只会标记别名，实际模块没有被改写。测试还在明确选择该发行包的情况下禁止读取其 files，限制了针对已选插件的修复方式。",
+    "evidence": "_mark_plugins_for_rewrite 禁用时直接返回。test_disable_plugin_autoload 的 Distribution.files 无条件调用 pytest.fail，test_explicit_plugin_rewrite_without_autoload 的两路都直接用 chosen_plugin 作模块名。"
+  },
+  {
+    "id": "08",
+    "behavior": 18,
+    "design": 17,
+    "tests": 24,
+    "docs": 15,
+    "strength": "在子进程用真实的临时发行包元数据验证入口点别名，另测 -p 模块名和环境模块。用夹具中的变量实值判断重写是否生效，鉴别力强。",
+    "concern": "别名路径仍依赖 RECORD 提供文件名。若同一发行包缺少文件清单，入口点仍能加载，但别名无法标记实际模块。指定普通模块时也会额外枚举发行包。",
+    "evidence": "test_explicit_plugin_rewrite_without_autoload 写入 example-1.0.dist-info 的 entry_points.txt 和 RECORD，令 alias 指向 myplugin 并匹配 assert 42 == 0。_mark_plugins_for_rewrite 从 dist.files or [] 读取文件。"
+  },
+  {
+    "id": "09",
+    "behavior": 15,
+    "design": 20,
+    "tests": 19,
+    "docs": 13,
+    "strength": "原环境变量、CLI 和项目配置都交叉检查显式选择与不选择的结果，额外检测禁用后是否读取了发行包文件清单。",
+    "concern": "显式入口点名与实际模块名不同时，重写只标记别名，行为有缺口。新增测试主动导入 explicit_plugin，即使模块被标记但未注册，也可能命中预期输出。",
+    "evidence": "_mark_plugins_for_rewrite 在禁用时直接返回，原 import_plugin 仅标记 importspec。test_explicit_plugin_rewrite_without_autoload 的测试文件自行执行 from explicit_plugin import check，未验证插件管理器中的注册结果。"
+  }
+]

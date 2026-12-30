@@ -585,6 +585,10 @@ test('A2A client preserves the card and selects the first usable same-origin int
   t.after(() => { peer.close(); });
   const origin = `http://127.0.0.1:${peer.address().port}`;
   const card = { name: 'Multi', supportedInterfaces: [
+    null,
+    { url: [origin + '/array'], protocolVersion: '1.0', protocolBinding: 'HTTP+JSON' },
+    { url: origin + '/invalid', protocolVersion: '1.0', protocolBinding: { toString: null } },
+    { url: origin + ' ', protocolVersion: '1.0', protocolBinding: 'HTTP+JSON' },
     { protocolBinding: 'GRPC', protocolVersion: '1.0', url: 'grpc.example.invalid:443' },
     ...['/bad?', '/bad#', '/bad#fragment', '/bad?query=1', '/first', '/second'].map(path =>
       ({ url: origin + path, protocolVersion: '1.0', protocolBinding: 'HTTP+JSON' })),
@@ -593,7 +597,7 @@ test('A2A client preserves the card and selects the first usable same-origin int
   const call = configure(t, f, origin);
   assert.deepEqual(await call('card'), card);
   assert.equal((await call('send', { text: 'check' })).message.role, 'ROLE_AGENT');
-  assert.equal(paths.at(-1), '/first/message:send');
+  assert.deepEqual(paths, ['/.well-known/agent-card.json', '/.well-known/agent-card.json', '/first/message:send']);
 });
 
 test('A2A checks an explicit context before canceling a task, not just after', async t => {

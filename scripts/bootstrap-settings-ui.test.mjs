@@ -618,7 +618,9 @@ test("Radius slides the sidebar over Home and animates Add workspace before its 
       const start = sidebar.getBoundingClientRect().left;
       button.click();
       let sliding = false, resized = false;
-      for (let i = 0; i < 60; i++) {
+      // At 240 Hz, 60 frames can finish before the 300 ms slide.
+      const deadline = performance.now() + 2000;
+      while (performance.now() < deadline) {
         await new Promise(resolve => requestAnimationFrame(resolve));
         const left = sidebar.getBoundingClientRect().left;
         if (left > start + 1 && left < -1) sliding = true;
@@ -631,7 +633,8 @@ test("Radius slides the sidebar over Home and animates Add workspace before its 
     const entrance = await frame.getByRole("button", { name: "Add workspace" }).evaluate(async button => {
       button.click();
       let openingTop;
-      for (let i = 0; i < 60; i++) {
+      const deadline = performance.now() + 2000;
+      while (performance.now() < deadline) {
         await new Promise(resolve => requestAnimationFrame(resolve));
         const dialog = document.querySelector(".workspace-picker");
         if (!dialog) continue;

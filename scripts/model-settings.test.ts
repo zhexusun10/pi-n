@@ -7,6 +7,7 @@ import { defaultConfig, normalizeMaxFeedback, normalizeMaxParallel, type Config,
 import { applyModelConfig, availableCatalogModels, defaultRoleThinkingLevel, normalizeModelThinkingLevels, planningModelRoles, providerIdForModel, resolveExecutionModelAndThinking, resolveRetryModelAndThinking, roleModelConfig, updateRoleModelConfig } from "../src/modelConfig.ts";
 import { RoleModelSettings, roleModelFields } from "../src/components/RoleModelSettings.tsx";
 import { settingsDefaults } from "../src/services/configFields.ts";
+import { openingPreflight } from "../src/features/conversation/application/openingPreflight.ts";
 import { resetApiBaseForTest } from "../src/services/apiBase.ts";
 import { providerAuth, hasUnsupportedCredentialCharacters, loadStorageCatalog, type ProviderCatalog } from "../src/services/providerAuth.ts";
 import { t } from "../src/i18n/index.ts";
@@ -37,6 +38,24 @@ test("provider matching uses the longest known id for slash-containing providers
   assert.equal(providerIdForModel("http://127.0.0.1:8080/v1/local", providers), "http://127.0.0.1:8080/v1");
   assert.equal(providerIdForModel("example/default", catalog.providers), "example");
   assert.equal(providerIdForModel("unknown/model", catalog.providers), "unknown");
+});
+
+test("Direct and Compile preflight accept URL provider IDs and still check credentials", () => {
+  const id = "http://127.0.0.1:8080/v1";
+  const config = { ...legacy, repository: "/project", model: `${id}/local` };
+  const provider = { ...catalog.providers[0], id, name: "Local Provider" };
+  for (const mode of ["serial", "graph"] as const) {
+    const preflight = (model: string, providers = [provider]) =>
+      openingPreflight({ ...config, model }, mode, {}, undefined, { ...catalog, providers });
+    assert.equal(preflight(config.model), undefined);
+    assert.equal(preflight(`${id}/family/local`), undefined);
+    assert.equal(preflight("unknown/family/local"), undefined);
+    for (const invalid of [id, `${id}/`, `${id}/  `]) {
+      assert.ok(preflight(invalid, [{ ...provider, id: "http:" }, provider])?.settings, invalid);
+    }
+    assert.match(preflight(config.model, [{ ...provider, configured: false }])?.error ?? "", /Local Provider/);
+    for (const invalid of ["local", "/local", "example/"]) assert.ok(preflight(invalid)?.settings);
+  }
 });
 
 test("conversation selections replace each other without changing non-model settings", () => {

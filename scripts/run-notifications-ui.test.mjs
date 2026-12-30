@@ -115,7 +115,7 @@ for (const platform of ["macOS", "Windows"]) {
         assert.deepEqual(pixel(22, 10), [43, 102, 229, 255], "Royal Blue pin near the top right");
         assert.ok(pixel(28, 10)[3] > 192, "7px pin at 2x");
         const [red, green, blue, alpha] = pixel(29, 10);
-        assert.ok(red < green && green < blue && alpha > 48 && alpha < 88, "enhanced blue glow without a solid rim");
+        assert.ok(red < green && green < blue && alpha > 10 && alpha < 30, "soft blue glow in light mode");
         assert.ok(pixel(30, 10)[3] < alpha, "glow fades away from the dot");
         assert.equal(pixel(0, 31)[3], 0, "the opposite corner stays clear");
 
@@ -141,6 +141,8 @@ for (const platform of ["macOS", "Windows"]) {
         const dark = await page.evaluate(() => window.badges.at(-1).value);
         const center = (10 * dark.width + 22) * 4;
         assert.deepEqual(dark.rgba.slice(center, center + 4), [133, 178, 255, 255], "follows the dark sidebar pin");
+        const darkAlpha = dark.rgba[(10 * dark.width + 29) * 4 + 3];
+        assert.ok(darkAlpha > 48 && darkAlpha < 88, "keeps the full glow in dark mode");
       }
     } finally { await context.close(); }
   });

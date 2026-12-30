@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.2] - 2026-12-30
+
 ### Changed
 
+- The Windows taskbar unread dot now has a softer glow in light mode. Dark mode is unchanged.
 - Native node and result execution now share one scope for CPU, memory and GPU leases. CUDA requests reject duplicate UUIDs regardless of letter case. Background service checks no longer keep processes alive after their last owner exits.
 - CI now skips native builds for documentation-only and frontend-only changes and runs Pi tests in parallel with native acceptance. Weekly, manual and release runs retain full first-turn, APFS and Windows recovery checks.
 - The A2A tool returns concise cards, task status and answers without message history. Long output uses the Bash tail preview and full log path. CLI responses are unchanged.
@@ -22,10 +25,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Direct and Compile now accept URL provider IDs and reject selections missing a model name after the provider ID.
+- Direct file review no longer reports existing generated files as added or deleted when only their Git tracking status changes.
 - Radius now waits when another host takes over the same link instead of repeatedly disconnecting it. The workbench also acknowledges repeated shell greetings without reverting its layout and uses the shell’s departure port when leaving.
 - ACP v2 now withdraws the Direct fork cursor when switching to Compile, so clients no longer offer an unavailable fork action.
 - A2A now verifies a supplied context before canceling a task. Large partial results no longer hide a remote question or error, and oversized IDs can spill to the full log without hiding task status.
-- The A2A client now skips unusable interfaces on an Agent Card and rejects status messages that refer to another task or context, including streamed updates.
+- The A2A client now skips unusable Agent Card interfaces, including null entries and malformed URLs, and rejects status messages that refer to another task or context, including streamed updates.
 - Direct recovery no longer offers **Copy text to a new draft** when the opening message contains only attachments.
 - If a follow-up loses its reply and the conversation history cannot confirm delivery, the composer now warns you to refresh before sending again.
 - Opening and closing File changes in a single-pane workbench now keeps the conversation at its original size and scroll position.
@@ -3200,7 +3205,8 @@ Baseline release. The changelog is restarted from the current codebase at v1.1.0
   - **Configurable**: Can be toggled on/off in Settings (`postTaskReview`, enabled by default).
   - **Loop engineering**: When combined with Auto Approve, creates a robust, closed-loop engineering cycle that autonomously plans, executes, verifies, and iterates until the Planner concludes.
 
-[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v3.0.1...HEAD
+[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v3.0.2...HEAD
+[3.0.2]: https://github.com/zhexusun10/pi-n/compare/v3.0.1...v3.0.2
 [3.0.1]: https://github.com/zhexusun10/pi-n/compare/v3.0.0...v3.0.1
 [3.0.0]: https://github.com/zhexusun10/pi-n/compare/v2.9.1...v3.0.0
 [2.9.1]: https://github.com/zhexusun10/pi-n/compare/v2.9.0...v2.9.1

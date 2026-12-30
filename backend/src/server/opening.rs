@@ -121,10 +121,12 @@ fn provider_for_model<'a>(providers: &'a [serde_json::Value], model: &str) -> Op
     providers
         .iter()
         .filter_map(|provider| provider.get("id").and_then(|id| id.as_str()))
+        // Match even a bare provider so a missing model cannot fall through
+        // to a shorter provider (e.g. "http:" for a URL).
         .filter(|id| {
-            model
+            !id.is_empty() && model
                 .strip_prefix(id)
-                .is_some_and(|rest| rest.starts_with('/') && rest.len() > 1)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
         })
         .max_by_key(|id| id.len())
 }
@@ -152,12 +154,15 @@ pub(super) fn validate_role_model_preflight(
         ));
     }
     let fallback_provider = trimmed.split('/').next().unwrap_or("");
-    if fallback_provider.is_empty() {
-        return Err(format!(
-            "Pre-flight check failed: Invalid model identifier '{}'.",
-            trimmed
-        ));
-    }
+    let check_model = |provider: &str| {
+        if provider.is_empty() || trimmed.len() <= provider.len() + 1 {
+            return Err(format!(
+                "Pre-flight check failed: Invalid model identifier '{trimmed}'. Expected provider/model."
+            ));
+        }
+        Ok(())
+    };
+    check_model(fallback_provider)?;
 
     #[cfg(not(feature = "fixture"))]
     {
@@ -170,6 +175,7 @@ pub(super) fn validate_role_model_preflight(
             {
                 let provider_id =
                     provider_for_model(providers, trimmed).unwrap_or(fallback_provider);
+                check_model(provider_id)?;
                 if let Some(prov) = providers
                     .iter()
                     .find(|p| p.get("id").and_then(|i| i.as_str()) == Some(provider_id))

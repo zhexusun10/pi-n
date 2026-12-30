@@ -99,7 +99,8 @@ export function applyModelConfig(config: Config, settings: ConversationModelConf
 export function providerIdForModel(model: string, providers: ReadonlyArray<{ id: string }>): string {
   return providers
     .map(provider => provider.id)
-    .filter(id => !!id && model.startsWith(`${id}/`))
+    // A bare provider still owns the key: preflight must flag the missing model.
+    .filter(id => !!id && (model === id || model.startsWith(`${id}/`)))
     .sort((left, right) => right.length - left.length)[0]
     ?? model.split("/")[0]
     ?? "";

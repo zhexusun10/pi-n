@@ -7,10 +7,13 @@ const thinkingLevels = new Set<string>(THINKING_LEVELS);
 const modelRoles = new Set<string>(MODEL_ROLES);
 const isThinkingLevel = (value: unknown): value is ThinkingLevel => typeof value === "string" && thinkingLevels.has(value);
 
-function validModel(value: unknown): value is string {
+// Empty means inherit. For explicit selections keep the entire suffix,
+// since either the provider (including URLs) or model can contain slashes.
+export function validModel(value: unknown, providerId?: string): value is string {
   if (typeof value !== "string") return false;
-  const slash = value.indexOf("/");
-  return value === "" || (slash > 0 && !!value.slice(0, slash).trim() && !!value.slice(slash + 1).trim());
+  if (value === "") return true;
+  const provider = providerId ?? value.split("/", 1)[0];
+  return !!provider.trim() && value.startsWith(`${provider}/`) && !!value.slice(provider.length + 1).trim();
 }
 
 /** Opening a Direct conversation never transfers graph preferences or a

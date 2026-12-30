@@ -151,6 +151,10 @@ fn capture(
         };
         Some((names?, ignored?))
     })?;
+    let mut ignored: BTreeSet<_> = ignored
+        .split_terminator('\0')
+        .map(|path| path.trim_end_matches('/').to_owned())
+        .collect();
     let mut candidates = BTreeMap::<&str, bool>::new();
     for entry in names.split_terminator('\0') {
         if Instant::now() >= deadline {
@@ -161,10 +165,16 @@ fn capture(
         // Git's index spelling can differ from the excluded on-disk directory.
         if excluded.is_some_and(|dir| crate::workspace::scope_contains_at(root, path, dir))
             || crate::path_identity::is_runtime_metadata_path(path)
-            || tag == "?"
-                && (crate::workspace::is_generated_artifact(path)
-                    || crate::workspace::is_host_metadata_path(path))
         {
+            continue;
+        }
+        // Staging can make a filtered file visible without changing its
+        // contents. Treat it like a Git-ignored path, not a missing file.
+        if tag == "?"
+            && (crate::workspace::is_generated_artifact(path)
+                || crate::workspace::is_host_metadata_path(path))
+        {
+            ignored.insert(name.to_owned());
             continue;
         }
         // Git can list paths that the current filesystem cannot represent.
@@ -192,11 +202,7 @@ fn capture(
             capture.coverage.skipped.insert(alias.to_owned());
         }
     }
-    capture.ignored.extend(
-        ignored
-            .split_terminator('\0')
-            .map(|path| path.trim_end_matches('/').to_owned()),
-    );
+    capture.ignored = ignored;
     Some(capture)
 }
 
@@ -734,6 +740,33 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["new.txt"]
         );
+    }
+
+    #[test]
+    fn direct_snapshot_does_not_report_index_only_changes_to_generated_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        crate::workspace::git(root, &["init", "-q"]).unwrap();
+        for name in ["stage.tsbuildinfo", "unstage.tsbuildinfo", "tracked.tsbuildinfo"] {
+            fs::write(root.join(name), "before\n").unwrap();
+        }
+        crate::workspace::git(
+            root,
+            &["add", "-f", "--", "unstage.tsbuildinfo", "tracked.tsbuildinfo"],
+        )
+        .unwrap();
+        let objects = snapshot_objects().unwrap();
+        let deadline = Instant::now() + CAPTURE_TIMEOUT;
+        let before = capture(&objects, root, None, deadline).unwrap();
+        crate::workspace::git(root, &["rm", "--cached", "--", "unstage.tsbuildinfo"]).unwrap();
+        crate::workspace::git(root, &["add", "-f", "--", "stage.tsbuildinfo"]).unwrap();
+        fs::write(root.join("tracked.tsbuildinfo"), "after\n").unwrap();
+        let after = capture(&objects, root, None, deadline).unwrap();
+        let report = compare(&objects, before, after, BTreeMap::new(), None, "exec", deadline).unwrap();
+        let paths: Vec<_> = report.summary.files.iter().map(|row| row.path.as_str()).collect();
+        assert_eq!(paths, ["tracked.tsbuildinfo"]);
+        assert!(!report.covers("stage.tsbuildinfo"));
+        assert!(!report.covers("unstage.tsbuildinfo"));
     }
 
     #[test]

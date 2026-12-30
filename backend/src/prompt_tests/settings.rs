@@ -38,6 +38,25 @@ fn direct_preflight_checks_model_format_without_a_planner() {
 
 #[cfg(not(feature = "fixture"))]
 #[test]
+fn opening_preflight_requires_a_model_after_the_longest_provider_id() {
+    let id = "http://127.0.0.1:8080/v1";
+    let catalog = std::cell::OnceCell::new();
+    let fetch = || Some(serde_json::json!({ "result": { "providers": [
+        { "id": "http:", "configured": true },
+        { "id": id, "configured": true }
+    ] } }));
+    for role in [PiRole::NodeAgent, PiRole::Planner] {
+        let check = |model: &str| validate_role_model_preflight(role, model, &catalog, &fetch);
+        check(&format!("{id}/family/local")).unwrap();
+        check("unknown/family/local").unwrap();
+        for invalid in [id.to_owned(), format!("{id}/"), format!("{id}/  "), "example/".into()] {
+            assert!(check(&invalid).unwrap_err().contains("provider/model"));
+        }
+    }
+}
+
+#[cfg(not(feature = "fixture"))]
+#[test]
 fn planning_preflight_fetches_catalog_only_once_for_both_roles() {
     let config = Config {
         feedback_enabled: false,

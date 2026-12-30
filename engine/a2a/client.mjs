@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { validateRequest } from './request.mjs';
 import { configuredAgents, endpoint, maxResponseBytes, requireA2aAccess } from './settings.mjs';
 import {
-  A2A_PROTOCOL_VERSION, AGENT_CARD_PATH, AgentCard, CancelTaskRequest, GetTaskRequest, ListTasksRequest, ListTasksResponse,
+  A2A_PROTOCOL_VERSION, AGENT_CARD_PATH, AgentCard, AgentInterface, CancelTaskRequest, GetTaskRequest, ListTasksRequest, ListTasksResponse,
   Message, Role, SendMessageRequest, StreamResponse, SubscribeToTaskRequest, Task, TaskState,
 } from '@a2a-js/sdk';
 import { ClientFactory, JsonRpcTransportFactory, RestTransportFactory } from '@a2a-js/sdk/client';
@@ -136,6 +136,25 @@ async function consumeStream(events, request, onEvent) {
   return { contextId: task?.contextId, state };
 }
 
+// The SDK otherwise picks the last 1.0 URL per binding, ignoring preference.
+function selectInterface(interfaces, origin) {
+  let crossOrigin = false;
+  for (const entry of interfaces) {
+    // Decode separately: the SDK dereferences null entries and coerces URLs.
+    if (typeof entry?.url !== 'string' || entry.url !== entry.url.trim()) continue;
+    try {
+      const iface = AgentInterface.fromJSON(entry);
+      if (iface.protocolVersion !== A2A_PROTOCOL_VERSION || !['JSONRPC', 'HTTP+JSON'].includes(iface.protocolBinding)) continue;
+      // REST appends method paths. Pass the checked URL, not the raw spelling.
+      const url = endpoint(iface.url, iface.protocolBinding === 'JSONRPC');
+      if (url.origin === origin) return { ...iface, url: url.href };
+      crossOrigin = true;
+    } catch { continue; }
+  }
+  if (crossOrigin) throw new Error('Cross-origin A2A interface denied');
+  throw new Error('No supported A2A 1.0 JSONRPC or HTTP+JSON interface');
+}
+
 /** @param {{ signal?: AbortSignal, onEvent?: (event: unknown) => unknown, snapshot?: boolean, historyLength?: number }} [options] */
 export async function callAgent(directory, request, { signal, onEvent, snapshot, historyLength } = {}) {
   requireA2aAccess(directory);
@@ -154,27 +173,18 @@ export async function callAgent(directory, request, { signal, onEvent, snapshot,
   const cardUrl = url.pathname === '/' ? new URL(AGENT_CARD_PATH, url) : url;
   const response = await fetchImpl(cardUrl, { headers: { 'A2A-Version': A2A_PROTOCOL_VERSION } });
   const raw = await response.json();
-  const card = AgentCard.fromJSON(raw);
-  if (!card.supportedInterfaces.length) throw new Error('Missing A2A interfaces');
+  const interfaces = raw?.supportedInterfaces ?? raw?.supported_interfaces;
+  if (!Array.isArray(interfaces) || !interfaces.length) throw new Error('Missing A2A interfaces');
   if (action === 'card') return raw;
-  // Preserve the original card (including signatures) for discovery. The
-  // SDK otherwise picks the last 1.0 URL per binding, ignoring preference.
-  const compatible = card.supportedInterfaces.filter(iface =>
-    iface.protocolVersion === A2A_PROTOCOL_VERSION && ['JSONRPC', 'HTTP+JSON'].includes(iface.protocolBinding));
-  if (!compatible.length) throw new Error('No supported A2A 1.0 JSONRPC or HTTP+JSON interface');
-  const selected = compatible.find(iface => {
-    // REST appends method paths to the base URL; only JSON-RPC can use a query here.
-    try { return endpoint(iface.url, iface.protocolBinding === 'JSONRPC').origin === url.origin; }
-    catch { return false; }
-  });
-  if (!selected) throw new Error('Cross-origin A2A interface denied');
+  const selected = selectInterface(interfaces, url.origin);
+  const card = AgentCard.fromJSON({ ...raw, supportedInterfaces: [selected] });
   if (card.capabilities?.extensions?.some(extension => extension.required)) {
     throw new Error('Agent requires unsupported A2A extensions');
   }
   const factory = new ClientFactory({
     transports: [new JsonRpcTransportFactory({ fetchImpl }), new RestTransportFactory({ fetchImpl })],
   });
-  const client = await factory.createFromAgentCard({ ...card, supportedInterfaces: [selected] });
+  const client = await factory.createFromAgentCard(card);
   const options = { signal: deadline };
   const readTask = async (limit, stream) => {
     const result = await client.getTask(GetTaskRequest.fromJSON({ id: taskId, historyLength: limit }), options);

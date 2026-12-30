@@ -6,8 +6,10 @@ async function taskbarOverlay() {
   const pin = document.createElement("span");
   pin.className = "run-dot run-pin-dot is-color-accent is-unread";
   pin.style.cssText = "position:fixed;visibility:hidden";
-  // Keep the unread light's blur and spread, but use the full glow at taskbar scale.
-  pin.style.boxShadow = "0 0 5px 1px var(--pin-glow)";
+  // Keep the light-mode halo tight so it doesn't wash out the blue on pale taskbars.
+  pin.style.boxShadow = document.documentElement.classList.contains("dark")
+    ? "0 0 5px 1px var(--pin-glow)"
+    : "0 0 2px rgb(var(--blue-accent-rgb) / 28%)";
   document.body.append(pin);
   const { width, height, backgroundColor, borderRadius, boxShadow } = getComputedStyle(pin);
   pin.remove();

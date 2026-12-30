@@ -141,6 +141,11 @@ export async function getNotificationPermissionStatus(): Promise<NotificationPer
   return Notification.permission;
 }
 
+// Browsers require a user gesture. Native delivery handles authorization itself.
+export function prepareBrowserNotifications(): void {
+  if (!isTauriDesktop()) void requestBrowserNotificationPermission();
+}
+
 export async function requestBrowserNotificationPermission(): Promise<NotificationPermissionState> {
   if (isTauriDesktop()) {
     const invoke = getTauriInvoke();

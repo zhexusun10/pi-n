@@ -3,8 +3,7 @@
 //! Replaces legacy `NSUserNotificationCenter` (deprecated in macOS 11 and
 //! silently suppressed on modern macOS when no `UNUserNotificationCenter`
 //! authorization was requested) so Pi^n:
-//! - registers with macOS Notification Center and prompts for permission on
-//!   first launch after installation (`UNAuthorizationStatusNotDetermined`),
+//! - requests permission on first delivery or an explicit user request,
 //! - delivers banners with sound via `UNUserNotificationCenter`,
 //! - reveals and focuses the main window when the user clicks a notification,
 //! - and degrades safely in unbundled dev/test binaries where
@@ -186,39 +185,11 @@ extern "C" fn on_deliver_callback(ctx: *mut c_void, result: i32, error_msg: *con
     }));
 }
 
-/// Installs the `UNUserNotificationCenterDelegate` early during app startup and
-/// schedules an initial authorization prompt if macOS has not yet asked the
-/// user (`UNAuthorizationStatusNotDetermined`).
-pub fn init_and_request_permission_on_startup(app_handle: &tauri::AppHandle) {
+/// Register for notification clicks without requesting authorization. The native
+/// send path asks only when it has a notification to deliver.
+pub fn init(app_handle: &tauri::AppHandle) {
     let _ = APP_HANDLE.set(app_handle.clone());
-    let available = unsafe { pi_n_macos_init_notifications() };
-    if !available {
-        return;
-    }
-
-    // Wait briefly so the main window finishes mounting and becomes active
-    // before macOS presents the native notification permission prompt.
-    tauri::async_runtime::spawn(async {
-        let _ = tauri::async_runtime::spawn_blocking(|| {
-            std::thread::sleep(std::time::Duration::from_millis(600));
-        })
-        .await;
-        let status = request_permission().await;
-        match status {
-            MacosNotificationPermission::Granted => {
-                eprintln!("[Pi^n-desktop] macOS notification permission is authorized");
-            }
-            MacosNotificationPermission::Denied => {
-                eprintln!(
-                    "[Pi^n-desktop] macOS notification permission is denied (can be enabled in System Settings -> Notifications -> Pi^n)"
-                );
-            }
-            MacosNotificationPermission::Prompt => {
-                eprintln!("[Pi^n-desktop] macOS notification permission remains undecided");
-            }
-            MacosNotificationPermission::Unavailable => {}
-        }
-    });
+    unsafe { pi_n_macos_init_notifications() };
 }
 
 pub async fn permission_status() -> MacosNotificationPermission {

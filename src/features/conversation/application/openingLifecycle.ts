@@ -5,7 +5,7 @@ import { indexOriginalImagePath } from "../../../services/originalImagePreview";
 import { stripManagedAttachmentMentions } from "../../../utils/attachmentPath";
 import { resetPresentedCardIds } from "../../../services/cardAnimations";
 import { completionNotificationsEnabled } from "../../../services/displayPreferences";
-import { requestBrowserNotificationPermission } from "../../../services/completionNotifications";
+import { prepareBrowserNotifications } from "../../../services/completionNotifications";
 import type { WorkbenchSessionRef } from "../../../services/apiContract.generated";
 import type { OpeningDisposition } from "../../../lib/openingDisposition";
 import type { ComposerDrafts, RunComposerDrafts } from "../../../services/composerDrafts";
@@ -88,7 +88,7 @@ export function beginOpening(context: OpeningContext, mode: PlanMode, goal: stri
     return { error: t("会话已切换，请重试。") };
   }
   if (!revision) resetPresentedCardIds();
-  if (completionNotificationsEnabled()) void requestBrowserNotificationPermission();
+  if (completionNotificationsEnabled()) prepareBrowserNotifications();
   const { provisionalId } = admission;
   const draft = provisionalId && options.fromHome
     ? claimOpeningDraft(session.landingComposerDraftsRef.current, repo, session.landingGoal,

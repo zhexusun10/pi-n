@@ -9,6 +9,7 @@ import {
   getNotificationPermissionStatus,
   isWindowUnfocused,
   openDesktopNotificationSettings,
+  prepareBrowserNotifications,
   requestBrowserNotificationPermission,
   resolveFinalAgentOutput,
   sendCompletionNotification,
@@ -739,6 +740,17 @@ test('subscribeDesktopNotificationClicks handles live events, drains buffered cl
 
     stop();
     assert.equal(unlistened, true);
+  });
+});
+
+test('desktop task submission and settings save leave permission to notification delivery', async () => {
+  const calls: string[] = [];
+  await withDesktopGlobal(async (cmd) => {
+    calls.push(cmd);
+    return 'granted';
+  }, async () => {
+    prepareBrowserNotifications();
+    assert.deepEqual(calls, []);
   });
 });
 

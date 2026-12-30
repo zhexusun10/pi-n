@@ -131,6 +131,15 @@ test('Tauri v2 config enforces least privilege, synced versions, and .dmg / NSIS
   assert.match(macosInfoPlist, /<key>CFBundleAllowMixedLocalizations<\/key>\s*<true\/>/);
   assert.match(macosInfoPlist, /<key>CFBundleLocalizations<\/key>[\s\S]*<string>zh_CN<\/string>/);
   assert.equal(conf.bundle.macOS.entitlements, 'Entitlements.plist');
+  for (const device of ['Microphone', 'Camera', 'AppleEvents']) {
+    assert.match(macosInfoPlist, new RegExp('<key>NS' + device + 'UsageDescription</key>\\s*<string>[^<]+</string>'));
+  }
+  for (const file of [conf.bundle.macOS.entitlements, 'NodeEntitlements.plist']) {
+    const entitlements = readFileSync(join(root, 'src-tauri', file), 'utf8');
+    for (const key of ['device.audio-input', 'device.camera', 'automation.apple-events']) {
+      assert.ok(entitlements.replace(/\s+/g, '').includes('<key>com.apple.security.' + key + '</key><true/>'), file + ': ' + key);
+    }
+  }
   assert.equal(conf.bundle.windows.nsis.installMode, 'currentUser');
   assert.equal(conf.bundle.windows.nsis.installerHooks, 'nsis/hooks.nsh');
   const nsisHooks = readFileSync(join(root, 'src-tauri', 'nsis', 'hooks.nsh'), 'utf8');

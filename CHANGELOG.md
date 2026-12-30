@@ -15,12 +15,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Refreshed macOS and Windows README screenshots to show the updated interface.
 - Softened the shadow on the active composer send button.
 - On macOS, the file changes, preview, and execution graph toolbars center their full-size controls between the window edge and the bottom border. The split divider fades smoothly through the 12px drag strip to the window edge.
 - The sidebar is 5% narrower by default. Labels and action icons now sit 16px from their respective edges. The macOS window controls align with the new left margin. On the web and Windows, the logo sits 1px lower to balance the space above and below it.
 
 ### Fixed
 
+- Added macOS permission declarations for microphone, camera and Apple events so tools can request access on first use.
+- Deferred automatic macOS notification permission requests until the first notification is ready to send.
 - When GitHub cannot assign an Apple Silicon runner, release CI retries native verification once on a different macOS image without rebuilding the packages.
 - The Fast lightning icon no longer flickers when changing the model’s thinking level.
 - New integrated terminals no longer restore the launching macOS Terminal session.

@@ -2,6 +2,12 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Piⁿ uses the camera when you ask a tool to capture an image or video.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>Piⁿ sends Apple events to other apps to perform automation tasks you request.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Piⁿ uses the microphone to transcribe your speech when you start a voice recording.</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleAllowMixedLocalizations</key>

@@ -355,10 +355,7 @@ pub(crate) fn handle_desktop_notification_clicked(
 pub(crate) fn setup(app: &tauri::App) {
     #[cfg(target_os = "macos")]
     {
-        // Use native UNUserNotificationCenter on macOS so the OS
-        // registers Pi^n in System Settings -> Notifications and
-        // prompts for permission immediately on first launch.
-        macos_notifications::init_and_request_permission_on_startup(app.handle());
+        macos_notifications::init(app.handle());
     }
 
     #[cfg(not(target_os = "macos"))]

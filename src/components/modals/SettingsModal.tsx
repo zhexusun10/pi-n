@@ -72,6 +72,7 @@ import { SettingsSelect } from "../ui/SettingsSelect";
 import {
   getNotificationPermissionStatus,
   openDesktopNotificationSettings,
+  prepareBrowserNotifications,
   requestBrowserNotificationPermission,
   type NotificationPermissionState,
 } from "../../services/completionNotifications";
@@ -399,7 +400,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
       setThemePreference(theme);
       setCompletionNotifications(completionNotifications);
       setCompletionNotificationSound(completionNotificationSound);
-      if (completionNotifications) void requestBrowserNotificationPermission();
+      if (completionNotifications) prepareBrowserNotifications();
     } catch (error) {
       savingRef.current = false;
       setSaving(false);

@@ -12,6 +12,8 @@ const tall = (label, n) => Array.from({ length: n }, (_, i) => `${label} line ${
 for (const planType of ["serial", "graph"]) {
   test(`${planType}: an accepted edit follows the session bar above the composer, not the edited bubble`, { timeout: 60_000 },
     () => checkEditScroll({ planType }));
+  test(`${planType}: shortening history past the reader keeps the session bar above the composer without sliding down`, { timeout: 60_000 },
+    () => checkEditScroll({ planType, pastNewBottom: true }));
   test(`${planType}: editing at the bottom keeps Working and session details pinned when the reply shrinks`, { timeout: 60_000 },
     () => checkEditScroll({ planType, pinned: true }));
 }
@@ -50,7 +52,7 @@ async function readEarlier(page) {
   }));
 }
 
-async function checkEditScroll({ planType, pinned = false, readWhilePending = false, withImage = false, newSend = false, ownership = false, reduceMotion = false }) {
+async function checkEditScroll({ planType, pastNewBottom = false, pinned = false, readWhilePending = false, withImage = false, newSend = false, ownership = false, reduceMotion = false }) {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 1, maxFeedback: 0, autoApprove: false };
   const output = text => JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n";
   const exec = (id, attempt, text, status = "completed") => ({ id, node: "task", status, revision: attempt, attempt,
@@ -177,8 +179,8 @@ async function checkEditScroll({ planType, pinned = false, readWhilePending = fa
     assert.ok(sentGap > 0, "the session bar is above the composer after a normal send");
 
     if (!pinned) {
-      // The shorter replacement will pull the Direct viewport up and push
-      // the graph viewport down. Both should start at the preview position.
+      // Put the edited row near the top to make the old offset unreachable,
+      // or near the composer to leave a real distance to scroll forward.
       await page.mouse.move(640, 450);
       await page.mouse.wheel(0, -6000);
       await page.waitForTimeout(250);
@@ -186,7 +188,7 @@ async function checkEditScroll({ planType, pinned = false, readWhilePending = fa
         const rows = [...document.querySelectorAll(".chat-message-row.user")];
         rows.find(r => r.textContent.includes("Follow-up to edit")).scrollIntoView({ block: "center" });
         document.querySelector(".initial-query-scroll").scrollTop -= offset;
-      }, planType === "serial" ? 60 : 160);
+      }, pastNewBottom ? -250 : planType === "serial" ? 220 : 160);
       await page.waitForTimeout(300);
     }
 
@@ -231,12 +233,12 @@ async function checkEditScroll({ planType, pinned = false, readWhilePending = fa
     if (withImage) await page.evaluate(() => window.finishConversion());
     // The receipt can replace the preview with a new row. A final screenshot
     // would miss a second entrance animation on that row.
-    await scroller.evaluate((el, pinned) => {
+    await scroller.evaluate(el => {
       window.editScroll = [];
       window.footerTops = [];
       const sample = () => {
         if (el.dataset.transcriptScrollMode === "latest") window.editScroll.push(el.scrollTop);
-        if (pinned) window.footerTops.push(el.querySelector(".workspace-details-summary").getBoundingClientRect().top);
+        window.footerTops.push(el.querySelector(".workspace-details-summary").getBoundingClientRect().top);
         const bubble = [...el.querySelectorAll(".chat-bubble-user")]
           .find(el => el.textContent === "Edited follow-up");
         const body = bubble?.closest(".chat-bubble-body");
@@ -244,7 +246,7 @@ async function checkEditScroll({ planType, pinned = false, readWhilePending = fa
         if (window.editOpacity === 1) window.editFrame = requestAnimationFrame(sample);
       };
       sample();
-    }, pinned);
+    });
     editGate.resolve();
     await page.getByText("Edited response line 0", { exact: false }).first().waitFor();
     await page.waitForTimeout(500);
@@ -257,12 +259,16 @@ async function checkEditScroll({ planType, pinned = false, readWhilePending = fa
       assert.ok(end < preview.scrollTop, "the replacement shortened the transcript");
       const drift = Math.max(...tops) - Math.min(...tops);
       assert.ok(tops.length > 1 && drift <= 1, `footer moved by ${drift}px during the edit`);
+    } else if (pastNewBottom) {
+      assert.ok(end < preview.scrollTop, "the preview offset is beyond the new bottom");
+      assert.deepEqual(samples, [], "a shorter branch must not animate back from an artificial offset");
+      assert.ok(tops.length > 1 && Math.min(...tops) >= tops.at(-1) - 1, "the session bar must not slide down through empty space");
     } else if (readWhilePending || reduceMotion) {
       assert.deepEqual(samples, [], "a reader gesture or reduced motion prevents animated follow");
     } else {
       const start = preview.scrollTop;
       assert.ok(Math.abs(samples[0] - start) <= 1, "no jump before the first animation frame");
-      assert.ok(samples.some(top => top > Math.min(start, end) + 1 && top < Math.max(start, end) - 1),
+      assert.ok(samples.some(top => top > start + 1 && top < end - 1),
         `expected a smooth scroll from ${start} to ${end}, got ${samples}`);
     }
 

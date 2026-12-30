@@ -243,16 +243,17 @@ export class ConversationReader {
   };
 
   prepareSubmissionFollow = (smooth: boolean) => {
-    // Focusing the editor can suspend following even at the bottom. Only
-    // preserve a history offset: replaying the old bottom after a shorter
-    // reply replaces it would slide the footer down through empty space.
+    // Focusing the editor can suspend following even at the bottom.
+    // Capture an offset only when the reader is actually in history.
     const scroll = this.scrollRef.current;
     const startTop = smooth && scroll && distanceFromBottom(scroll) > CONVERSATION_BOTTOM_THRESHOLD
       ? scroll.scrollTop : undefined;
     return this.lifecycle.prepareSubmissionFollow(() => {
       const el = this.scrollRef.current;
       if (!el) return;
-      if (startTop !== undefined && Math.abs(el.scrollHeight - el.clientHeight - startTop) > 0.5) {
+      // Only animate forward. If the branch cut removed the old offset,
+      // keep the browser's bottom clamp rather than replaying that offset.
+      if (startTop !== undefined && el.scrollHeight - el.clientHeight > startTop + 0.5) {
         this.followLatest(startTop);
       } else {
         this.resumeFollow();

@@ -321,7 +321,6 @@
   height: 32px;
   font-size: 13.5px;
   letter-spacing: 0.02em;
-  font-weight: var(--font-weight-medium);
   text-transform: none;
   color: var(--text-secondary);
   padding-inline-end: var(--sidebar-action-inset);
@@ -340,7 +339,7 @@
 }
 
 .runs-label {
-  margin-top: 8px;
+  margin-top: 12px;
   transition:
     margin-top var(--sidebar-width-duration) var(--sidebar-anim-ease),
     margin-bottom var(--sidebar-width-duration) var(--sidebar-anim-ease);
@@ -462,8 +461,8 @@
   padding-inline: var(--sidebar-heading-inset) var(--sidebar-action-inset);
   font-size: 11px;
   line-height: 16px;
-  font-weight: var(--font-weight-medium);
-  color: var(--text-secondary);
+  font-weight: inherit;
+  color: var(--text-tertiary);
 }
 
 .run-group-heading:first-child { margin-top: 0; }
@@ -579,7 +578,11 @@
   outline-offset: -2px;
 }
 
-.project-workspace-item.active,
+.project-workspace-item.active {
+  --sidebar-title-color: var(--sidebar-text-active);
+  background: var(--sidebar-workspace-active-bg);
+}
+
 .run-item.chosen,
 .run-item[aria-pressed="true"] {
   --sidebar-title-color: var(--sidebar-text-active);
@@ -670,14 +673,14 @@
   scale: 0.9;
 }
 
+.run-dot.running-pulse,
 .run-dot.run-pin-dot.is-working {
-  box-shadow: 0 0 6px var(--pin-glow, rgba(24, 24, 27, 0.35));
-  animation: pin-pulse-glow 2s infinite ease-in-out;
+  box-shadow: 0 0 6px color-mix(in srgb, var(--pin-glow, var(--running-pulse-glow)) 60%, transparent);
+  animation: pulse-glow 2s infinite ease-in-out;
 }
 
-.run-dot.running-pulse {
-  box-shadow: 0 0 6px var(--running-pulse-glow);
-  animation: pulse-glow 2s infinite ease-in-out;
+.run-dot.run-pin-dot.is-working {
+  animation-name: pin-pulse-glow;
 }
 
 @keyframes pin-pulse-glow {
@@ -821,7 +824,6 @@
   color: var(--text-secondary);
   font-size: 13px;
   line-height: 19px;
-  font-weight: var(--font-weight-medium);
   cursor: pointer;
   transition:
     background-color 0.15s ease,

@@ -19,9 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Softened the shadow on the active composer send button.
 - On macOS, the file changes, preview, and execution graph toolbars center their full-size controls between the window edge and the bottom border. The split divider fades smoothly through the 12px drag strip to the window edge.
 - The sidebar is 5% narrower by default. Labels and action icons now sit 16px from their respective edges. The macOS window controls align with the new left margin. On the web and Windows, the logo sits 1px lower to balance the space above and below it.
+- The sidebar uses medium-weight navigation labels and regular-weight text in workspace and conversation cards, even when selected. It also adds space between workspaces and conversations, lightens group labels, and softens running indicators. In light mode, the selected workspace uses the hover shade.
 
 ### Fixed
 
+- Editing an earlier message no longer opens a temporary gap above the composer and slides the conversation down when the replacement shortens the history.
 - Added macOS permission declarations for microphone, camera and Apple events so tools can request access on first use.
 - Deferred automatic macOS notification permission requests until the first notification is ready to send.
 - When GitHub cannot assign an Apple Silicon runner, release CI retries native verification once on a different macOS image without rebuilding the packages.
@@ -3228,7 +3230,8 @@ Baseline release. The changelog is restarted from the current codebase at v1.1.0
   - **Configurable**: Can be toggled on/off in Settings (`postTaskReview`, enabled by default).
   - **Loop engineering**: When combined with Auto Approve, creates a robust, closed-loop engineering cycle that autonomously plans, executes, verifies, and iterates until the Planner concludes.
 
-[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v3.0.2...HEAD
+[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v3.0.3...HEAD
+[3.0.3]: https://github.com/zhexusun10/pi-n/compare/v3.0.2...v3.0.3
 [3.0.2]: https://github.com/zhexusun10/pi-n/compare/v3.0.1...v3.0.2
 [3.0.1]: https://github.com/zhexusun10/pi-n/compare/v3.0.0...v3.0.1
 [3.0.0]: https://github.com/zhexusun10/pi-n/compare/v2.9.1...v3.0.0

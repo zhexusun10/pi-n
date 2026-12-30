@@ -15,11 +15,6 @@ export function smoothScrollToLatest(element: HTMLElement, onComplete: () => voi
   element.style.overflowAnchor = "none";
   element.dataset.transcriptScrollMode = "latest";
   delete element.dataset.transcriptHistoryReading;
-  // Keep the old offset reachable when a shorter branch replaces the reply.
-  // A non-overflowing page can have up to a viewport of unused space.
-  const room = !reducedMotion && startTop > bottom
-    ? Math.ceil(startTop - bottom) + (bottom === 0 ? element.clientHeight : 0) : 0;
-  if (room) element.style.setProperty("--latest-tail-room", `${room}px`);
   if (!reducedMotion && startTop !== element.scrollTop) element.scrollTop = startTop;
   element.dispatchEvent(new Event(FOLLOW_LATEST_EVENT));
   let frame: number | null = null;
@@ -32,7 +27,6 @@ export function smoothScrollToLatest(element: HTMLElement, onComplete: () => voi
     if (stopped) return;
     stopped = true;
     if (frame !== null) cancelAnimationFrame(frame);
-    if (room) element.style.removeProperty("--latest-tail-room");
     element.style.scrollBehavior = previousBehavior;
     element.style.overflowAnchor = previousAnchor;
     delete element.dataset.transcriptScrollMode;
@@ -48,7 +42,7 @@ export function smoothScrollToLatest(element: HTMLElement, onComplete: () => voi
     const fraction = reducedMotion ? 1 : progress < 1
       ? Math.min(0.5, (ease - previousEase) / Math.max(1e-6, 1 - previousEase)) : 0.5;
     previousEase = ease;
-    const target = Math.max(0, element.scrollHeight - element.clientHeight - room);
+    const target = Math.max(0, element.scrollHeight - element.clientHeight);
     const top = element.scrollTop;
     const remaining = target - top;
     let nextTop = top;

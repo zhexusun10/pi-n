@@ -1564,6 +1564,8 @@ test("completion notification fires for the currently viewed conversation when h
   }
 });
 
+const activeWorkspaceBg = "rgb(246, 246, 246)";
+
 test("accent color stages with Settings, keeps sidebar cards gray and updates bubbles, composer and pulse", { timeout: 90_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   let savedConfig = { ...config }, failSave = true;
@@ -1740,20 +1742,20 @@ test("accent color stages with Settings, keeps sidebar cards gray and updates bu
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
 
-    await page.waitForFunction(previewBg => {
+    await page.waitForFunction(workspaceBg => {
       const ws = document.querySelector(".project-workspace-item.active");
       const send = document.querySelector(".landing-screen .prompt-box-send-btn.active");
       const pill = document.querySelector(".landing-screen .prompt-box-mode-pill-indicator");
       const pulse = document.querySelector(".run-dot.running-pulse");
       return ws && send && pill && pulse
-        && getComputedStyle(ws).backgroundColor === previewBg
+        && getComputedStyle(ws).backgroundColor === workspaceBg
         && getComputedStyle(send).backgroundColor === "rgb(43, 102, 229)"
         && getComputedStyle(pill).backgroundColor === "rgb(43, 102, 229)"
         && getComputedStyle(pulse).backgroundColor === "rgb(43, 102, 229)";
-    }, bluePreview.sidebarBg);
+    }, activeWorkspaceBg);
     const blueStyles = await readHomeAccentStyles();
     assert.equal(blueStyles.attr, "blue");
-    assert.equal(blueStyles.wsBg, bluePreview.sidebarBg);
+    assert.equal(blueStyles.wsBg, activeWorkspaceBg);
     assert.equal(blueStyles.sendBg, bluePreview.sendBg);
 
     const expectedToolBorder = accent => page.evaluate(color => {
@@ -1957,7 +1959,7 @@ test("custom hex accent color validates input, updates preview, applies on save,
     await page.waitForFunction(expected => document.documentElement.dataset.accentColor === "custom"
       && getComputedStyle(document.querySelector(".run-dot.running-pulse")).backgroundColor === "rgb(225, 29, 72)"
       && getComputedStyle(document.documentElement).getPropertyValue("--user-bubble-bg").trim() === "#F1F5F9"
-      && getComputedStyle(document.querySelector(".project-workspace-item.active")).backgroundColor === expected, sidebarBg);
+      && getComputedStyle(document.querySelector(".project-workspace-item.active")).backgroundColor === expected, activeWorkspaceBg);
 
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.locator(".run-dot.running-pulse").waitFor();
@@ -1969,7 +1971,7 @@ test("custom hex accent color validates input, updates preview, applies on save,
         pulse: getComputedStyle(document.querySelector(".run-dot.running-pulse")).backgroundColor,
         wsBg: getComputedStyle(document.querySelector(".project-workspace-item.active")).backgroundColor,
       })),
-      { attr: "custom", hex: "#E11D48", secondary: "#F1F5F9", pulse: "rgb(225, 29, 72)", wsBg: sidebarBg },
+      { attr: "custom", hex: "#E11D48", secondary: "#F1F5F9", pulse: "rgb(225, 29, 72)", wsBg: activeWorkspaceBg },
     );
 
     // Resetting secondary to auto restores the auto-derived tint and clears the manual override.
@@ -1979,7 +1981,7 @@ test("custom hex accent color validates input, updates preview, applies on save,
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
     await page.waitForFunction(() => getComputedStyle(document.documentElement).getPropertyValue("--user-bubble-bg").trim() === "#FDEDF0");
-    assert.equal(await page.locator(".project-workspace-item.active").evaluate(el => getComputedStyle(el).backgroundColor), sidebarBg);
+    assert.equal(await page.locator(".project-workspace-item.active").evaluate(el => getComputedStyle(el).backgroundColor), activeWorkspaceBg);
     assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_custom_accent_secondary_hex_v1")), null);
     await page.locator(".sidebar-theme-btn").click();
     const pulse = () => page.locator(".run-dot.running-pulse").evaluate(el => getComputedStyle(el).backgroundColor);

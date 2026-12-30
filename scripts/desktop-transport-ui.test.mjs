@@ -510,7 +510,7 @@ test("browser mode keeps relative /api URLs, SSE path, localStorage settings, an
     assert.equal(await page.locator(".app-shell.is-tauri-macos").count(), 0);
     assert.equal(await page.locator(".app-shell.is-tauri-windows").count(), 0);
     assert.equal(await page.locator(".desktop-titlebar").count(), 0);
-    assert.deepEqual(await sectionGaps(page), [20, 10, 8]);
+    assert.deepEqual(await sectionGaps(page), [20, 10, 12]);
     assert.equal(
       await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--desktop-titlebar-inset").trim()),
       "0px",
@@ -1351,7 +1351,7 @@ test("macOS Tauri renders a transparent overlay titlebar over full-bleed backgro
     await titlebar.waitFor({ state: "visible" });
     await mac.page.locator(".desktop-titlebar-drag-region.macos-titlebar-drag-region[data-tauri-drag-region]").waitFor({ state: "visible" });
     assert.equal(await mac.page.locator(".desktop-window-controls").count(), 0);
-    assert.deepEqual(await sectionGaps(mac.page), [46, 11, 8]);
+    assert.deepEqual(await sectionGaps(mac.page), [46, 11, 12]);
 
     const macLayout = await mac.page.evaluate(() => {
       const bar = document.querySelector(".desktop-titlebar");
@@ -1438,7 +1438,7 @@ test("macOS Tauri renders a transparent overlay titlebar over full-bleed backgro
     // Entering macOS fullscreen collapses the titlebar and resets the inset to 0px.
     await mac.page.evaluate(() => window.__TEST_WINDOW__.setFullscreen(true));
     await titlebar.waitFor({ state: "hidden" });
-    assert.deepEqual(await sectionGaps(mac.page), [24, 11, 8]);
+    assert.deepEqual(await sectionGaps(mac.page), [24, 11, 12]);
     const fullscreenLayout = await mac.page.evaluate(() => {
       const sidebar = document.querySelector(".sidebar");
       const grid = document.querySelector(".landing-page-grid");
@@ -1536,7 +1536,7 @@ test("macOS Tauri renders a transparent overlay titlebar over full-bleed backgro
     await win.page.locator(".app-shell.is-tauri-windows").waitFor({ state: "visible" });
     const winTitlebar = win.page.locator(".desktop-titlebar.is-windows");
     await winTitlebar.waitFor({ state: "visible" });
-    assert.deepEqual(await sectionGaps(win.page), [20, 10, 8]);
+    assert.deepEqual(await sectionGaps(win.page), [20, 10, 12]);
     await win.page.locator(".desktop-titlebar-drag-region[data-tauri-drag-region]").waitFor({ state: "visible" });
     assert.equal(await win.page.locator(".app-shell.is-tauri-macos").count(), 0);
     assert.equal(await win.page.locator(".sidebar-resizer").getAttribute("aria-keyshortcuts"), null);
@@ -1598,7 +1598,7 @@ test("macOS Tauri renders a transparent overlay titlebar over full-bleed backgro
     assert.equal(await workbenchBorder(), "solid", "only the workbench draws a divider below the solid titlebar");
     await win.page.evaluate(() => window.__TEST_WINDOW__.setFullscreen(true));
     await winTitlebar.waitFor({ state: "hidden" });
-    assert.deepEqual(await sectionGaps(win.page), [20, 10, 8], "without a titlebar the logo uses the web inset");
+    assert.deepEqual(await sectionGaps(win.page), [20, 10, 12], "without a titlebar the logo uses the web inset");
     assert.equal(await workbenchBorder(), "none", "the divider disappears with the titlebar");
     assert.equal(await win.page.evaluate(() => window.__TEST_WINDOW__.state.shownShells.length), 1, "window state changes must not reveal the window again");
     assert.deepEqual(win.pageErrors, []);

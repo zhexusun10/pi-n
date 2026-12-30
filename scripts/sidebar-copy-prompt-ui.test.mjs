@@ -193,6 +193,7 @@ test("conversation multi-select exports Markdown or traces and confirms a batch 
     await card("a").click();
     await page.getByText("Selected: 1", { exact: true }).waitFor();
     assert.equal(await card("a").getAttribute("aria-pressed"), "true");
+    await expect(card("a").locator(".run-title-text")).toHaveCSS("font-weight", "400");
     assert.equal(await page.locator(".runs-list").evaluate(el => el.getBoundingClientRect().top), listTop);
     await button("Select all").click();
     assert.equal(await card("b").getAttribute("aria-pressed"), "true");
@@ -1679,9 +1680,11 @@ test("sidebar cards have 11px corners and sent bubbles match the conversation in
     await expect(conversation.locator(".run-title-text")).toHaveCSS("color", "rgb(44, 44, 44)");
     await expect(other.locator(".run-title-text")).toHaveCSS("color", "rgb(64, 64, 64)");
     await other.hover();
-    await expect(page.locator(".sidebar .nav-section.projects-label")).toHaveCSS("font-weight", "500");
+    await expect(page.locator(".sidebar-bottom-btn")).toHaveCSS("font-weight", "500");
     for (const heading of [".projects-label", ".runs-label"]) {
-      await expect(page.locator(`${heading} .sidebar-section-title`)).toHaveCSS("font-size", "13px");
+      const title = page.locator(`${heading} .sidebar-section-title`);
+      await expect(title).toHaveCSS("font-size", "13px");
+      await expect(title).toHaveCSS("font-weight", "500");
     }
     const headingGaps = await page.locator(".sidebar").evaluate(sidebar => {
       const rect = selector => sidebar.querySelector(selector).getBoundingClientRect();
@@ -1703,19 +1706,23 @@ test("sidebar cards have 11px corners and sent bubbles match the conversation in
     const add = await page.locator(".projects-label .sidebar-add-btn").boundingBox();
     const workspace = await page.locator(".project-workspace-item").first().boundingBox();
     assert.ok(add.y + add.height <= workspace.y, "Add does not overlap the first workspace");
-    await expect(page.locator(".project-workspace-item.active .proj-name-row strong")).toHaveCSS("font-weight", "500");
-    await expect(conversation.locator(".run-title-text")).toHaveCSS("font-weight", "500");
-    await expect(other.locator(".run-title-text")).toHaveCSS("font-weight", "500");
+    await expect(page.locator(".project-workspace-item.active .proj-name-row strong")).toHaveCSS("font-weight", "400");
+    await expect(conversation.locator(".run-title-text")).toHaveCSS("font-weight", "400");
+    await expect(other.locator(".run-title-text")).toHaveCSS("font-weight", "400");
     await expect(conversation.locator(".run-title-text")).toHaveCSS("color", "rgb(44, 44, 44)");
     await expect(other.locator(".run-title-text")).toHaveCSS("color", "rgb(44, 44, 44)");
-    for (const card of [page.locator(".sidebar .project-workspace-item.active"), conversation, other]) {
+    for (const [card, background] of [
+      [page.locator(".sidebar .project-workspace-item.active"), "rgb(246, 246, 246)"],
+      [conversation, "rgb(242, 242, 242)"],
+      [other, "rgb(246, 246, 246)"],
+    ]) {
       assert.equal(await radius(card), "11px");
       const colors = await card.evaluate(async element => {
         await Promise.allSettled(element.getAnimations().map(animation => animation.finished));
         const style = getComputedStyle(element);
         return [style.backgroundColor, style.borderColor, style.boxShadow];
       });
-      assert.deepEqual(colors, [card === other ? "rgb(246, 246, 246)" : "rgb(242, 242, 242)", "rgba(0, 0, 0, 0)", "none"],
+      assert.deepEqual(colors, [background, "rgba(0, 0, 0, 0)", "none"],
         "hovered and selected card backgrounds stay neutral without borders or shadows");
     }
   } finally { await context.close(); }
@@ -2100,7 +2107,7 @@ test("the Workspace chevron animates only the workspace list", { timeout: 30_000
       return heading.getBoundingClientRect().top - heading.previousElementSibling.getBoundingClientRect().bottom;
     });
     const openHeight = (await track.boundingBox()).height;
-    assert.equal(await headingGap(), 8);
+    assert.equal(await headingGap(), 12);
     await collapse.press("Enter");
     assert.equal(await expand.getAttribute("aria-expanded"), "false");
     assert.equal(await archive.count(), 0);
@@ -2114,7 +2121,7 @@ test("the Workspace chevron animates only the workspace list", { timeout: 30_000
     assert.ok(opening < openHeight && Math.abs(opened - openHeight) < 1, "the list animates back to its original height");
     assert.equal(await collapse.getAttribute("aria-expanded"), "true");
     assert.equal(await workspace.getAttribute("aria-current"), "true");
-    assert.equal(await headingGap(), 8);
+    assert.equal(await headingGap(), 12);
 
     await archive.click();
     await page.getByText("No archived workspaces", { exact: true }).waitFor();
@@ -3413,6 +3420,8 @@ test("pinning the top running conversation keeps its title steady and remembers 
       };
     };
     const regularPulse = await runningDot.evaluate(pulseStyle);
+    await expect(page.locator(".run-group-toggle").first()).toHaveCSS("font-weight", "500");
+    await expect(page.locator(".run-group-toggle").first()).toHaveCSS("color", "rgb(154, 154, 154)");
     assert.match(regularPulse.animation, /\bpulse-glow\b/);
     const alignment = await page.evaluate(() => {
       const rect = selector => document.querySelector(selector).getBoundingClientRect();

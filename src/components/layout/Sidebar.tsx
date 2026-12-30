@@ -8,7 +8,7 @@ import { readStorageString, STORAGE_KEYS, storedPinColor, writeStorageString } f
 import { toggleDarkMode, useCompileModeHidden, useDarkMode, useThemePreference } from "../../services/displayPreferences";
 import { AddWorkspaceButton } from "./AddWorkspaceButton";
 import { SidebarFrame, type SidebarCollapse } from "./SidebarFrame";
-import { CARD_GAP } from "./sidebarCardMetrics";
+import { CARD_GAP, CARD_HEIGHT } from "./sidebarCardMetrics";
 import { ProviderUsageRings } from "./ProviderUsageRings";
 import type { RunIndicator } from "../../services/runIndicators";
 import { groupSidebarRuns } from "../../features/conversation/sidebarGroups";
@@ -1003,7 +1003,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
           if (oldTop === undefined || newTop === undefined) continue;
           const oldVisualY = oldTop - scrollTop;
           const newVisualY = newTop - scrollTop;
-          const cardHeight = windowTops ? 35 : card.offsetHeight || 35;
+          const cardHeight = windowTops ? CARD_HEIGHT : card.offsetHeight || CARD_HEIGHT;
           if (listHeight > 0 && (oldVisualY + cardHeight < 0 || oldVisualY > listHeight) &&
             (newVisualY + cardHeight < 0 || newVisualY > listHeight)) {
             continue;

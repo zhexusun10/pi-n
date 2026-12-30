@@ -633,7 +633,7 @@ test("working indicator and footer controls follow the message stream bottom ins
     const refresh = menu.getByRole('menuitem', { name: '刷新Git状态', exact: true });
     const cardHeight = () => card.evaluate(el => el.getBoundingClientRect().height);
     const initialHeight = await cardHeight();
-    assert.equal(initialHeight, 35);
+    assert.equal(initialHeight, 31);
     assert.deepEqual(await card.evaluate(el => ['.proj-name-row strong', '.proj-branch-name', '.proj-branch-detail']
       .map(selector => getComputedStyle(el.querySelector(selector)).fontSize)), ['14px', '12px', '12px']);
     const preview = page.getByRole('tooltip');

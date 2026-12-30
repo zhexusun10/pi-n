@@ -526,7 +526,6 @@
   gap: 6px;
   width: min(var(--sidebar-content-width, 230px), 100%);
   min-width: 0;
-  min-height: var(--run-card-height);
   flex-shrink: 0;
   box-sizing: border-box;
   text-align: left;

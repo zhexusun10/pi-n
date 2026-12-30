@@ -1424,7 +1424,7 @@ test("sidebar titles truncate on one line while composer CJK prose wraps cleanly
   });
   try {
     const pitch = await page.locator(".runs-list .run-item").evaluateAll(([first, second]) => second.offsetTop - first.offsetTop);
-    assert.equal(pitch, 37, "35px conversation cards have a 2px gap");
+    assert.equal(pitch, 33, "31px conversation cards have a 2px gap");
     for (const title of [prose, url]) {
       const label = page.getByRole("button", { name: title, exact: true }).locator(".run-title-text");
       const layout = await label.evaluate(element => {
@@ -1642,6 +1642,12 @@ test("sidebar cards have 11px corners and sent bubbles match the conversation in
     await expect(page.locator(".sidebar-bottom-btn")).toHaveCSS("font-size", "13px");
     await expect(page.locator(".sidebar-theme-btn")).toHaveCSS("height", "26px");
     const other = page.locator('.run-item[data-run-id="b"]');
+    for (const card of [page.locator(".project-workspace-item").first(), conversation, other]) {
+      assert.deepEqual(await card.evaluate(el => {
+        const style = getComputedStyle(el);
+        return [el.getBoundingClientRect().height, style.paddingTop, style.paddingBottom];
+      }), [31, "4px", "4px"], "workspace and conversation cards share the same height and vertical padding");
+    }
     await conversation.hover();
     await expect(conversation.locator(".run-title-text")).toHaveCSS("color", "rgb(44, 44, 44)");
     await expect(other.locator(".run-title-text")).toHaveCSS("color", "rgb(64, 64, 64)");
@@ -3838,7 +3844,7 @@ test("workspace and conversation cards can be reordered by dragging without acci
     assert.deepEqual(await runOrder(), ["p2", "p1", "u2", "u1"]);
 
     // 6. When a list overflows (with or without classic scrollbars), right shadow headroom stays symmetric.
-    await page.setViewportSize({ width: 1280, height: 420 });
+    await page.setViewportSize({ width: 1280, height: 390 });
     await page.waitForFunction(() => {
       const list = document.querySelector(".projects-list");
       return list && list.scrollHeight > list.clientHeight && list.getAnimations().length === 0;

@@ -144,7 +144,7 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
       assert.equal(workspace.scrollable, true, "additional workspaces remain scrollable");
       if (height === 800) {
         assert.equal(workspace.visible, 4, "four workspaces fit at desktop height");
-        assert.equal(workspace.height, 146, "four 35px cards with three 2px gaps");
+        assert.equal(workspace.height, 130, "four 31px cards with three 2px gaps");
         const exactFit = await page.locator(".projects-list").evaluate(list => {
           const extra = [...list.querySelectorAll(".project-workspace-item")].slice(4);
           extra.forEach(card => { card.style.display = "none"; });

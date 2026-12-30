@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Refreshed the English and Chinese README screenshots for macOS, Windows and Radius in both themes to show the updated sidebar. The token comparison now shows the previously published Piⁿ readings in the current UI.
-- Sidebar cards now have 2px between them within a group and 8px before the next group heading. Collapsing Workspaces leaves 4px before the Conversation header.
+- Workspace and conversation cards now share a fixed 31px height with 4px of padding above and below the text. Sidebar cards have 2px between them within a group and 8px before the next group heading. Collapsing Workspaces leaves 4px before the Conversation header.
 - The sidebar logo is now 23×19px with an 11px gap before the Workspace header on all clients. On Windows and the web, the logo is centered between the top of the sidebar and the Workspace text, with 19px on either side.
 - On macOS, the window controls now sit 2px lower and align with the left edge of the sidebar logo and titles.
 - On phones using Radius, the sidebar slides over the workbench without resizing it. Tapping outside closes it without activating the workbench underneath.

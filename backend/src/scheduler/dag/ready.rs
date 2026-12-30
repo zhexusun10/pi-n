@@ -53,9 +53,10 @@ pub(in crate::scheduler) fn decide(
         }
     }
     let mut blocked = Vec::new();
+    let mut traversed = BTreeSet::new();
     while !frontier.is_empty() {
         let mut wave = Vec::new();
-        for name in frontier.drain(..) {
+        while let Some(name) = frontier.pop() {
             for child in compiled.children(name) {
                 let child = child.as_str();
                 if standalone(child) {
@@ -63,6 +64,13 @@ pub(in crate::scheduler) fn decide(
                 }
                 if let Some(index) = candidates.remove(child) {
                     wave.push((index, child));
+                } else if state.nodes[child].status == NodePhase::Completed
+                    && !busy.contains(child)
+                    && traversed.insert(child)
+                {
+                    // As in unready_graph_inputs, a completed result is provisional
+                    // while its upstream is unfinished. Keep it, but block its readers.
+                    frontier.push(child);
                 }
             }
         }

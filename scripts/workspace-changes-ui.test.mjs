@@ -62,6 +62,50 @@ for (const mode of ["serial", "node"]) {
   });
 }
 
+test("Markdown opens as a document, toggles source locally and keeps the matched diff available", async () => {
+  const { page, context, errors } = await fixture("planner&cards=1", undefined, () => changesResult(["docs/Guide.MARKDOWN"]));
+  try {
+    const requests = [];
+    await page.route("**/api/get_workspace_file_preview", route => {
+      const { path } = route.request().postDataJSON();
+      requests.push(path);
+      const content = path === "docs/Guide.MARKDOWN"
+        ? "# Guide\r\n\r\nRead **this**. [Next](./next.md) [Jump](#more-info)\r\n\r\n| Key | Value |\n| --- | --- |\n| A | B |\n\n```js\nlet a = 1;\n```\n\n" + "Text\n\n".repeat(40) + "## More info"
+        : "# Next page";
+      return route.fulfill({ json: { result: { path, content } } });
+    });
+    await page.evaluate(() => window.changesAudit.setPlannerItems([
+      { id: "doc", type: "text", role: "assistant", status: "success", content: "Guide.MARKDOWN" },
+    ]));
+    await page.getByRole("link", { name: "Guide.MARKDOWN" }).click();
+    const preview = page.getByTestId("workspace-file-preview");
+    const reader = preview.getByRole("article", { name: "Markdown reader" });
+    await expect(reader.getByRole("heading", { name: "Guide" })).toBeInViewport();
+    await expect(reader.locator("strong")).toHaveText("this");
+    await expect(reader.getByRole("cell", { name: "B" })).toBeVisible();
+    await expect(reader.locator("pre code")).toHaveText("let a = 1;");
+    await expect(preview.locator(".diff-line")).toHaveCount(0);
+    assert.equal(requests.at(-1), "docs/Guide.MARKDOWN");
+    const initialReads = requests.length;
+    await preview.getByRole("button", { name: "View source" }).click();
+    await expect(preview.locator('[data-line="1"] .diff-line-code')).toHaveText("# Guide");
+    await preview.getByRole("button", { name: "Open Markdown reader" }).click();
+    await expect(reader).toBeVisible();
+    assert.equal(requests.length, initialReads, "switching views reuses the loaded document");
+    await reader.getByRole("link", { name: "Jump" }).click();
+    await expect(reader.getByRole("heading", { name: "More info" })).toBeInViewport();
+    assert.equal(new URL(page.url()).hash, "");
+    await reader.getByRole("link", { name: "Next" }).press("Enter");
+    await expect(reader.getByRole("heading", { name: "Next page" })).toBeVisible();
+    assert.equal(requests.at(-1), "docs/next.md");
+    await page.getByRole("link", { name: "Guide.MARKDOWN" }).click();
+    await expect(reader.getByRole("heading", { name: "Guide" })).toBeVisible();
+    await preview.getByRole("button", { name: "File changes" }).click();
+    await expect(page.locator('[data-file-path="docs/Guide.MARKDOWN"]').getByTestId("changed-file-diff")).toBeInViewport();
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("Markdown links use the node's own change scope for lookup and diff", async () => {
   const text = "legacy.ts other.ts";
   const content = JSON.stringify({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } }) + "\n";
@@ -288,6 +332,11 @@ test("Planner file preview retries in place and closes back to the conversation 
     } } }));
     await preview.getByRole("button", { name: "Retry" }).click();
     await expect(preview.locator('[data-line="2"] .diff-line-code')).toHaveText("<script>throw new Error('unsafe')</script>");
+    await preview.getByRole("button", { name: "Open Markdown reader" }).click();
+    await expect(preview.getByRole("heading", { name: "Guide" })).toBeInViewport();
+    await expect(preview.locator("script")).toHaveCount(0);
+    await preview.getByRole("button", { name: "View source" }).click();
+    await expect(preview.locator('[aria-current="location"]')).toHaveAttribute("data-line", "2");
     await preview.getByRole("button", { name: "Close file preview" }).click();
     await expect(page.getByRole("link", { name: "Guide (line 2)" })).toBeVisible();
     assert.deepEqual(errors, []);

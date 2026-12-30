@@ -168,10 +168,6 @@
   display: flex;
 }
 
-.has-desktop-titlebar .is-tauri-macos .main-view-stage > .graph-pane-presence {
-  --workbench-header-height: 38px;
-}
-
 .main-view-stage > .landing-screen:has(+ .graph-pane-presence) {
   position: relative;
   flex: none;
@@ -650,6 +646,30 @@
 
 .changes-panel-truncated-hint {
   color: var(--text-tertiary);
+}
+
+.markdown-reader {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  scrollbar-gutter: stable;
+  padding: 20px clamp(16px, 4%, 36px) 48px;
+}
+
+.markdown-reader .markdown-content {
+  --markdown-block-gap: 14px;
+  --markdown-heading-gap: 24px;
+  max-width: 76ch;
+  margin-inline: auto;
+  font-size: 15px;
+  font-weight: var(--font-weight-regular);
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.markdown-reader :is(h1, h2) {
+  padding-bottom: 0.3em;
+  border-bottom: var(--border-width) solid var(--border-subtle);
 }
 
 /* Single-file previews scroll independently and show line numbers instead of diff signs. */

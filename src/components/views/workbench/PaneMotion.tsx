@@ -1,6 +1,7 @@
 import React, { useRef, useEffect } from "react";
 import { motion, useAnimationControls, useIsPresent } from "motion/react";
 import { t } from "../../../i18n";
+import { reserveRightToolbar } from "../../layout/DesktopTitlebar";
 
 export function PaneResizer({ isResizing, reduceMotion, splitRatio, label, resizerRef, onStartResize, onResizeKeyDown, onResetResizer }: {
   isResizing: boolean;
@@ -59,6 +60,11 @@ function useFooterReveal(token: string, disabled: boolean | null, keyframes: Rec
 export function GraphPanePresence({ children }: { children: React.ReactNode }) {
   const present = useIsPresent();
   return <div className="graph-pane-presence" inert={!present} aria-hidden={!present || undefined}>{children}</div>;
+}
+
+export function GraphPaneAperture({ children }: { children: React.ReactNode }) {
+  const present = useIsPresent();
+  return <div className="graph-pane-aperture" ref={present ? reserveRightToolbar : undefined}>{children}</div>;
 }
 
 /** GPU-composited slide/fade layer for Changes over the Topology Graph so

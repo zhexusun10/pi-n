@@ -847,6 +847,32 @@ test("Planner Markdown exports the selected branch while raw traces retain the f
   } finally { await context.close(); }
 });
 
+test("Direct-only workspaces keep Direct branches but hide both Switch to Compile actions", async () => {
+  const log = JSON.stringify({ type: "message", id: "reply", message: {
+    role: "assistant", timestamp: 10, stopReason: "stop", content: [{ type: "text", text: "Done" }] } }) + "\n";
+  const direct = { ...snapshot("a", "Opening"), graph: { nodes: [{ id: "task", task: "Opening" }], edges: [] },
+    nodes: { task: { status: "completed", revision: 1 } },
+    executions: [{ id: "source", node: "task", startedAt: 1, completedAt: 11, status: "completed", outputBytes: log.length }] };
+  const { context, page } = await openApp(async (route, command, body) => {
+    let result;
+    if (command === "repository_status") result = { repository, valid: true, directOnly: true };
+    else if (["snapshot", "history"].includes(command)) result = direct;
+    else if (command === "get_execution_output") result = { runId: body.runId, executionId: body.executionId,
+      content: log, startOffset: 0, nextOffset: log.length, totalBytes: log.length, complete: true, running: false, status: "completed" };
+    else return false;
+    await route.fulfill({ json: { result } }); return true;
+  }, "zh-CN");
+  try {
+    const card = page.locator('.run-item[data-run-id="a"]');
+    await card.click();
+    await expect(page.getByRole("button", { name: "分支", exact: true })).toHaveCount(1);
+    await expect(page.getByRole("button", { name: "转到 Compile" })).toHaveCount(0);
+    await card.click({ button: "right" });
+    await expect(page.getByRole("menuitem", { name: "创建分支" })).toBeVisible();
+    await expect(page.getByRole("menuitem", { name: "转到 Compile" })).toHaveCount(0);
+  } finally { await context.close(); }
+});
+
 test("switch to Compile from a Direct reply or the sidebar and continue with the Planner", { timeout: 30_000 }, async () => {
   const answer = (id, timestamp, text) => JSON.stringify({ type: "message", id, message: {
     role: "assistant", timestamp, stopReason: "stop", content: [{ type: "text", text }] } }) + "\n";
@@ -1198,7 +1224,7 @@ test("the sidebar edge resizes live and remembers its width across collapse and 
     const expand = page.getByRole("button", { name: "Expand sidebar" });
     const width = () => sidebar.evaluate(el => el.getBoundingClientRect().width);
     const initial = await width();
-    assert.equal(Math.round(initial), 282);
+    assert.equal(Math.round(initial), 268);
     assert.equal(await sidebar.locator(".sidebar-brand-row button").count(), 0);
     assert.equal(await edge.getAttribute("title"), null);
     assert.equal(await edge.evaluate(el => el.tabIndex), -1);
@@ -1208,7 +1234,7 @@ test("the sidebar edge resizes live and remembers its width across collapse and 
     };
     await startDrag();
     await page.mouse.move(450, 200, { steps: 4 });
-    await expect.poll(width, { message: "the limit is 20% above the responsive default" }).toBeCloseTo(338.2, 1);
+    await expect.poll(width, { message: "the limit is 20% above the responsive default" }).toBeCloseTo(321.29, 1);
     await page.mouse.move(90, 240, { steps: 3 });
     await expect.poll(width).toBe(90);
     await page.mouse.move(80, 240);
@@ -1262,26 +1288,27 @@ test("the sidebar edge resizes live and remembers its width across collapse and 
     await edge.dblclick();
     assert.equal(await width(), initial, "double-click restores automatic sizing");
     await page.setViewportSize({ width: 1920, height: 720 });
-    assert.equal(await width(), 332.5);
+    assert.equal(await width(), 315.875);
     await startDrag();
     await page.mouse.move(350, 200);
     await page.mouse.up();
     assert.equal(await width(), 350);
     await page.setViewportSize({ width: 900, height: 720 });
-    assert.ok(Math.abs(await width() - 319.2) < 0.02, "a saved width never overrides a smaller system maximum");
+    assert.ok(Math.abs(await width() - 303.24) < 0.02, "a saved width never overrides a smaller system maximum");
     await page.setViewportSize({ width: 1920, height: 720 });
     assert.equal(await width(), 350, "the narrower window does not overwrite the user's width");
     await startDrag();
     await page.mouse.move(500, 200);
     await page.mouse.up();
-    assert.equal(await width(), 399);
+    const maximum = await width();
+    assert.ok(Math.abs(maximum - 379.05) < 0.02);
     await page.reload({ waitUntil: "domcontentloaded" });
     await edge.waitFor();
-    assert.equal(await width(), 399, "the maximum width also persists across restarts");
+    assert.equal(await width(), maximum, "the maximum width also persists across restarts");
     await page.setViewportSize({ width: 3840, height: 720 });
-    assert.equal(await width(), 399, "dragging past the limit saves only the visible width");
+    assert.equal(await width(), maximum, "dragging past the limit saves only the visible width");
     await edge.dblclick();
-    assert.equal(await width(), 475, "double-click restores the responsive default");
+    assert.equal(await width(), 451.25, "double-click restores the responsive default");
     assert.deepEqual(errors, []);
   } finally { await context.close(); }
 });
@@ -3391,7 +3418,8 @@ test("pinning the top running conversation keeps its title steady and remembers 
       const rect = selector => document.querySelector(selector).getBoundingClientRect();
       const center = selector => { const box = rect(selector); return box.left + box.width / 2; };
       return {
-        addInset: rect('.sidebar').right - rect('.runs-label .sidebar-add-btn svg').right,
+        actionInsets: [...document.querySelectorAll('.sidebar-add-btn svg, .sidebar-theme-btn svg')]
+          .map(el => rect('.sidebar').right - el.getBoundingClientRect().right),
         titles: [...document.querySelectorAll('.sidebar-brand-row svg, .sidebar-section-title, .proj-name-row strong, .run-group-toggle, .run-title-text, .sidebar-bottom-btn svg')]
           .map(el => el.getBoundingClientRect().left - rect('.sidebar').left),
         icons: ['.run-dot-slot', '.runs-label .sidebar-add-btn', '.projects-label .sidebar-add-btn'].map(center),
@@ -3403,11 +3431,10 @@ test("pinning the top running conversation keeps its title steady and remembers 
         }),
       };
     });
-    // The 17px plus extends half a pixel past the 19px title inset.
-    assert.equal(alignment.addInset, 18.5);
-    assert.ok(alignment.titles.every(x => Math.abs(x - 19) < 0.5), JSON.stringify(alignment));
+    assert.deepEqual(alignment.actionInsets, [16, 16, 16]);
+    assert.ok(alignment.titles.every(x => Math.abs(x - 16) < 0.5), JSON.stringify(alignment));
     for (const [left, right] of alignment.insets) {
-      assert.ok(Math.abs(left - 9) < 0.5 && Math.abs(right - left) < 0.01, JSON.stringify(alignment.insets));
+      assert.ok(Math.abs(left - 8) < 0.5 && Math.abs(right - left) < 0.01, JSON.stringify(alignment.insets));
     }
     assert.ok(Math.max(...alignment.icons) - Math.min(...alignment.icons) < 1, JSON.stringify(alignment));
     await first.click({ button: "right" });

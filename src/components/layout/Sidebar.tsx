@@ -5,7 +5,7 @@ import { AnimatePresence, motion, useIsPresent, useReducedMotion } from "motion/
 import { Plus, Settings2, Moon, Sun, Trash2, Copy, Hash, Split, Forward, createLucideIcon, RotateCcw, Search, Pin, PinOff, Check, ChevronDown, FileDiff } from "lucide-react";
 import { DEFAULT_PIN_DOT_COLOR, PIN_DOT_COLORS, type PinDotColor, type PlanMode, type ProjectItem, type WorkspaceDirectory } from "../../types";
 import { readStorageString, STORAGE_KEYS, storedPinColor, writeStorageString } from "../../services/appStorage";
-import { toggleDarkMode, useCompileModeHidden, useDarkMode, useThemePreference } from "../../services/displayPreferences";
+import { toggleDarkMode, useDarkMode, useThemePreference } from "../../services/displayPreferences";
 import { AddWorkspaceButton } from "./AddWorkspaceButton";
 import { SidebarFrame, type SidebarCollapse } from "./SidebarFrame";
 import { CARD_GAP, CARD_HEIGHT } from "./sidebarCardMetrics";
@@ -522,6 +522,7 @@ interface SidebarProps {
   onLoadRun: (runId: string) => void;
   onCopyRunPrompt: (runId: string, provisionalPrompt?: string) => void;
   onBranchRun?: BranchRun;
+  allowCompileBranch: boolean;
   onCancelPendingPromptCopy: () => void;
   onPinRun?: (runId: string, color: PinDotColor) => void;
   onUnpinRun?: (runId: string) => void;
@@ -634,6 +635,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
   onLoadRun,
   onCopyRunPrompt,
   onBranchRun,
+  allowCompileBranch,
   onCancelPendingPromptCopy,
   onPinRun,
   onUnpinRun,
@@ -1272,7 +1274,6 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       <span>{t("本地变更")}</span>
     </button>
   );
-  const hideCompileMode = useCompileModeHidden();
   const isMenuRunArchived = Boolean(runContextMenu && archivedRunIds?.has(runContextMenu.runId));
   const isMenuRunPending = Boolean(runContextMenu?.runId.startsWith("pending-"));
   const menuRunPinColor = runContextMenu && !isMenuRunArchived ? pinnedRuns[runContextMenu.runId] : undefined;
@@ -1581,7 +1582,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             <span>{t("复制提示词")}</span>
           </button>
           {onBranchRun && runModes[runContextMenu.runId] === "serial" &&
-            (["serial", "graph"] as const).map(mode => mode === "graph" && hideCompileMode ? null : (
+            (["serial", "graph"] as const).map(mode => mode === "graph" && !allowCompileBranch ? null : (
               <button
                 key={mode}
                 type="button"

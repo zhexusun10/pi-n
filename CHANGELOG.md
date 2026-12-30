@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.3] - 2026-12-30
+
+### Added
+
+- Markdown file links now open in a reader with a source toggle, even for changed files. Links to a specific line still open the source at that line.
+
+### Changed
+
+- Softened the shadow on the active composer send button.
+- On macOS, the file changes, preview, and execution graph toolbars center their full-size controls between the window edge and the bottom border. The split divider fades smoothly through the 12px drag strip to the window edge.
+- The sidebar is 5% narrower by default. Labels and action icons now sit 16px from their respective edges. The macOS window controls align with the new left margin. On the web and Windows, the logo sits 1px lower to balance the space above and below it.
+
+### Fixed
+
+- When GitHub cannot assign an Apple Silicon runner, release CI retries native verification once on a different macOS image without rebuilding the packages.
+- The Fast lightning icon no longer flickers when changing the model’s thinking level.
+- New integrated terminals no longer restore the launching macOS Terminal session.
+- Direct conversations on the system desktop can still branch, but no longer offer or create unusable Compile conversations.
+- Compile now marks downstream tasks as blocked when an upstream follow-up fails, even if a completed task sits between them. Retrying the follow-up keeps that completed result.
+
 ## [3.0.2] - 2026-12-30
 
 ### Changed

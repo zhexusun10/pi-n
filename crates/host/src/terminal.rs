@@ -275,9 +275,7 @@ impl TerminalManager {
             configure_terminal_path(&mut cmd, &path)?;
         }
         cmd.cwd(&cwd);
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("PI_N_TERMINAL", "1");
+        configure_terminal_identity(&mut cmd);
         #[cfg(unix)]
         if std::env::var_os("LANG").is_none() {
             cmd.env("LANG", "en_US.UTF-8");
@@ -631,6 +629,16 @@ fn find_executable_in_path(candidate: &str) -> Option<PathBuf> {
     None
 }
 
+fn configure_terminal_identity(cmd: &mut CommandBuilder) {
+    // macOS shell startup uses the launcher's identity to restore its session.
+    cmd.env_remove("TERM_SESSION_ID");
+    cmd.env_remove("TERM_PROGRAM_VERSION");
+    cmd.env("TERM_PROGRAM", "pi-n");
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("PI_N_TERMINAL", "1");
+}
+
 pub fn resolve_default_shell() -> (String, Vec<String>, String) {
     #[cfg(target_os = "windows")]
     {
@@ -695,6 +703,20 @@ pub use crate::codec::encode_base64_std;
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn terminal_does_not_inherit_launcher_session() {
+        let mut cmd = CommandBuilder::new("shell");
+        cmd.env("TERM_PROGRAM", "Apple_Terminal");
+        cmd.env("TERM_PROGRAM_VERSION", "123");
+        cmd.env("TERM_SESSION_ID", "launcher-session");
+
+        configure_terminal_identity(&mut cmd);
+
+        assert_eq!(cmd.get_env("TERM_PROGRAM").unwrap(), "pi-n");
+        assert!(cmd.get_env("TERM_PROGRAM_VERSION").is_none());
+        assert!(cmd.get_env("TERM_SESSION_ID").is_none());
+    }
 
     #[derive(Default)]
     struct TestSink {

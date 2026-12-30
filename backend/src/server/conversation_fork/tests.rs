@@ -16,6 +16,10 @@ fn reply(id: &str, parent: &str, time: u64, text: &str) -> String {
 fn source() -> (tempfile::TempDir, Runtime, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("project");
+    source_in(temp, repo)
+}
+
+fn source_in(temp: tempfile::TempDir, repo: PathBuf) -> (tempfile::TempDir, Runtime, PathBuf) {
     fs::create_dir(&repo).unwrap();
     let mut runtime = Runtime::open(&temp.path().join("data")).unwrap();
     let config = serde_json::from_value(json!({"repository":repo, "model":"test/model"})).unwrap();
@@ -63,6 +67,32 @@ fn service(runtime: Runtime) -> Arc<Service> {
         drive_signal: (Mutex::new(0), Condvar::new()),
         planning: AtomicBool::new(false),
     })
+}
+
+#[test]
+fn direct_desktop_allows_branches_but_rejects_compile_before_import() {
+    // Isolate desktop discovery from other tests and the user's real home.
+    const MARKER: &str = "PI_N_TEST_FORK_HOME";
+    let Some(home) = std::env::var_os(MARKER) else {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "server::conversation_fork::tests::direct_desktop_allows_branches_but_rejects_compile_before_import"])
+            .env(MARKER, &home)
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .status().unwrap();
+        assert!(status.success() && home.join("Desktop").is_dir());
+        return;
+    };
+    let desktop = PathBuf::from(home).join("Desktop");
+    let (_temp, runtime, _) = source_in(tempfile::tempdir().unwrap(), desktop.clone());
+    let expected = crate::workspace::validate_compile_workspace(&desktop).unwrap_err();
+    let before = runtime.store.runs().unwrap();
+    assert_eq!(import(&runtime, None, "graph").err(), Some(expected));
+    assert_eq!(runtime.store.runs().unwrap(), before);
+    assert!(!runtime.root.join("planner-sessions").exists());
+    assert!(import(&runtime, None, "serial").unwrap().is_direct());
 }
 
 #[test]

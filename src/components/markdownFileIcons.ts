@@ -30,7 +30,7 @@ const byExtension = new Map(Object.entries({
   sh: "console", bash: "console", zsh: "console", fish: "console", bat: "console", ps1: "powershell",
   json: "json", jsonc: "json", json5: "json", jsonl: "json", yaml: "yaml", yml: "yaml", toml: "toml_light",
   xml: "xml", sql: "database", graphql: "graphql", proto: "proto", csv: "table", tsv: "table",
-  md: "markdown", mdx: "mdx", txt: "document", rst: "document", pdf: "pdf", log: "log", diff: "diff",
+  md: "markdown", markdown: "markdown", mdx: "mdx", txt: "document", rst: "document", pdf: "pdf", log: "log", diff: "diff",
   patch: "diff", ini: "settings", cfg: "settings", conf: "settings", gradle: "gradle", lock: "lock",
   png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", ico: "image",
   bmp: "image", avif: "image", tif: "image", tiff: "image", heic: "image", heif: "image", svg: "svg",

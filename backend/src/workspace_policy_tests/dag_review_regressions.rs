@@ -292,24 +292,32 @@ fn standalone_retry_unblocks_new_graph_work_without_restarting_completed_childre
     assert!(rt.jobs().unwrap().is_empty());
 
     let revised = planned(
-        &["owner", "old", "new", "end"],
+        &["owner", "old", "new", "indirect", "end"],
         &[],
-        &[("owner", "old"), ("owner", "new"), ("new", "end")],
+        &[("owner", "old"), ("owner", "new"), ("old", "indirect"), ("indirect", "end")],
     );
     rt.revise_graph(revised, PlanningSummary::default())
         .unwrap();
     assert!(rt.jobs().unwrap().is_empty());
-    assert_eq!(rt.state.nodes["end"].status, "blocked");
+    for state in [&rt.state, &rt.store.load(&rt.state.run_id).unwrap()] {
+        assert_eq!(state.nodes["old"].status, "completed");
+        for name in ["new", "indirect", "end"] {
+            assert!(state.nodes[name].dependency_blocked(), "{name}: {}", state.nodes[name].status);
+        }
+    }
     rt.resume_node("owner").unwrap();
     let retry = rt.jobs().unwrap().remove(0);
     assert!(rt.state.is_standalone(&retry.execution));
     finish_shared(&mut rt, &retry, "");
-    for name in ["new", "end"] {
-        let jobs = rt.jobs().unwrap();
-        assert_eq!(jobs.len(), 1, "{name} should be unblocked");
-        assert_eq!(jobs[0].execution.node, name);
-        finish_shared(&mut rt, &jobs[0], "");
+    let jobs = rt.jobs().unwrap();
+    assert_eq!(jobs.iter().map(|job| job.execution.node.as_str()).collect::<Vec<_>>(), ["new", "indirect"]);
+    for job in jobs {
+        finish_shared(&mut rt, &job, "");
     }
+    let jobs = rt.jobs().unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].execution.node, "end");
+    finish_shared(&mut rt, &jobs[0], "");
     assert!(rt.jobs().unwrap().is_empty());
     assert_eq!(rt.state.phase, "completed");
 }

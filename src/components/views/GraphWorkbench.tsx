@@ -16,6 +16,7 @@ import type {
 } from "../../types";
 import type { PlannerStreamState } from "../../services/plannerStream";
 import { plannerInputView, planningErrorForDisplay } from "../../services/planningRecovery";
+import { isMarkdownDocument } from "../../services/markdownFileReferences";
 import { referencedFileChange, type FileChangeSelection } from "../../services/referencedFileChange";
 import { ComposerDrafts } from "../../services/composerDrafts";
 import { conversationCursor, executionDestination, plannerDestination } from "../../features/conversation/domain/composerTarget";
@@ -185,11 +186,11 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   const [graphPane, setGraphPane] = useState({ collapsed: false, generation: 0 });
   const [changesPaneRunKey, setChangesPaneRunKey] = useState<string | null>(null);
   const [reference, setReference] = useState<{
-    file: FilePreviewRequest; change?: FileChangeSelection; view: string; returnToChanges: boolean;
+    file: FilePreviewRequest; change?: FileChangeSelection; mode: "preview" | "diff"; view: string; returnToChanges: boolean;
   } | null>(null);
   const lookup = useRef<AbortController | null>(null);
   const target = reference?.view === conversationViewKey && reference.file.runId === state.runId ? reference : null;
-  const previewFile = target?.change ? undefined : target?.file;
+  const previewFile = target?.mode === "preview" ? target.file : undefined;
   const [rightPaneClosingRunKey, setRightPaneClosingRunKey] = useState<string | null>(null);
   const [changesOverlaySettled, setChangesOverlaySettled] = useState(false);
   const graphPaneNeedsFocus = useRef(false);
@@ -316,7 +317,7 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   });
   const fileReview = useFileReviewPane({ state, node: nodeView ? selectedNode.id : undefined, attempts,
     working: nodeView ? node.isSelectedNodeWorking : serial.isMainViewWorking || controls.working,
-    showing: showingRunChanges, openFile: props.onOpenFile, selection: target?.change });
+    showing: showingRunChanges, openFile: props.onOpenFile, selection: previewFile ? undefined : target?.change });
   const [openDetailsView, setOpenDetailsView] = useState<string | null>(null);
   const toggleDetailsPanel = useCallback(() => {
     setOpenDetailsView(current => current === conversationViewKey ? null : conversationViewKey);
@@ -344,8 +345,17 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
       const change = await referencedFileChange(state, fileReview, file.path, abort.signal, file.executionId).catch(() => undefined);
       if (abort.signal.aborted) return;
       if (change) localReview?.onClose();
-      setReference({ file, change: change && { item: change, orderVersion: fileReview.orderVersion }, view: conversationViewKey,
-        returnToChanges: showingChangesPane && (!previewFile || !!target?.returnToChanges) });
+      // Read the current document even when it has a diff. Keep the resolved
+      // change so the File changes action can still reveal that exact row.
+      const readDocument = change && change.status !== "deleted" && isMarkdownDocument(change.path);
+      setReference({
+        file: readDocument ? { ...file, path: change.path } : file,
+        mode: change && !readDocument ? "diff" : "preview",
+        change: change && { item: change, orderVersion: fileReview.orderVersion }, view: conversationViewKey,
+        returnToChanges: showingChangesPane && (!previewFile || !!target?.returnToChanges),
+      });
+    } else if (previewFile && target?.change && !localReview) {
+      setReference({ ...target, mode: "diff" });
     } else {
       setReference(null);
     }

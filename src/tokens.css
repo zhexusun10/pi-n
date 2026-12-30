@@ -142,7 +142,7 @@
   --composer-accent-hover: var(--brand-hover);
   --composer-accent-subtle: var(--brand-subtle);
   --composer-accent-border: var(--brand-border);
-  --composer-accent-shadow: 0 0 8px rgb(var(--shadow-rgb) / 0.35);
+  --composer-accent-shadow: 0 0 6px rgb(var(--shadow-rgb) / 0.18);
   --composer-pill-shadow: 0 1px 3px rgb(var(--shadow-rgb) / 0.35);
   --composer-drag-shadow: 0 0 0 2px var(--brand-border), 0 0 24px rgb(var(--shadow-rgb) / 0.15);
   --composer-banner-border: rgba(59, 130, 246, 0.25);
@@ -188,7 +188,6 @@
   --composer-accent-hover: var(--brand-hover);
   --composer-accent-subtle: var(--brand-subtle);
   --composer-accent-border: var(--brand-border);
-  --composer-accent-shadow: 0 0 8px rgb(var(--shadow-rgb) / 0.3);
   --composer-pill-shadow: 0 1px 3px rgb(var(--shadow-rgb) / 0.25);
   --composer-drag-shadow: 0 0 0 2px rgb(var(--black-accent-rgb) / 0.16), 0 0 24px rgb(var(--shadow-rgb) / 0.1);
   --composer-banner-border: rgb(var(--black-accent-rgb) / 0.18);

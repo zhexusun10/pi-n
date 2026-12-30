@@ -318,7 +318,9 @@ jobs:
   verify-arm64:
     name: Execute cross-built artifacts on Apple Silicon
     needs: build-release
-    runs-on: macos-26
+    # Retry on a different Apple Silicon image if the primary queue is full.
+    # Only the Intel cross-build needs the macOS 26 SDK.
+    runs-on: ${{ github.run_attempt == '2' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5

@@ -7,13 +7,38 @@ import { fileReference } from "./markdownFileReferences";
 import { retryModuleUrl } from "./moduleRetry";
 import { isSafeInlineImageDataUrl, workspaceImagePath } from "./workspaceImages";
 
+// File links and images are relative to the document, not the Run root.
+// Keep the target encoded for the normal file/image validators below.
+function documentTarget(documentPath: string, href: string): string {
+  if (!href || /^(?:[a-z][a-z\d+.-]*:|~?\/|\\|#|\?)/i.test(href)) return href;
+  const base = documentPath.split("/");
+  base.pop();
+  while (href.startsWith("./") || href.startsWith("../")) {
+    if (href.startsWith("../")) {
+      const parent = base.pop();
+      if (!parent || /^[a-z]:$/i.test(parent)) return "";
+    }
+    href = href.slice(href.indexOf("/") + 1);
+  }
+  if (href.startsWith("/")) return "";
+  return base.length ? base.map(encodeURIComponent).join("/") + "/" + href : href;
+}
+
+// Use ordinary Markdown line breaks and links, not the transcript's
+// automatic file annotations and image previews. Sanitize the entire document
+// together because HTML elements can span Markdown blocks.
+export function renderMarkdownDocument(content: string, path: string): string {
+  const html = marked.parse(content.replace(/^\uFEFF/, ""), { async: false, gfm: true, breaks: false, renderer: new marked.Renderer() });
+  return sanitizeHtml(html, { documentPath: path });
+}
+
 // Model output and replayed transcripts are untrusted HTML. Parse with an
 // allowlist rather than trying to recognize executable markup with regexes.
-export function sanitizeHtml(html: string, fileLinks = false): string {
+export function sanitizeHtml(html: string, { fileLinks, documentPath }: { fileLinks?: boolean; documentPath?: string } = {}): string {
   const clean = sanitize(html, {
     allowedTags: [...sanitize.defaults.allowedTags, "del", "img", "details", "summary", "input"],
     allowedAttributes: {
-      a: ["href", "title", "target", "rel"],
+      a: ["href", "title", "target", "rel", ...(documentPath ? ["data-file-path", "data-file-line", "role", "tabindex"] : [])],
       img: ["src", "alt", "title", "width", "height", "data-workspace-path", "loading", "decoding", "referrerpolicy"],
       code: ["class"],
       span: fileLinks ? ["class", "data-file-ref"] : ["class"],
@@ -42,18 +67,23 @@ export function sanitizeHtml(html: string, fileLinks = false): string {
         if (isSafeInlineImageDataUrl(src)) return { tagName: "img", attribs: {
           ...attribs, src: src.replace(/\s+/g, ""), loading: "lazy", decoding: "async",
         } };
-        const path = workspaceImagePath(src);
+        const path = workspaceImagePath(documentPath ? documentTarget(documentPath, src) : src);
         return path ? { tagName: "img", attribs: { ...attribs, "data-workspace-path": path } }
           : { tagName: "span", attribs: {}, text: alt || "" };
       },
-      // A model link must not navigate the Pi^n tab away from the current
-      // Run. Open absolute web links outside the app and never trust a
-      // model-supplied target/rel pair; a raw-HTML local path is reduced to its
-      // text so it carries neither an href nor link styling. (Markdown links
-      // render as `text（path）` upstream; transformTags output is not re-filtered
-      // against allowedTags, so the plain span survives while its attribs do.)
+      // Never navigate the Run tab to a local path. In documents, rebuild
+      // inert file links from validated destinations only, ignoring supplied
+      // data attributes. Raw links in transcripts stay plain text.
       a: (_tag, attributes) => {
-        const { target: _target, rel: _rel, ...attribs } = attributes;
+        const { href, title } = attributes;
+        const attribs = { ...(href ? { href } : {}), ...(title ? { title } : {}) };
+        if (documentPath && href && !isNavigableHref(href)) {
+          const ref = fileReference(documentTarget(documentPath, href), true);
+          if (ref) return { tagName: "a", attribs: {
+            role: "link", tabindex: "0", "data-file-path": ref.path,
+            ...(ref.line ? { "data-file-line": String(ref.line) } : {}),
+          } };
+        }
         if (/^https?:\/\//i.test(attribs.href || "")) {
           return { tagName: "a", attribs: { ...attribs, target: "_blank", rel: "noopener noreferrer" } };
         }
@@ -790,7 +820,7 @@ export class StreamingMarkdownCache {
     this.previous = streaming ? content : "";
     this.tail = undefined;
     const options = markdownOptions(this.literalHtml, this.fileLinks);
-    const clean = this.fileLinks && this.literalHtml ? (html: string) => sanitizeHtml(html, true) : sanitizeHtml;
+    const clean = this.fileLinks && this.literalHtml ? (html: string) => sanitizeHtml(html, { fileLinks: true }) : sanitizeHtml;
     if (tail) {
       const next = renderLiveTail(tail, source, clean, options);
       if (next) {

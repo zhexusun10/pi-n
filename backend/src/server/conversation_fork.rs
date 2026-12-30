@@ -55,6 +55,9 @@ fn import_admitted(
         .try_read()
         .map_err(|_| "Project removal in progress; retry the operation")?;
     let cwd = crate::runtime::resolve_repository(root, &config)?;
+    if planner {
+        crate::workspace::validate_compile_workspace(&cwd)?;
+    }
     let mut goal = state.original_goal.clone();
     let binding = session_export::main_session(root, state)?
         .ok_or("There is no completed reply to branch from yet")?;

@@ -175,13 +175,15 @@ async function framePng({ source, radius, titleHeight, outline, trafficLights, m
   if (trafficLights) {
     // AppKit draws these outside the WebView. Match the 14 pt buttons and
     // center positions in src-tauri/objc/macos_window.m.
+    const root = document.querySelector('.app-background-root');
+    const left = parseFloat(getComputedStyle(root).getPropertyValue('--sidebar-label-inset'));
     ctx.translate(x, y);
     ctx.scale(dpr, dpr);
     ctx.lineWidth = 0.5;
     ctx.strokeStyle = 'rgba(0, 0, 0, 0.15)';
     ['#ff5f57', '#ffbd2e', '#28c840'].forEach((color, i) => {
       ctx.beginPath();
-      ctx.arc(26 + i * 22, 19, 7, 0, Math.PI * 2);
+      ctx.arc(left + 7 + i * 22, 19, 7, 0, Math.PI * 2);
       ctx.fillStyle = color;
       ctx.fill();
       ctx.stroke();

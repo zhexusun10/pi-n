@@ -9,7 +9,7 @@ import { graphFeedbackEnabled } from "../../../hooks/useGraphElements";
 import { lazySurface } from "../../ui/lazySurface";
 import { WorkspaceChangesPane } from "../../changes/WorkspaceChangesPanel";
 import { LocalChangesPane, type LocalReview } from "../../changes/LocalChangesPane";
-import { ChangesOverlayPresence, FooterControlsGroup, FooterProgressLabel, FooterStatusLabel, GraphPanePresence, PaneResizer } from "./PaneMotion";
+import { ChangesOverlayPresence, FooterControlsGroup, FooterProgressLabel, FooterStatusLabel, GraphPaneAperture, GraphPanePresence, PaneResizer } from "./PaneMotion";
 import { formatCacheHitRate, formatTokenCount, consumedTokenCount } from "../../../utils/tokenUsage";
 
 const GraphCanvas = lazySurface("GraphCanvas",
@@ -104,7 +104,7 @@ export function GraphRightPane({
             onResetResizer={onResetResizer} label={showingChangesPane && review.preview ? t("调整文件预览面板宽度")
               : showingChangesPane && !hasGraphPane ? t("调整文件变更面板宽度") : t("调整执行拓扑图宽度")} />
 
-          <div className="graph-pane-aperture">
+          <GraphPaneAperture>
             <motion.div
               ref={graph.paneRef}
               className="graph-pane"
@@ -264,7 +264,7 @@ export function GraphRightPane({
                 </>
               ) : reviewPane}
             </motion.div>
-          </div>
+          </GraphPaneAperture>
         </GraphPanePresence>
       )}
     </AnimatePresence>

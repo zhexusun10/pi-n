@@ -3,9 +3,15 @@ export interface FileReference {
   line?: number;
 }
 
+export const markdownExtension = /\.(?:md|markdown|mdx)$/i;
+
+export function isMarkdownDocument(path: string): boolean {
+  return markdownExtension.test(path) || /(?:^|[/\\])(?:readme|changelog)$/i.test(path);
+}
+
 // Be conservative in prose: a dotted identifier, domain or version is not a
 // file. Explicit Markdown destinations can name less common file types.
-const sourceExtension = /\.(?:[cm]?[jt]sx?|vue|svelte|astro|rs|go|pyi?|rb|php|java|kts?|swift|[ch](?:pp|xx)?|cc|cs|mm?|dart|scala|lua|r|sql|sh|bash|zsh|fish|ps1|bat|css|scss|sass|less|html?|xml|mdx?|txt|rst|json[c5l]?|ya?ml|toml|ini|cfg|conf|lock|csv|tsv|graphql|proto|gradle|diff|patch|log)$/i;
+const sourceExtension = /\.(?:[cm]?[jt]sx?|vue|svelte|astro|rs|go|pyi?|rb|php|java|kts?|swift|[ch](?:pp|xx)?|cc|cs|mm?|dart|scala|lua|r|sql|sh|bash|zsh|fish|ps1|bat|css|scss|sass|less|html?|xml|txt|rst|json[c5l]?|ya?ml|toml|ini|cfg|conf|lock|csv|tsv|graphql|proto|gradle|diff|patch|log)$/i;
 const specialName = /^(?:Dockerfile|Makefile|Gemfile|Rakefile|LICENSE|README|CHANGELOG|\.gitignore|\.gitattributes|\.editorconfig|\.env(?:\.[\w.-]+)?)$/;
 const location = /(?:#L(\d+)(?:C\d+)?(?:-L?\d+(?:C\d+)?)?|:(\d+)(?::\d+)?(?:-\d+)?|[(（](?:line\s+|第\s*)(\d+)(?:\s*行)?[)）])/;
 const trailingLocation = new RegExp(`${location.source}$`, "i");
@@ -44,7 +50,7 @@ export function fileReference(source: string, explicit = false): FileReference |
     if (/\.(?:png|jpe?g|gif|webp|bmp|avif|ico|svg)$/i.test(name)) return;
     if (!/\.[\w-]+$/.test(name) && !specialName.test(name)) return;
   } else {
-    if (!sourceExtension.test(name) && !specialName.test(name)) return;
+    if (!sourceExtension.test(name) && !markdownExtension.test(name) && !specialName.test(name)) return;
     if (path === "console.log" || /^(?:node|vue|next|nuxt|express|react|three|d3)\.js$/i.test(path)) return;
     // Permit spaces inside a path in a code span, but not a command followed
     // by a filename (e.g. `npm test src/app.ts` or `cat README.md`).

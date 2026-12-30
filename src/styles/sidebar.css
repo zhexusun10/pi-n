@@ -10,14 +10,14 @@
 @property --sidebar-default-width {
   syntax: "<length>";
   inherits: true;
-  initial-value: 266px;
+  initial-value: 252.7px;
 }
 
 :root {
   --sidebar-default-width: calc(
-    266px
-    + clamp(0px, (100vw - 1080px) * 66.5 / 840, 66.5px)
-    + clamp(0px, (100vw - 1920px) * 142.5 / 1920, 142.5px)
+    252.7px
+    + clamp(0px, (100vw - 1080px) * 63.175 / 840, 63.175px)
+    + clamp(0px, (100vw - 1920px) * 135.375 / 1920, 135.375px)
   );
 }
 
@@ -29,17 +29,16 @@
   --sidebar-max-width: min(100vw, var(--sidebar-default-width) * 1.2);
   --sidebar-width: min(var(--sidebar-max-width), var(--sidebar-preferred-width, var(--sidebar-default-width)));
   --sidebar-card-radius: var(--radius-compact);
-  --sidebar-heading-inset: 9px;
+  --sidebar-heading-inset: 8px;
   --sidebar-padding-left: calc(var(--sidebar-label-inset) - var(--sidebar-heading-inset));
   /* The 17px Add icon extends 2.5px beyond the centered 12px status slot. */
-  --sidebar-padding-right: calc(var(--sidebar-padding-left) + 2px);
+  --sidebar-padding-right: calc(var(--sidebar-padding-left) + 2.5px);
   --sidebar-footer-inset: 6px;
   /* Center the 26px Add button over the card's 12px status slot. */
   --sidebar-action-inset: calc(var(--sidebar-heading-inset) - 7px);
-  /* Match the left inset and the 11px gap + 8px above the Workspace text.
-     On Windows the sidebar starts at the bottom edge of the Mica strip. */
-  --sidebar-brand-top: var(--sidebar-label-inset);
-  --sidebar-brand-gap: 11px;
+  /* Balance the visible gaps, including the space above the Workspace glyphs. */
+  --sidebar-brand-top: 20px;
+  --sidebar-brand-gap: 10px;
   --sidebar-heading-card-gap: 2px;
   --sidebar-content-width: calc(var(--sidebar-width) - var(--sidebar-padding-left) - var(--sidebar-padding-right));
   /* Keep 4px clear between the scrollbar track and the sidebar edge. */
@@ -110,6 +109,7 @@
 
 .app-shell.is-tauri-macos .sidebar {
   --sidebar-brand-top: calc(var(--workbench-titlebar-inset, 0px) + var(--shell-content-top));
+  --sidebar-brand-gap: 11px;
 }
 
 /* ---------- Content sizing ---------- */

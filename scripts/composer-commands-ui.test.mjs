@@ -2313,6 +2313,16 @@ test('Fast bolt toggles independently inside the OpenAI/Codex model picker witho
     await expect(page.locator('.prompt-command-notice')).toHaveCount(0);
     assert.deepEqual(executions, [[firstToggle.request().postDataJSON().instance, '/fast on']]);
     assert.ok(executions[0][0].startsWith('home:'));
+    holdStatus = true;
+    await submit('/thinking low');
+    await expect(pill).toContainText('low');
+    await expect.poll(() => Boolean(pendingStatus)).toBe(true);
+    await expect(toggle).toBeDisabled();
+    await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+    holdStatus = false;
+    await pendingStatus.fulfill({ json: { result: { mode: 'fast' } } });
+    pendingStatus = undefined;
+    await expect(toggle).toBeEnabled();
     await submit('/model other/gpt');
     await expect(toggle).toHaveCount(0);
     await submit('/model openai-codex/gpt');

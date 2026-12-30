@@ -4,7 +4,6 @@
   --workbench-split-ratio: 0.6;
   --workbench-left-width: 60%;
   --workbench-pane-duration: 450ms;
-  --workbench-header-height: 52px;
   display: flex;
   flex: 1;
   min-height: 0;
@@ -19,8 +18,11 @@
 }
 
 /* The transparent macOS drag strip already provides space above both headers. */
-.has-desktop-titlebar .is-tauri-macos .workbench {
+.has-desktop-titlebar .is-tauri-macos .main-view-stage {
   --workbench-header-height: 38px;
+}
+
+.has-desktop-titlebar .is-tauri-macos .workbench {
   --conversation-titlebar-overlap: var(--workbench-titlebar-inset, 0px);
   padding-top: var(--workbench-titlebar-inset, 0px);
   background-clip: content-box;
@@ -77,9 +79,23 @@
   pointer-events: none;
 }
 
-/* Fade the line from the toolbar's bottom edge to the window top. Keep the
-   resize target below the macOS drag region. */
 @container workspace-stage (width > 720px) {
+  /* Lift the whole toolbar into the transparent titlebar, not the divider
+     hit target. Home and the workbench share the same right pane. */
+  .has-desktop-titlebar .is-tauri-macos .graph-pane-presence {
+    --right-toolbar-top: 12px;
+    --workbench-header-height: 44px;
+  }
+
+  .has-desktop-titlebar .is-tauri-macos .graph-pane-aperture {
+    margin-top: calc(var(--right-toolbar-top) - var(--workbench-titlebar-inset));
+  }
+
+  /* Balance the draggable space above the controls with the same space below. */
+  .has-desktop-titlebar .is-tauri-macos .graph-toolbar {
+    padding-bottom: calc(var(--right-toolbar-top) - var(--border-width));
+  }
+
   .has-desktop-titlebar .is-tauri-macos .workbench-resizer {
     /* Center the grip against the full height, including the drag strip. */
     --resizer-center: calc(50% - var(--workbench-titlebar-inset) / 2);
@@ -87,7 +103,7 @@
 
   .has-desktop-titlebar .is-tauri-macos .workbench-resizer::before {
     --divider-fade: linear-gradient(
-      to bottom, transparent, black calc(var(--workbench-titlebar-inset) + var(--workbench-header-height))
+      to bottom, transparent, black calc(var(--right-toolbar-top) + var(--workbench-header-height))
     );
     top: calc(-1 * var(--workbench-titlebar-inset));
     -webkit-mask-image: var(--divider-fade);

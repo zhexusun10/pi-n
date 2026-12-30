@@ -151,6 +151,11 @@ function useFastMode(eligible: boolean, {
   // pointer during that handoff, but never reuse a different session's choice.
   const selecting = workbench && status?.target.scope === target.scope && !status.target.workbench;
   const sameHome = workbenchSessionId && status?.target.workbench?.workbenchSessionId === workbenchSessionId;
+  // Changing thinking level rotates the binding, not the Home's Fast choice.
+  // Prefer the last verified mode over the default hint even between bindings.
+  if (sameHome && status.target.scope === target.scope) {
+    return status.mode ? { mode: status.mode, revision: null } : null;
+  }
   // Keep a neutral, disabled bolt during a role change. Never display a
   // different role's override as the newly selected role's preference.
   const mode = target.hint ?? (selecting ? status.mode : sameHome && status.mode ? "off" : null);

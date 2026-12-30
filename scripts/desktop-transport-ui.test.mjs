@@ -435,7 +435,7 @@ async function sectionGaps(page) {
     };
   });
   assert.deepEqual(size, [23, 19], "all clients use the same sidebar logo size");
-  assert.equal(textGap, 19, "the Workspace text starts 19px below the logo");
+  assert.equal(textGap, gaps[1] + 8, "the Workspace line starts 8px inside its header");
   return gaps;
 }
 
@@ -510,7 +510,7 @@ test("browser mode keeps relative /api URLs, SSE path, localStorage settings, an
     assert.equal(await page.locator(".app-shell.is-tauri-macos").count(), 0);
     assert.equal(await page.locator(".app-shell.is-tauri-windows").count(), 0);
     assert.equal(await page.locator(".desktop-titlebar").count(), 0);
-    assert.deepEqual(await sectionGaps(page), [19, 11, 8]);
+    assert.deepEqual(await sectionGaps(page), [20, 10, 8]);
     assert.equal(
       await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--desktop-titlebar-inset").trim()),
       "0px",
@@ -1198,6 +1198,54 @@ test("first launch displays actionable Git / Xcode Command Line Tools diagnostic
   }
 });
 
+test("macOS split toolbar shares the titlebar with window dragging without shrinking controls", async () => {
+  const run = failedReviewSnapshot();
+  const { context, page, pageErrors } = await setupContext({
+    tauriMode: true, run,
+    platformOverride: { platform: "MacIntel", uaPlatform: "macOS", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)" },
+  });
+  try {
+    await page.goto(origin, { waitUntil: "domcontentloaded" });
+    await page.locator(`[data-run-id="${run.runId}"]`).click();
+    const trigger = page.getByTestId("workspace-changes-trigger");
+    await trigger.click();
+    const close = page.getByTestId("workspace-changes-close");
+    const toolbar = await page.locator(".changes-pane-toolbar").boundingBox();
+    const isDragRegion = (x, y) => page.evaluate(([x, y]) =>
+      !!document.elementFromPoint(x, y)?.closest("[data-tauri-drag-region]"), [x, y]);
+    const button = await close.boundingBox();
+    const headerBottom = toolbar.y + toolbar.height;
+    assert.equal(toolbar.y, 12);
+    assert.equal(headerBottom, 56);
+    assert.equal(button.height, 32);
+    assert.ok(Math.abs(button.y + button.height / 2 - headerBottom / 2) <= 1,
+      "center controls between the window edge and divider, including the drag strip");
+    assert.equal(await isDragRegion(toolbar.x + 20, 11), true, "draggable through the full 12px strip");
+    assert.equal(await isDragRegion(button.x + 16, 12.5), false, "the drag strip stops at the close button");
+    assert.equal(await isDragRegion(toolbar.x - 20, 24), true, "full drag strip above the conversation");
+    const splitter = page.locator(".workbench-resizer");
+    await splitter.press("Home");
+    assert.ok((await page.locator(".changes-pane-toolbar").boundingBox()).x < toolbar.x);
+    await page.getByTestId("right-pane-tab-graph").click({ position: { x: 12, y: 1 } });
+    await trigger.click();
+    await close.click({ position: { x: 16, y: 1 } });
+    await close.waitFor({ state: "hidden" });
+    const graphToolbar = page.locator(".graph-view-layer .graph-toolbar");
+    assert.equal((await graphToolbar.boundingBox()).height, toolbar.height);
+    await page.evaluate(() => window.__TEST_WINDOW__.setFullscreen(true));
+    await page.locator(".desktop-titlebar").waitFor({ state: "hidden" });
+    assert.equal((await graphToolbar.boundingBox()).height, 52, "fullscreen restores the standard toolbar");
+    await page.evaluate(() => window.__TEST_WINDOW__.setFullscreen(false));
+    await page.locator(".desktop-titlebar").waitFor();
+    await trigger.click();
+    await close.click({ position: { x: 16, y: 1 } });
+    await splitter.press("Enter");
+    await splitter.waitFor({ state: "detached" });
+    assert.equal(await isDragRegion(toolbar.x + 20, 24), true, "closing the pane restores the drag strip");
+    assert.deepEqual(pageErrors, []);
+  } finally { await context.close(); }
+});
+
 test("macOS sidebar clears traffic lights and preserves typing focus and full width across fullscreen", async () => {
   const { context, page, pageErrors } = await setupContext({
     tauriMode: true,
@@ -1217,7 +1265,7 @@ test("macOS sidebar clears traffic lights and preserves typing focus and full wi
     await input.fill("Keep this draft");
     const leftEdges = await page.locator(".sidebar .brand-mark, .sidebar .sidebar-section-title")
       .evaluateAll(items => items.map(item => item.getBoundingClientRect().left));
-    assert.deepEqual(leftEdges, [19, 19, 19], "logo and titles align with the native red light's left edge");
+    assert.deepEqual(leftEdges, [16, 16, 16], "logo and titles align with the native red light's left edge");
     const logo = page.locator(".sidebar .brand-mark");
     const workspaceCenter = await centerY(page.locator(".sidebar .projects-label"));
     const midpoint = (19 + workspaceCenter) / 2;
@@ -1228,7 +1276,7 @@ test("macOS sidebar clears traffic lights and preserves typing focus and full wi
     await resizer.dragTo(page.locator(".app-shell"), { targetPosition: { x: 0, y: 200 } });
     await expand.waitFor();
     assert.equal(await sidebarWidth(), 0);
-    assert.equal(await bar.evaluate(el => getComputedStyle(el, "::before").width), "89px", "only the traffic lights retain their backing");
+    assert.equal(await bar.evaluate(el => getComputedStyle(el, "::before").width), "86px", "only the traffic lights retain their backing");
     assert.equal((await page.locator(".landing-page-grid").boundingBox()).x, 0);
     assert.equal(await input.evaluate(el => el === document.activeElement), true);
     await page.evaluate(() => window.__TEST_WINDOW__.setFullscreen(true));
@@ -1488,7 +1536,7 @@ test("macOS Tauri renders a transparent overlay titlebar over full-bleed backgro
     await win.page.locator(".app-shell.is-tauri-windows").waitFor({ state: "visible" });
     const winTitlebar = win.page.locator(".desktop-titlebar.is-windows");
     await winTitlebar.waitFor({ state: "visible" });
-    assert.deepEqual(await sectionGaps(win.page), [19, 11, 8]);
+    assert.deepEqual(await sectionGaps(win.page), [20, 10, 8]);
     await win.page.locator(".desktop-titlebar-drag-region[data-tauri-drag-region]").waitFor({ state: "visible" });
     assert.equal(await win.page.locator(".app-shell.is-tauri-macos").count(), 0);
     assert.equal(await win.page.locator(".sidebar-resizer").getAttribute("aria-keyshortcuts"), null);
@@ -1550,7 +1598,7 @@ test("macOS Tauri renders a transparent overlay titlebar over full-bleed backgro
     assert.equal(await workbenchBorder(), "solid", "only the workbench draws a divider below the solid titlebar");
     await win.page.evaluate(() => window.__TEST_WINDOW__.setFullscreen(true));
     await winTitlebar.waitFor({ state: "hidden" });
-    assert.deepEqual(await sectionGaps(win.page), [19, 11, 8], "without a titlebar the logo uses the web inset");
+    assert.deepEqual(await sectionGaps(win.page), [20, 10, 8], "without a titlebar the logo uses the web inset");
     assert.equal(await workbenchBorder(), "none", "the divider disappears with the titlebar");
     assert.equal(await win.page.evaluate(() => window.__TEST_WINDOW__.state.shownShells.length), 1, "window state changes must not reveal the window again");
     assert.deepEqual(win.pageErrors, []);
@@ -1581,7 +1629,7 @@ test("Windows Mica titlebar exposes the native backdrop and keeps the canvas opa
     await page.locator("html[data-windows-theme-ready]").waitFor();
     const micaBottom = await bar.evaluate(el => el.getBoundingClientRect().bottom);
     const logoTop = await page.locator(".sidebar .brand-mark").evaluate(el => el.getBoundingClientRect().top);
-    assert.equal(logoTop - micaBottom, 19, "the logo inset starts at the bottom edge of Mica");
+    assert.equal(logoTop - micaBottom, 20, "the logo inset starts at the bottom edge of Mica");
     const themes = () => page.evaluate(() => window.__TEST_WINDOW__.state.themes);
     assert.deepEqual(await themes(), [null], "the window starts in native system mode");
     for (const layer of ["html", "body", "#root", ".app-background-root"]) {

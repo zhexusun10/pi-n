@@ -1,4 +1,5 @@
 import type { FileChangeItem, FileChangeSummary, FileDiffResult, OpenWorkspaceFileRequest } from "../types";
+import { markdownExtension } from "./markdownFileReferences";
 import { sameActor } from "../lib/actor";
 import { BoundedLruCache } from "../lib/BoundedLruCache";
 
@@ -12,7 +13,7 @@ function documentPriority(path: string) {
   // CHANGELOG.md because they usually configure the checkout itself.
   if (path.split("/").some(part => part.length > 1 && part.startsWith("."))) return 1;
   const name = path.slice(path.lastIndexOf("/") + 1).toLowerCase();
-  const stem = name.replace(/\.(?:md|markdown|mdx)$/, "");
+  const stem = name.replace(markdownExtension, "");
   if (stem === name && name.includes(".")) return 6;
   const base = stem.split(".", 1)[0];
   const variant = path.includes("/") || base !== stem;

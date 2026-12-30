@@ -11,7 +11,7 @@
 // Keep 12pt above the 14pt lights without increasing the 26pt drag strip.
 static const CGFloat kPiNTargetTrafficLightDiameter = 14.0;
 // Align the red circle's visible edge with --sidebar-label-inset.
-static const CGFloat kPiNTrafficLightLeftMargin = 19.0;
+static const CGFloat kPiNTrafficLightLeftMargin = 16.0;
 static const CGFloat kPiNTrafficLightPitch = 22.0;
 static const CGFloat kPiNTrafficLightCenterYFromTop = 19.0;
 

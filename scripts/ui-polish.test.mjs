@@ -103,14 +103,13 @@ for (const language of ["en", "zh-CN"]) {
       });
       assert.equal(homeModelPlacement, true, "home model selector sits to the left of the mode buttons");
 
-      // Responsive defaults measured on 1f4b585 (266–475px), not the
-      // previous 280–500px rail or a user-resized preference.
+      // Rounded responsive defaults without a saved sidebar width.
       for (const [width, height, expectedSidebarWidth] of [
-        [5120, 1440, 475], [3840, 1600, 475], [3440, 1440, 445], [2560, 1440, 380],
-        [1920, 1080, 333], [1680, 1050, 314], [1512, 982, 300], [1440, 900, 295],
-        [1300, 768, 283], [1280, 768, 282], [1100, 768, 268], [1024, 768, 266],
-        [961, 768, 266], [960, 768, 266],
-        [768, 600, 266], [390, 844, 0], [320, 568, 0], [900, 420, 266],
+        [5120, 1440, 451], [3840, 1600, 451], [3440, 1440, 423], [2560, 1440, 361],
+        [1920, 1080, 316], [1680, 1050, 298], [1512, 982, 285], [1440, 900, 280],
+        [1300, 768, 269], [1280, 768, 268], [1100, 768, 254], [1024, 768, 253],
+        [961, 768, 253], [960, 768, 253],
+        [768, 600, 253], [390, 844, 0], [320, 568, 0], [900, 420, 253],
       ]) {
         await page.setViewportSize({ width, height });
         await expectHomeLayout(page);

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { StreamingMarkdownCache, whenMathReady } from "../services/streamingMarkdown";
+import { renderMarkdownDocument, StreamingMarkdownCache, whenMathReady } from "../services/streamingMarkdown";
 import { observeElementResize } from "../services/sharedResizeObserver";
 import { copyTextToClipboard } from "../services/externalLink";
 import { segmentMarkdownImageStacks } from "../services/markdownImageStack";
@@ -357,6 +357,7 @@ interface MarkdownRendererProps {
   className?: string;
   isStreaming?: boolean;
   literalHtml?: boolean;
+  documentPath?: string;
   streamingCursor?: boolean;
 }
 
@@ -429,11 +430,11 @@ const MarkdownHtmlBlocks: React.FC<MarkdownHtmlBlocksProps> = React.memo(({ bloc
 MarkdownHtmlBlocks.displayName = "MarkdownHtmlBlocks";
 
 export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
-  ({ content, className = "", isStreaming = false, literalHtml = false, streamingCursor = false }) => {
+  ({ content, className = "", isStreaming = false, literalHtml = false, documentPath, streamingCursor = false }) => {
     const root = useRef<HTMLDivElement>(null);
     const previewFile = React.useContext(FilePreviewContext);
     const scope = useWorkspaceFileScope();
-    const fileLinks = literalHtml && !!previewFile && !!scope?.runId && !scope.runId.startsWith("pending-");
+    const fileLinks = (literalHtml || !!documentPath) && !!previewFile && !!scope?.runId && !scope.runId.startsWith("pending-");
     // Discard cached placeholder HTML once, without replacing settled DOM blocks.
     const [mathReady, setMathReady] = useState(false);
     const cache = useMemo(() => new StreamingMarkdownCache(literalHtml, fileLinks), [mathReady, literalHtml, fileLinks]);
@@ -451,6 +452,9 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
     const renderedResult = useMemo(() => {
       const cursorHtml = '<span class="thinking-streaming-cursor"></span>';
       try {
+        if (documentPath) {
+          return { html: decorateMarkdownBlock(renderMarkdownDocument(content, documentPath), copyLabel), blocks: null };
+        }
         const { html: rendered, blocks } = cache.renderBlocks(content, isStreaming);
         if (blocks !== null) {
           const withCursor = isStreaming && streamingCursor
@@ -483,7 +487,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
           : fallback;
         return { html, blocks: [html] };
       }
-    }, [cache, content, isStreaming, streamingCursor, copyLabel]);
+    }, [cache, content, documentPath, isStreaming, streamingCursor, copyLabel]);
     const sanitizedHtml = renderedResult.html;
     const pendingMath = sanitizedHtml.includes('class="math-pending"');
     useEffect(() => {
@@ -555,7 +559,7 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = React.memo(
 
     const activateFile = (event: React.MouseEvent | React.KeyboardEvent) => {
       if (!fileLinks || !scope || !previewFile || !(event.target instanceof Element)) return false;
-      const link = event.target.closest<HTMLElement>(".markdown-file-link");
+      const link = event.target.closest<HTMLElement>(".markdown-file-link, a[data-file-path]");
       if (!link?.dataset.filePath || !event.currentTarget.contains(link)) return false;
       const selection = window.getSelection();
       if (event.detail && selection && !selection.isCollapsed && selection.containsNode(link, true)) return false;

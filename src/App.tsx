@@ -184,11 +184,11 @@ export default function App() {
     setConfirmModal, setModal, publishRunReceipt,
   });
   const inherited = useMemo(() => state.events.find(event => event.type === "conversation_branched"), [state.events]);
-  const hideCompileMode = useCompileModeHidden();
+  const allowCompileBranch = !useCompileModeHidden() && !directOnly;
   const branches = useMemo(() => state.planType === "serial"
-    ? { runId: state.runId, inherited, branch: conversation.branchRun, allowCompile: !hideCompileMode }
+    ? { runId: state.runId, inherited, branch: conversation.branchRun, allowCompile: allowCompileBranch }
     : inherited ? { runId: state.runId, inherited } : null,
-    [state.planType, state.runId, inherited, conversation.branchRun, hideCompileMode]);
+    [state.planType, state.runId, inherited, conversation.branchRun, allowCompileBranch]);
   const controls = useConversationControls(state, workbench, session.composerDrafts, {
     config, snapshots, foreground, repository, publishRunReceipt, conversation: conversationApi, interruptRun,
   });
@@ -290,6 +290,7 @@ export default function App() {
             onLoadRun={conversation.handleLoadRun}
             onCopyRunPrompt={conversation.copyRunPrompt}
             onBranchRun={conversation.branchRun}
+            allowCompileBranch={allowCompileBranch}
             onCancelPendingPromptCopy={conversation.cancelPromptCopy}
             onPinRun={conversation.pinRun}
             onUnpinRun={conversation.unpinRun}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { workspaceImagePath } from "../src/services/workspaceImages.ts";
 import test from "node:test";
-import { sanitizeHtml, StreamingMarkdownCache, visibleAssistantText } from "../src/services/streamingMarkdown.ts";
+import { renderMarkdownDocument, sanitizeHtml, StreamingMarkdownCache, visibleAssistantText } from "../src/services/streamingMarkdown.ts";
 import { fileReference, proseFileReferences } from "../src/services/markdownFileReferences.ts";
 
 // Run before any other view can initialize Marked's shared lexer.
@@ -16,6 +16,22 @@ test("the first assistant delta renders bold without warming up another Markdown
   assert.ok(live.startsWith(label + "建议查看 "));
   assert.match(live, /href="https:\/\/example.org\/a"/);
   assert.equal(live, cache.render(source, false));
+});
+
+test("Markdown documents resolve local targets beside the file and sanitize untrusted HTML", () => {
+  const html = renderMarkdownDocument([
+    "\uFEFF# Guide", "soft", "wrap", "",
+    "![logo](../images/logo.png) [Source](./code.ts#L7)", "",
+    '<a href="https://example.org" data-file-path="forged.md" onclick="evil()">web</a>',
+    '<a href="javascript:evil()">unsafe</a><script>evil()</script>',
+  ].join("\n"), "docs/阅读 100%/Guide.md");
+  assert.match(html, /<h1>Guide<\/h1>/);
+  assert.match(html, /soft\nwrap/);
+  assert.match(html, /data-workspace-path="docs\/images\/logo.png"/);
+  assert.match(html, /data-file-path="docs\/阅读 100%\/code.ts" data-file-line="7"/);
+  assert.match(html, /href="https:\/\/example.org" target="_blank" rel="noopener noreferrer"/);
+  assert.doesNotMatch(html, /evil|forged|<script|href="\.\//);
+  assert.doesNotMatch(renderMarkdownDocument("[Escape](../../escape.md)", "docs/Guide.md"), /data-file-path|href=/);
 });
 
 test("Assistant completion markers stay hidden during streaming and replay, except in examples", () => {

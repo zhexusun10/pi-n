@@ -762,6 +762,35 @@ test('release artifact checks start without a Pi checkout or npm installation', 
   }
 });
 
+test('release retries only a first-attempt Apple Silicon runner acquisition failure', t => {
+  const release = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
+  const retry = readFileSync(join(root, '.github/workflows/retry-release.yml'), 'utf8');
+  const [, name] = release.match(/verify-arm64:\s*name: ([^\r\n]+)/);
+  assert.ok(release.includes("github.run_attempt == '2' && 'macos-15' || 'macos-26'"));
+  assert.match(retry, /workflow_run\.conclusion == 'failure'/); // not a manual cancellation
+  assert.match(retry, /workflow_run\.run_attempt == 1/);
+  assert.doesNotMatch(retry, /actions\/checkout|contents: write|rerun-failed-jobs/);
+  assert.ok(retry.includes('actions/jobs/$job_id/rerun'));
+
+  // Exercise the workflow's actual filter where jq is available (Ubuntu CI).
+  if (spawnSync('jq', ['--version']).error?.code === 'ENOENT') return t.skip('jq not installed');
+  const [, filter] = retry.match(/jq -r '([^']+)'/);
+  const pending = { name, id: 42, run_attempt: 1, conclusion: 'cancelled', runner_id: 0, steps: [] };
+  function selected(overrides, other = 'success') {
+    const jobs = [{ conclusion: other }, { ...pending, ...overrides }, { conclusion: 'skipped' }];
+    return execFileSync('jq', ['-r', filter], {
+      input: JSON.stringify({ total_count: jobs.length, jobs }), encoding: 'utf8',
+    }).trim();
+  }
+  assert.equal(selected({}), '42');
+  assert.equal(selected({ name: 'Build and verify macos-arm64' }), '');
+  assert.equal(selected({ conclusion: 'failure' }), '');
+  assert.equal(selected({ runner_id: 123 }), '');
+  assert.equal(selected({ steps: [{ conclusion: 'failure' }] }), '');
+  assert.equal(selected({ run_attempt: 2 }), '');
+  assert.equal(selected({}, 'failure'), '');
+});
+
 test('release workflow enforces least-privilege permissions, desktop + archive builds, safe secret handling, and published-release protection', () => {
   const workflow = readFileSync(join(root, '.github', 'workflows', 'release.yml'), 'utf8');
 

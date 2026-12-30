@@ -168,7 +168,7 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
       const top = selector => document.querySelector(selector).getBoundingClientRect().top;
       return [top(".sidebar .brand-mark"), top(".initial-query-scroll .chat-bubble-user")];
     });
-    assert.deepEqual(firstRow, [19, 24], "the web logo inset is independent of the first message in split view");
+    assert.deepEqual(firstRow, [20, 24], "the web logo inset is independent of the first message in split view");
     assert.deepEqual(await page.locator(".workbench").evaluate(element => {
       const style = getComputedStyle(element);
       return [style.borderWidth, style.borderRadius, style.boxShadow];
@@ -271,7 +271,7 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
       "React Flow's inline node visibility cannot expose the hidden graph");
     await expect.poll(() => page.locator(".sidebar").evaluate(
       element => Math.round(element.getBoundingClientRect().width),
-    ), { message: "expanded sidebar keeps its default width at 900px" }).toBe(266);
+    ), { message: "expanded sidebar keeps its default width at 900px" }).toBe(253);
     assert.ok((await page.locator(".conversation-pane").boundingBox()).width > 580);
     assert.ok((await page.locator(".pane-bottom-chat .prompt-box-container").boundingBox()).width < 680,
       "composer narrows to fit the 900px single-pane conversation");
@@ -407,7 +407,7 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
     await expect.poll(() => page.evaluate(() => {
       const sidebar = document.querySelector(".sidebar").getBoundingClientRect();
       return { width: Math.round(sidebar.width), insets: [sidebar.top, innerHeight - sidebar.bottom, sidebar.left] };
-    }), { message: "the narrow drawer also meets the window edges" }).toEqual({ width: 266, insets: [0, 0, 0] });
+    }), { message: "the narrow drawer also meets the window edges" }).toEqual({ width: 253, insets: [0, 0, 0] });
     const overlayMain = await page.locator(".main").evaluate(element => element.getBoundingClientRect().width);
     assert.equal(mainWidth, 640, "no space is reserved for a rail");
     assert.equal(overlayMain, mainWidth, "opening the overlay must not squeeze the workspace");

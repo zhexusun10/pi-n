@@ -43,7 +43,11 @@ export class Session extends BaseSession {
 
   configure(option, initial = false) {
     if (this.active || (this.syncing && !initial) || option.type !== 'id') throw invalid('Expected an idle session and a select option');
-    return super.configure(option, initial);
+    const mode = this.mode;
+    const result = super.configure(option, initial);
+    // Mode changes select a different transcript even without a new prompt.
+    if (mode !== this.mode) void this.clearCursor().catch(() => this.cancel());
+    return result;
   }
 
   selection() {
@@ -138,6 +142,12 @@ export class Session extends BaseSession {
     await super.update(update);
   }
 
+  async clearCursor() {
+    const cursorId = this.cursorId;
+    this.cursorId = this.anchor = undefined;
+    if (cursorId) await this.update({ sessionUpdate: 'cursor_update', cursorId, capabilities: null });
+  }
+
   async endCursor() {
     // T3 0.1.16 identifies itself as 0.0.0. It can fork the whole thread
     // but renders the draft cursor event as an unsupported tool in every turn.
@@ -220,10 +230,7 @@ export class Session extends BaseSession {
       receipt.resolve({ messageId });
       let result;
       try {
-        if (this.cursorId) {
-          await this.update({ sessionUpdate: 'cursor_update', cursorId: this.cursorId, capabilities: null });
-          this.cursorId = undefined;
-        }
+        await this.clearCursor();
         await this.report({ state: 'running' });
         await this.update({ sessionUpdate: 'user_message', messageId, content: prompt });
         result = this.cancelled ? { stopReason: 'cancelled' } : await this.run(input, { userMessageId: messageId });

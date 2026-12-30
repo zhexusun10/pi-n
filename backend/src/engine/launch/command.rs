@@ -403,15 +403,7 @@ fn bind_managed_environment(
     // The owning native writer validated live/stored bytes during prepare.
     // Bind that sealed generation; do not hash the whole environment again.
     let input = store.load_record_metadata(execution, "before")?;
-    crate::environment::bind_command(
-        command,
-        data,
-        run,
-        environment,
-        &input,
-        request.cwd,
-        session_dir,
-    )?;
+    store.bind_command(command, &input, request.cwd, session_dir)?;
     Ok(true)
 }
 

@@ -13,6 +13,8 @@ jobs:
     name: npm audit / ${{ matrix.scope }}
     runs-on: ubuntu-22.04
     timeout-minutes: 15
+    env:
+      PI_AUDIT_LEVEL: moderate
     strategy:
       fail-fast: false
       matrix:
@@ -25,21 +27,21 @@ jobs:
       - name: Install the locked Pi baseline and reviewed dependency profile
         id: pi-setup
         if: matrix.scope == 'pi'
-        run: npm run pi:setup
+        run: npm run pi:setup -- --no-build
       - name: Audit all installed dependencies without changing locks
         shell: bash
         env:
           SCOPE: ${{ matrix.scope }}
         run: |
           if [ "$SCOPE" = pi ]; then
-            node scripts/npm-audit.mjs --prefix engine/pi-dependencies --audit-level high | tee npm-audit.json
+            node scripts/npm-audit.mjs --prefix engine/pi-dependencies --audit-level "$PI_AUDIT_LEVEL" | tee npm-audit.json
           else
             node scripts/npm-audit.mjs --audit-level high | tee npm-audit.json
           fi
       - name: Also report the Pi profile's production dependency view
         if: always() && matrix.scope == 'pi' && steps.pi-setup.outcome == 'success'
         shell: bash
-        run: node scripts/npm-audit.mjs --prefix engine/pi-dependencies --audit-level high --omit=dev | tee npm-audit-production.json
+        run: node scripts/npm-audit.mjs --prefix engine/pi-dependencies --audit-level "$PI_AUDIT_LEVEL" --omit=dev | tee npm-audit-production.json
       - name: Retain audit evidence even when advisories fail the job
         if: always()
         uses: actions/upload-artifact@v6

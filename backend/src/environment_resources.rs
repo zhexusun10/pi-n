@@ -1,80 +1,206 @@
 //! Native execution resources. Device locks coordinate Pi^n instances for
 //! this host user; they are not isolation from unrelated host applications.
-use crate::{
-    environment::EnvironmentConfig, native_runtime_storage, path_safety::real_child_path, workspace,
-};
 pub use crate::environment_contract::{Device, Resources};
+use crate::{
+    native_runtime_storage,
+    path_safety::real_child_path,
+    process_control::{self, JobLimits},
+    workspace,
+};
 use std::{
-    fs,
+    fmt, fs,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
+use uuid::Uuid;
+
+/// The persisted contract describes a request, not permission to execute it.
+/// Only admission checks this host and converts units for the native APIs.
+pub(crate) struct ExecutionResources {
+    limits: JobLimits,
+    cuda: Option<CudaDevice>,
+    pub(crate) initialize_timeout: Duration,
+    pub(crate) result_timeout: Option<Duration>,
+    pub(crate) output_limit: OutputLimit,
+}
+
+/// A managed command's per-stream budget. Discovery probes use a separate cap.
+#[derive(Clone, Copy)]
+pub(crate) struct OutputLimit(usize);
+
+impl OutputLimit {
+    pub(crate) const DEFAULT: Self = Self(4 * 1024 * 1024);
+
+    pub(crate) fn checked(bytes: u64) -> Result<Self, String> {
+        if !(Self::DEFAULT.0 as u64..=256 * 1024 * 1024).contains(&bytes) {
+            return Err("Native output cap must be between 4 MiB and 256 MiB".into());
+        }
+        Ok(Self(bytes as usize))
+    }
+
+    pub(crate) fn bytes(self) -> usize {
+        self.0
+    }
+}
 
 impl Resources {
     pub fn validate(&self) -> Result<(), String> {
-        if self.memory_bytes.is_some() || self.cpu_rate.is_some() {
-            if !cfg!(windows) {
-                return Err("Aggregate CPU/memory quotas require a supported native Job backend on this host; no per-process substitute".into());
+        ExecutionResources::check(Some(self)).map(drop)
+    }
+}
+
+impl ExecutionResources {
+    pub(crate) fn check(request: Option<&Resources>) -> Result<Self, String> {
+        let defaults = Resources::default();
+        let request = request.unwrap_or(&defaults);
+        let limits = JobLimits::new(request.memory_bytes, request.cpu_rate)?;
+        let timeout = |seconds| {
+            if !(1..=365 * 24 * 3600).contains(&seconds) {
+                return Err("Explicit native command timeout must be 1..31536000 seconds");
             }
-            if self
-                .memory_bytes
-                .is_some_and(|bytes| bytes < 32 * 1024 * 1024 || bytes > usize::MAX as u64)
-            {
-                return Err("Native memory quota must be at least 32 MiB and fit the host".into());
-            }
-            if self.cpu_rate.is_some_and(|rate| rate == 0 || rate > 10000) {
-                return Err("Native CPU rate must be 1..10000 basis points".into());
-            }
-        }
-        for seconds in [self.initialize_timeout_seconds, self.result_timeout_seconds]
-            .into_iter()
-            .flatten()
-        {
-            if seconds == 0 || seconds > 365 * 24 * 3600 {
-                return Err("Explicit native command timeout must be 1..31536000 seconds".into());
-            }
-        }
-        if self
+            Ok(Duration::from_secs(seconds))
+        };
+        let initialize_timeout = timeout(request.initialize_timeout_seconds.unwrap_or(120))?;
+        let result_timeout = request.result_timeout_seconds.map(timeout).transpose()?;
+        let output_limit = request
             .max_output_bytes
-            .is_some_and(|bytes| !(4 * 1024 * 1024..=256 * 1024 * 1024).contains(&bytes))
-        {
-            return Err("Native output cap must be between 4 MiB and 256 MiB".into());
+            .map(OutputLimit::checked)
+            .transpose()?
+            .unwrap_or(OutputLimit::DEFAULT);
+        let cuda = request
+            .device
+            .as_ref()
+            .map(CudaDevice::try_from)
+            .transpose()?;
+        Ok(Self {
+            limits,
+            cuda,
+            initialize_timeout,
+            result_timeout,
+            output_limit,
+        })
+    }
+
+    pub(crate) fn has_cuda(&self) -> bool {
+        self.cuda.is_some()
+    }
+
+    pub(crate) fn supports(&self, requirement: &str) -> bool {
+        match requirement {
+            "cpu-quota" => self.limits.has_cpu_limit(),
+            "memory-quota" => self.limits.has_memory_limit(),
+            "cuda" | "device-leases" => self.has_cuda(),
+            _ => false,
         }
-        if let Some(device) = &self.device {
-            if device.backend != "cuda" || !cfg!(any(windows, target_os = "linux")) {
-                return Err(format!("Native accelerator backend not implemented on this host: {}; no CPU/OS fallback", device.backend));
-            }
-            if device.ids.is_empty()
-                || device.ids.len() > 8
-                || !Path::new(&device.probe).is_absolute()
-                || !Path::new(&device.probe).is_file()
-            {
-                return Err(
-                    "CUDA needs explicit UUIDs and an existing absolute native nvidia-smi probe"
-                        .into(),
-                );
-            }
-            let mut ids = device.ids.clone();
-            ids.sort();
-            ids.dedup();
-            if ids.len() != device.ids.len()
-                || ids
-                    .iter()
-                    .any(|id| !id.starts_with("GPU-") || uuid::Uuid::parse_str(&id[4..]).is_err())
-            {
-                return Err("CUDA devices must be distinct exact GPU UUIDs".into());
-            }
+    }
+
+    pub(crate) fn device_identity(&self) -> Result<Option<Vec<String>>, String> {
+        self.cuda.as_ref().map(CudaDevice::identity).transpose()
+    }
+
+    pub(crate) fn bind(&self, command: &mut Command) -> Result<(), String> {
+        if let Some(cuda) = &self.cuda {
+            let binding = Device {
+                backend: "cuda".into(),
+                ids: cuda.ids.iter().map(ToString::to_string).collect(),
+                probe: cuda.probe.to_string_lossy().into_owned(),
+            };
+            command.env(
+                "PI_N_ACCELERATOR_BINDING",
+                serde_json::to_string(&binding).map_err(|e| e.to_string())?,
+            );
         }
         Ok(())
     }
 
+    /// Checkout, execution and settlement share one lease. Acquire under the
+    /// selected limits so even the device probe runs inside the writer's scope.
+    pub(crate) fn with_execution_scope<T, E: From<String>>(
+        self,
+        work: impl FnOnce(Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        process_control::with_resource_limits(self.limits, || {
+            let _lease = self.cuda.as_ref().map(CudaDevice::acquire).transpose()?;
+            work(self)
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct GpuId(Uuid);
+
+impl GpuId {
+    fn parse(value: &str) -> Result<Self, String> {
+        value
+            .strip_prefix("GPU-")
+            .filter(|uuid| uuid.len() == 36)
+            .and_then(|uuid| Uuid::parse_str(uuid).ok())
+            .map(Self)
+            .ok_or_else(|| "CUDA devices must be distinct exact GPU UUIDs".into())
+    }
+
+    fn selection(raw: &[String]) -> Result<Vec<Self>, String> {
+        if !(1..=8).contains(&raw.len()) {
+            return Err("CUDA needs between 1 and 8 explicit GPU UUIDs".into());
+        }
+        let mut ids = Vec::with_capacity(raw.len());
+        for value in raw {
+            let id = Self::parse(value)?;
+            if ids.contains(&id) {
+                return Err("CUDA devices must be distinct exact GPU UUIDs".into());
+            }
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+}
+
+impl fmt::Display for GpuId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "GPU-{}", self.0)
+    }
+}
+
+struct CudaDevice {
+    // Visibility order is part of the request; sort only the lock keys.
+    ids: Vec<GpuId>,
+    probe: PathBuf,
+}
+
+impl TryFrom<&Device> for CudaDevice {
+    type Error = String;
+
+    fn try_from(device: &Device) -> Result<Self, String> {
+        if device.backend != "cuda" || !cfg!(any(windows, target_os = "linux")) {
+            return Err(format!(
+                "Native accelerator backend not implemented on this host: {}; no CPU/OS fallback",
+                device.backend
+            ));
+        }
+        let probe = PathBuf::from(&device.probe);
+        if !probe.is_absolute() || !probe.is_file() {
+            return Err(
+                "CUDA needs explicit UUIDs and an existing absolute native nvidia-smi probe".into(),
+            );
+        }
+        Ok(Self {
+            ids: GpuId::selection(&device.ids)?,
+            probe,
+        })
+    }
+}
+
+impl CudaDevice {
+    fn acquire(&self) -> Result<DeviceLease, String> {
+        let lease = acquire_ids(&lease_parent()?, &self.ids)?;
+        self.identity()?;
+        Ok(lease)
+    }
+
     /// Stable native device evidence becomes part of D, not transient telemetry.
-    pub(crate) fn device_identity(&self) -> Result<Option<Vec<String>>, String> {
-        self.validate()?;
-        let Some(device) = &self.device else {
-            return Ok(None);
-        };
-        let mut command = Command::new(&device.probe);
+    fn identity(&self) -> Result<Vec<String>, String> {
+        let mut command = Command::new(&self.probe);
         command
             .args([
                 "--query-gpu=uuid,name,driver_version",
@@ -98,10 +224,15 @@ impl Resources {
         let output = crate::environment::controlled_output(command)?;
         let output = String::from_utf8(output).map_err(|e| e.to_string())?;
         let mut selected = Vec::new();
-        for id in &device.ids {
+        for id in &self.ids {
+            let id = id.to_string();
             let row = output
                 .lines()
-                .find(|row| row.split(',').next().map(str::trim) == Some(id.as_str()))
+                .find(|row| {
+                    row.split(',')
+                        .next()
+                        .is_some_and(|key| key.trim().eq_ignore_ascii_case(&id))
+                })
                 .ok_or_else(|| {
                     format!("Requested native CUDA device unavailable: {id}; no substitute")
                 })?;
@@ -112,12 +243,13 @@ impl Resources {
             selected.push(fields.join(","));
         }
         selected.sort();
-        Ok(Some(selected))
+        Ok(selected)
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct DeviceLease {
+#[must_use = "dropping the lease releases all devices"]
+struct DeviceLease {
     _files: Vec<fs::File>,
 }
 
@@ -133,19 +265,7 @@ fn lease_parent() -> Result<PathBuf, String> {
     Ok(parent)
 }
 
-pub(crate) fn acquire(config: &EnvironmentConfig) -> Result<DeviceLease, String> {
-    let Some(resources) = &config.resources else {
-        return Ok(DeviceLease { _files: vec![] });
-    };
-    let Some(device) = resources.device.as_ref() else {
-        return Ok(DeviceLease { _files: vec![] });
-    };
-    let lease = acquire_ids(&lease_parent()?, &device.ids)?;
-    resources.device_identity()?;
-    Ok(lease)
-}
-
-fn acquire_ids(parent: &Path, ids: &[String]) -> Result<DeviceLease, String> {
+fn acquire_ids(parent: &Path, ids: &[GpuId]) -> Result<DeviceLease, String> {
     match try_acquire_ids(parent, ids)? {
         LeaseAttempt::Acquired(lease) => Ok(lease),
         LeaseAttempt::Busy(id) => Err(format!(
@@ -156,18 +276,15 @@ fn acquire_ids(parent: &Path, ids: &[String]) -> Result<DeviceLease, String> {
 
 enum LeaseAttempt {
     Acquired(DeviceLease),
-    Busy(String),
+    Busy(GpuId),
 }
 
-fn try_acquire_ids(parent: &Path, ids: &[String]) -> Result<LeaseAttempt, String> {
+fn try_acquire_ids(parent: &Path, ids: &[GpuId]) -> Result<LeaseAttempt, String> {
     let mut keys = ids.to_vec();
     keys.sort();
     let mut files = Vec::new();
     for id in keys {
-        if !id.starts_with("GPU-") || uuid::Uuid::parse_str(&id[4..]).is_err() {
-            return Err("Invalid device lease key".into());
-        }
-        let path = parent.join(format!("cuda-{}.lock", id.to_ascii_lowercase()));
+        let path = parent.join(format!("cuda-gpu-{}.lock", id.0));
         real_child_path(parent, &path, true)?;
         let Some(file) = native_runtime_storage::lock_file(&path, false)? else {
             return Ok(LeaseAttempt::Busy(id));
@@ -175,16 +292,6 @@ fn try_acquire_ids(parent: &Path, ids: &[String]) -> Result<LeaseAttempt, String
         files.push(file);
     }
     Ok(LeaseAttempt::Acquired(DeviceLease { _files: files }))
-}
-
-pub(crate) fn bind(command: &mut Command, config: &EnvironmentConfig) -> Result<(), String> {
-    if let Some(device) = config.resources.as_ref().and_then(|r| r.device.as_ref()) {
-        command.env(
-            "PI_N_ACCELERATOR_BINDING",
-            serde_json::to_string(device).map_err(|e| e.to_string())?,
-        );
-    }
-    Ok(())
 }
 
 /// The trusted project must actually compute and synchronize through PyTorch;
@@ -212,12 +319,71 @@ print(json.dumps({'backend':'cuda','framework':torch.__version__,'runtime':torch
 mod tests {
     use super::*;
 
+    fn with_execution_scope<T>(
+        request: Option<&Resources>,
+        work: impl FnOnce(ExecutionResources) -> Result<T, String>,
+    ) -> Result<T, String> {
+        ExecutionResources::check(request)?.with_execution_scope(work)
+    }
+
+    #[test]
+    fn execution_scope_checks_requests_before_work_and_applies_native_units() {
+        with_execution_scope(None, |resources| {
+            assert_eq!(resources.initialize_timeout, Duration::from_secs(120));
+            assert_eq!(resources.result_timeout, None);
+            assert_eq!(resources.output_limit.bytes(), 4 * 1024 * 1024);
+            Ok::<_, String>(())
+        })
+        .unwrap();
+
+        let mut request = Resources {
+            initialize_timeout_seconds: Some(1),
+            result_timeout_seconds: Some(31_536_000),
+            max_output_bytes: Some(256 * 1024 * 1024),
+            ..Default::default()
+        };
+        with_execution_scope(Some(&request), |resources| {
+            assert_eq!(resources.initialize_timeout, Duration::from_secs(1));
+            assert_eq!(
+                resources.result_timeout,
+                Some(Duration::from_secs(31_536_000))
+            );
+            assert_eq!(resources.output_limit.bytes(), 256 * 1024 * 1024);
+            Ok::<_, String>(())
+        })
+        .unwrap();
+
+        request.result_timeout_seconds = Some(31_536_001);
+        let result: Result<(), String> = with_execution_scope(Some(&request), |_| {
+            panic!("invalid resources must not start a writer")
+        });
+        assert!(result.unwrap_err().contains("timeout"));
+    }
+
+    #[test]
+    fn gpu_selection_preserves_visibility_order_and_rejects_aliases() {
+        let first = GpuId(Uuid::from_u128(0xabcd));
+        let second = GpuId(Uuid::from_u128(1));
+        let upper = first.to_string().to_ascii_uppercase();
+        assert_eq!(
+            GpuId::selection(&[upper.clone(), second.to_string()]).unwrap(),
+            [first, second]
+        );
+        assert!(GpuId::selection(&[upper, first.to_string()]).is_err());
+        assert!(GpuId::selection(&[format!("GPU-{}", first.0.simple())]).is_err());
+        assert!(GpuId::selection(&[]).is_err());
+        let too_many: Vec<_> = (0..9)
+            .map(|n| GpuId(Uuid::from_u128(n)).to_string())
+            .collect();
+        assert!(GpuId::selection(&too_many).is_err());
+    }
+
     /// `flock` is per open file description and `fork` shares it, so a
     /// concurrently forked child (any test that spawns a process) can still
     /// hold an inherited description for a moment after this process drops it.
     /// Require the lease to be free, but allow that brief window: a real fd leak
     /// never releases, so it still fails.
-    fn acquire_released(root: &Path, ids: &[String]) -> DeviceLease {
+    fn acquire_released(root: &Path, ids: &[GpuId]) -> DeviceLease {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             match try_acquire_ids(root, ids) {
@@ -234,10 +400,9 @@ mod tests {
     #[test]
     fn leases_are_exclusive_across_threads_and_release_partial_multi_device_acquisition() {
         let root = tempfile::tempdir().unwrap();
-        let a = format!("GPU-{}", uuid::Uuid::new_v4());
-        let b = format!("GPU-{}", uuid::Uuid::new_v4());
+        let [a, b] = [GpuId(Uuid::from_u128(1)), GpuId(Uuid::from_u128(2))];
         let held = acquire_ids(root.path(), std::slice::from_ref(&b)).unwrap();
-        let conflict = acquire_ids(root.path(), &[a.clone(), b.clone()]).unwrap_err();
+        let conflict = acquire_ids(root.path(), &[b, a]).unwrap_err();
         assert!(
             conflict.contains("busy"),
             "expected lease conflict, got: {conflict}"
@@ -246,9 +411,8 @@ mod tests {
         // took, so a single-device acquisition of it succeeds again.
         let a_lease = acquire_released(root.path(), std::slice::from_ref(&a));
         let path = root.path().to_path_buf();
-        let other = b.clone();
         assert!(
-            std::thread::spawn(move || acquire_ids(&path, &[other]).is_err())
+            std::thread::spawn(move || acquire_ids(&path, &[b]).is_err())
                 .join()
                 .unwrap()
         );
@@ -262,7 +426,7 @@ mod tests {
             return;
         };
         let root = PathBuf::from(root);
-        let id = std::env::var("PI_N_TEST_DEVICE_LEASE_ID").unwrap();
+        let id = GpuId::parse(&std::env::var("PI_N_TEST_DEVICE_LEASE_ID").unwrap()).unwrap();
         let _lease = acquire_ids(&root, &[id]).unwrap();
         fs::write(root.join("ready"), "leased").unwrap();
         std::thread::sleep(std::time::Duration::from_secs(30));
@@ -271,7 +435,7 @@ mod tests {
     #[test]
     fn device_leases_coordinate_native_processes_and_release_after_crash() {
         let root = tempfile::tempdir().unwrap();
-        let id = format!("GPU-{}", uuid::Uuid::new_v4());
+        let id = GpuId(Uuid::new_v4());
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -279,7 +443,7 @@ mod tests {
                 "--nocapture",
             ])
             .env("PI_N_TEST_DEVICE_LEASE_ROOT", root.path())
-            .env("PI_N_TEST_DEVICE_LEASE_ID", &id)
+            .env("PI_N_TEST_DEVICE_LEASE_ID", id.to_string())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::inherit())
             .spawn()
@@ -387,7 +551,7 @@ if(allocation)process.send('ALLOCATED');"#;
             memory_bytes: Some(384 * 1024 * 1024),
             ..Default::default()
         };
-        let single = crate::process_control::with_resource_limits(Some(&resources), || {
+        let single = with_execution_scope(Some(&resources), |_| {
             crate::environment::controlled_output(native_memory_probe(program, 1))
         })
         .expect("The same aggregate quota must admit one descendant");
@@ -398,7 +562,7 @@ if(allocation)process.send('ALLOCATED');"#;
                 .count(),
             1
         );
-        let result = crate::process_control::with_resource_limits(Some(&resources), || {
+        let result = with_execution_scope(Some(&resources), |_| {
             crate::environment::controlled_output(native_memory_probe(program, 2))
         });
         let error = result.unwrap_err();
@@ -426,7 +590,7 @@ Promise.all([0,1].map(()=>new Promise((resolve,reject)=>{let out='';const c=spaw
         let run = |resources: Option<&Resources>| {
             let mut command = Command::new(crate::native::trusted_node().unwrap());
             command.args(["-e", script]);
-            let output = crate::process_control::with_resource_limits(resources, || {
+            let output = with_execution_scope(resources, |_| {
                 crate::environment::controlled_output(command)
             })
             .unwrap();

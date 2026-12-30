@@ -107,7 +107,7 @@ fn run(mut command: Command, object: &str, expected: &str) -> Result<(), String>
     };
     // Host snapshot utilities keep their existing resource-limit semantics;
     // registration adds cancellation ownership, not a new memory/CPU gate.
-    child.tree = Some(crate::process_control::with_resource_limits(None, || {
+    child.tree = Some(crate::process_control::with_resource_limits(Default::default(), || {
         crate::process_control::track(&child.process)
     })?);
     let mut input = child

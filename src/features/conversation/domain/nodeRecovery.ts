@@ -1,4 +1,5 @@
 import type { Snapshot } from "../../../types";
+import { stripManagedAttachmentMentions } from "../../../utils/attachmentPath";
 import { currentObservation, runCapabilities } from "../../../lib/runCapabilities";
 
 export function directRecovery(view: Snapshot) {
@@ -6,11 +7,16 @@ export function directRecovery(view: Snapshot) {
   if (view.planType === "serial" && hint && hint.recoverySequence === view.eventCursor) return hint;
 }
 
+/** A file-only opening has a wire goal, but no text to carry into Home. */
+export function directRecoveryText(view: Snapshot) {
+  return directRecovery(view)?.action === "new" ? stripManagedAttachmentMentions(view.originalGoal).trim() : "";
+}
+
 /** A late delivery can revoke a lost-host action without a new event.
  * Never turn a stale Copy request into navigation without the copy. */
 export function canRestartDirect(displayed: Snapshot, view: Snapshot, latest: Snapshot | undefined, copy: boolean) {
   const action = directRecovery(displayed)?.action;
-  return (action === "new" || (!copy && action === "reinvoke")) &&
+  return (copy ? !!directRecoveryText(displayed) : action === "new" || action === "reinvoke") &&
     !!latest && currentObservation(displayed, view) && currentObservation(view, latest) &&
     directRecovery(view)?.action === action && directRecovery(latest)?.action === action;
 }

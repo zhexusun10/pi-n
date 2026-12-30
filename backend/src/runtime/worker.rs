@@ -59,23 +59,13 @@ pub(crate) fn perform_dispatched(
     #[cfg(not(feature = "fixture"))]
     take_launch: impl FnOnce() -> Result<engine::LaunchBinding, ExecutionFailure>,
 ) -> NodeResult {
-    let resources = job
-        .config
-        .environment
-        .as_ref()
-        .and_then(|e| e.resources.as_ref());
-    crate::process_control::with_resource_limits(resources, || {
-        let _device = job
-            .config
-            .environment
-            .as_ref()
-            .map(crate::environment_resources::acquire)
-            .transpose()?;
-        let repository = resolve_repository(root, &job.config)?;
-        let work = Work {
-            job, root, repository: &repository, path: Path::new(&job.execution.worktree),
-        };
-        let prepared = work.prepare(on_merger_event, on_prepared)?;
+    let repository = resolve_repository(root, &job.config)?;
+    let work = Work {
+        job, root, repository: &repository, path: Path::new(&job.execution.worktree),
+    };
+    job.plan.workspace.validate_path(work.path, &repository)?;
+    managed::with_selected(job, root, |selected| {
+        let prepared = work.prepare(selected, on_merger_event, on_prepared)?;
         let turn = prepared.bind_writer()?;
         let answer = turn.run(
             &mut on_output,
@@ -121,11 +111,10 @@ struct Answer<'a> {
 impl<'a> Work<'a> {
     fn prepare(
         self,
+        selected: Option<managed::Selected<'a>>,
         on_merger_event: impl FnMut(EventKind) -> Result<(), String>,
         on_prepared: impl FnOnce(String) -> Result<(), ExecutionFailure>,
     ) -> Result<Prepared<'a>, ExecutionFailure> {
-        self.job.plan.workspace.validate_path(self.path, self.repository)?;
-        let selected = managed::open(&self)?;
         let slot = checkout::inspect(&self, selected.as_ref())?;
         let (checked, exclusions) = managed::preflight(&self, &slot, selected)?;
         let before = checkout::materialize(

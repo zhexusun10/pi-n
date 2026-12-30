@@ -226,20 +226,13 @@ pub(crate) fn perform_result(
     mut on_prepared: impl FnMut(crate::environment::CompositeResult) -> Result<(), String>,
 ) -> Result<(String, crate::environment::ResultDescriptor), String> {
     crate::process_control::with_owner(&job.run_id, || {
-        crate::process_control::with_resource_limits(
-            job.config
-                .environment
-                .as_ref()
-                .and_then(|e| e.resources.as_ref()),
-            || {
-                control.check()?;
-                let policy = job
-                    .config
-                    .environment
-                    .as_ref()
-                    .ok_or("Missing environment policy")?;
-                let _device = crate::environment_resources::acquire(policy)?;
-                let store = crate::environment::Environments::new(&job.root, &job.run_id, policy)?;
+        control.check()?;
+        let policy = job.config.environment.as_ref().ok_or("Missing environment policy")?;
+        crate::environment::Environments::with_execution_scope(
+            &job.root,
+            &job.run_id,
+            policy,
+            |store| {
                 store.validate_result(&job.descriptor.result)?;
                 let path = Path::new(&job.descriptor.workspace);
                 let mut exclusions = store.exclusions_at(path, &job.descriptor.result.launch_ref)?;
@@ -339,30 +332,8 @@ pub(crate) fn perform_result(
                 let mut command = crate::native::fixture_execution_command(path)?;
                 crate::native::bind_result_program(&mut command, &repository, path);
                 command.args(&job.args);
-                crate::environment::bind_command(
-                    &mut command,
-                    &job.root,
-                    &job.run_id,
-                    policy,
-                    &input,
-                    path,
-                    &session,
-                )?;
-                let timeout = policy
-                    .resources
-                    .as_ref()
-                    .and_then(|r| r.result_timeout_seconds)
-                    .map(std::time::Duration::from_secs);
-                let output_limit = policy
-                    .resources
-                    .as_ref()
-                    .and_then(|r| r.max_output_bytes)
-                    .unwrap_or(4 * 1024 * 1024) as usize;
-                let output = crate::environment::controlled_output_with_limits(
-                    command,
-                    timeout,
-                    output_limit,
-                )?;
+                store.bind_command(&mut command, &input, path, &session)?;
+                let output = store.result_output(command)?;
                 control.check()?;
                 let live = store.discover(path, &input, &session)?;
                 exclusions.extend(store.exclusions_at(path, live.launch_ref())?);

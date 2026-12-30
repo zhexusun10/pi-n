@@ -30,15 +30,22 @@ impl Selected<'_> {
     }
 }
 
-pub(super) fn open<'a>(work: &Work<'a>) -> Result<Option<Selected<'a>>, String> {
-    let Some(policy) = &work.job.config.environment else { return Ok(None) };
+pub(super) fn with_selected<'a>(
+    job: &'a super::Job,
+    root: &std::path::Path,
+    run: impl FnOnce(Option<Selected<'a>>) -> super::NodeResult,
+) -> super::NodeResult {
+    let Some(policy) = &job.config.environment else {
+        return crate::process_control::with_resource_limits(Default::default(), || run(None));
+    };
     #[cfg(not(feature = "fixture"))]
-    if !work.job.in_source() && !policy.launch.state_bound() {
+    if !job.in_source() && !policy.launch.state_bound() {
         return Err("Legacy in-project native state requires explicit migration/reconstruction before another agent launch; the original workspace is retained".into());
     }
-    let input = work.job.plan.environment.selected.as_ref().ok_or("Missing managed environment input")?;
-    let store = Environments::new(work.root, &work.job.run_id, policy)?;
-    Ok(Some(Selected { store, input, policy }))
+    let input = job.plan.environment.selected.as_ref().ok_or("Missing managed environment input")?;
+    Environments::with_execution_scope(root, &job.run_id, policy, |store| {
+        run(Some(Selected { store, input, policy }))
+    })
 }
 
 pub(super) fn preflight<'a>(

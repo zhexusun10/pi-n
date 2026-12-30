@@ -35,7 +35,7 @@ function configure(t, f, url) {
   process.env[name] = token;
   t.after(() => { delete process.env[name]; });
   writeFileSync(join(f.agent, 'a2a.json'), JSON.stringify({ agents: { peer: { url, tokenEnv: name } } }));
-  return (action, fields, options) => callAgent(f.agent, { action, agent: 'peer', ...fields }, options);
+  return (action, fields, options) => callAgent(f.agent, { action, agent: action === 'list' ? undefined : 'peer', ...fields }, options);
 }
 
 test('A2A is opt-in, authenticated and versioned; invalid input never starts a turn', async t => {
@@ -485,6 +485,29 @@ test('A2A integration details show the local launcher and names but no destinati
   assert.ok(!existsSync(join(f.agent, 'a2a-runtime')));
 });
 
+test('A2A validates each action before card discovery', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const call = configure(t, f, 'https://peer.invalid');
+  const fetch = t.mock.method(globalThis, 'fetch', () => assert.fail('unexpected discovery'));
+  for (const action of ['card', 'send', 'tasks', 'get', 'cancel', 'subscribe']) {
+    await assert.rejects(call(action, { agent: undefined }), /agent is required/);
+  }
+  for (const action of ['get', 'cancel', 'subscribe']) {
+    await assert.rejects(call(action), /taskId is required/);
+    await assert.rejects(call(action, { taskId: '  ' }), /nonempty taskId/);
+  }
+  await assert.rejects(call('send'), /text is required/);
+  await assert.rejects(call('send', { text: '  ' }), /nonempty text/);
+  await assert.rejects(call('send', { text: 'hello', returnImmediately: 'false' }), /must be boolean/);
+  await assert.rejects(call('send', { text: 'hello', pageToken: 'p' }), /unexpected parameter pageToken/);
+  await assert.rejects(call('tasks', { taskId: 't' }), /unexpected parameter taskId/);
+  await assert.rejects(call('cancel', { taskId: ['t'] }), /nonempty taskId/);
+  await assert.rejects(call('list', { agent: 'peer' }), /unexpected parameter agent/);
+  await assert.rejects(call('unknown'), /Unknown A2A action/);
+  assert.equal(fetch.mock.callCount(), 0);
+});
+
 test('A2A client enforces separate discovery, response idle and total deadlines', { timeout: 10000 }, async t => {
   const f = await fixture();
   let partial = false;
@@ -563,13 +586,34 @@ test('A2A client preserves the card and selects the first usable same-origin int
   const origin = `http://127.0.0.1:${peer.address().port}`;
   const card = { name: 'Multi', supportedInterfaces: [
     { protocolBinding: 'GRPC', protocolVersion: '1.0', url: 'grpc.example.invalid:443' },
-    ...[origin + '/first', origin + '/second', 'https://elsewhere.invalid'].map(url =>
-      ({ url, protocolVersion: '1.0', protocolBinding: 'HTTP+JSON' })),
+    ...['/bad?', '/bad#', '/bad#fragment', '/bad?query=1', '/first', '/second'].map(path =>
+      ({ url: origin + path, protocolVersion: '1.0', protocolBinding: 'HTTP+JSON' })),
+    { url: 'https://elsewhere.invalid', protocolVersion: '1.0', protocolBinding: 'HTTP+JSON' },
   ] };
   const call = configure(t, f, origin);
   assert.deepEqual(await call('card'), card);
   assert.equal((await call('send', { text: 'check' })).message.role, 'ROLE_AGENT');
   assert.equal(paths.at(-1), '/first/message:send');
+});
+
+test('A2A checks an explicit context before canceling a task, not just after', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const started = Promise.withResolvers();
+  const server = await serve({ token, port: 0 }, async ({ signal }) => {
+    started.resolve(signal);
+    await once(signal, 'abort');
+    return { stopReason: 'cancelled' };
+  });
+  t.after(() => server.close());
+  const call = configure(t, f, server.origin);
+  const { task } = await call('send', { text: 'work', contextId: 'first', returnImmediately: true });
+  const signal = await started.promise;
+  const taskId = task.id;
+  await assert.rejects(call('cancel', { taskId, contextId: 'other' }), /mismatch/);
+  assert.equal(signal.aborted, false);
+  assert.equal((await call('cancel', { taskId, contextId: 'first' })).status.state, 'TASK_STATE_CANCELED');
+  assert.equal(signal.aborted, true);
 });
 
 test('non-streaming A2A replies must belong to the requested task and context', async t => {
@@ -582,17 +626,18 @@ test('non-streaming A2A replies must belong to the requested task and context', 
     name: 'Peer', supportedInterfaces: [{ protocolBinding: 'HTTP+JSON', protocolVersion: '1.0', url: origin }],
   } : reply));
   const task = { id: 't', contextId: 'c', status: { state: 'TASK_STATE_COMPLETED' } };
-  const question = { text: 'continue', contextId: 'c', taskId: 't' };
+  const binding = { contextId: 'c', taskId: 't' };
+  const question = { ...binding, text: 'continue' };
   const agent = { ...message, role: 'ROLE_AGENT' };
   for (const wrong of [{ id: 'other' }, { contextId: 'other' }, { id: '' }, { contextId: '' }]) {
     reply = { ...task, ...wrong };
-    for (const action of ['get', 'cancel']) await assert.rejects(call(action, question), /mismatch/);
+    for (const action of ['get', 'cancel']) await assert.rejects(call(action, binding), /mismatch/);
     reply = { task: reply };
     await assert.rejects(call('send', question), /mismatch/);
   }
   for (const status of [undefined, {}, { state: 'TASK_STATE_UNSPECIFIED' }, { state: 'unknown' }]) {
     reply = { ...task, status };
-    await assert.rejects(call('get', question), /Invalid A2A task state/);
+    await assert.rejects(call('get', binding), /Invalid A2A task state/);
     reply = { tasks: [reply] };
     await assert.rejects(call('tasks'), /Invalid A2A task state/);
     reply = { task: { ...task, status } };
@@ -601,6 +646,8 @@ test('non-streaming A2A replies must belong to the requested task and context', 
   for (const wrong of [{ taskId: 'other' }, { contextId: 'other' }]) {
     reply = { message: { ...agent, ...wrong } };
     await assert.rejects(call('send', question), /mismatch/);
+    reply = { ...task, status: { ...task.status, message: { ...agent, ...wrong } } };
+    await assert.rejects(call('get', { taskId: 't' }), /mismatch/);
   }
   const file = { url: 'https://peer.invalid/file' };
   for (const wrong of [{ messageId: '' }, { role: 'ROLE_USER' }, { parts: [] }, { parts: [{}] }, { parts: [file] }]) {
@@ -608,9 +655,9 @@ test('non-streaming A2A replies must belong to the requested task and context', 
     await assert.rejects(call('send', question), /Invalid A2A agent message/);
   }
   reply = { ...task, artifacts: [{ artifactId: 'a', parts: [{ text: 'caption' }, file] }] };
-  await assert.rejects(call('get', question), /Invalid A2A text artifact/);
+  await assert.rejects(call('get', binding), /Invalid A2A text artifact/);
   reply = { ...task, status: { ...task.status, message: { ...agent, parts: [file] } } };
-  await assert.rejects(call('get', question), /Invalid A2A status message/);
+  await assert.rejects(call('get', binding), /Invalid A2A status message/);
   reply = { tasks: [task, { ...task, id: 'second', contextId: 'other' }] };
   await assert.rejects(call('tasks', { contextId: 'c' }), /mismatch/);
   assert.equal((await call('tasks')).tasks.length, 2);
@@ -648,6 +695,9 @@ test('A2A client rejects empty, interrupted and mismatched SSE but accepts messa
   await assert.rejects(run(working, update('TASK_STATE_COMPLETED', 'other')), /mismatch/i);
   await assert.rejects(run(update('TASK_STATE_COMPLETED')), /first event/i);
   const done = update('TASK_STATE_COMPLETED');
+  const mixed = update('TASK_STATE_COMPLETED');
+  mixed.statusUpdate.status.message = { ...message, role: 'ROLE_AGENT', contextId: 'other' };
+  await assert.rejects(run(working, mixed), /mismatch/i);
   await assert.rejects(run({ task: { id: 't', contextId: 'c' } }, done), /Invalid A2A task state/);
   await assert.rejects(run(working, update('unknown'), done), /Invalid A2A task state/);
   const artifact = { artifactId: 'a', parts: [{ data: { key: 'not text' } }] };
@@ -767,6 +817,114 @@ test('A2A client refuses cleartext remote URLs, redirects and cross-origin crede
   assert.equal(forwarded, 0);
 });
 
+test('A2A tool projects cards, tasks and progress without changing wire results', async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const origin = 'https://peer.invalid';
+  const call = configure(t, f, origin);
+  const { a2aExtension } = await import('../engine/a2a/tool.ts');
+  let tool;
+  await a2aExtension(f.agent, () => {}).factory({ registerTool(value) { tool = value; } });
+  const run = (action, fields = {}, update) => tool.execute('id', { action, agent: 'peer', ...fields }, undefined, update);
+  const card = {
+    name: 'Peer', description: 'Review code', capabilities: { streaming: true },
+    skills: [{ id: 'check', name: 'Check', description: 'Check code', examples: ['omit'] }],
+    supportedInterfaces: [{ protocolBinding: 'HTTP+JSON', protocolVersion: '1.0', url: origin }],
+  };
+  const task = { id: 't', contextId: 'c', status: { state: 'TASK_STATE_COMPLETED' },
+    history: [message], metadata: { internal: 'omit' }, artifacts: [{ artifactId: 'a', parts: [{ text: 'answer' }] }] };
+  const working = { ...task, status: { state: 'TASK_STATE_WORKING' } };
+  const agent = { ...message, role: 'ROLE_AGENT', parts: [{ text: 'more input?' }] };
+  const ids = { taskId: 't', contextId: 'c' };
+  const requests = [];
+  let reply;
+  t.mock.method(globalThis, 'fetch', async url => {
+    const path = String(url).slice(origin.length);
+    if (path.includes('.well-known')) return Response.json(card);
+    requests.push(path);
+    if (path.endsWith(':subscribe')) {
+      const frames = [{ task: working }, { artifactUpdate: { ...ids, artifact: task.artifacts[0] } },
+        { statusUpdate: { ...ids, status: task.status } }];
+      return new Response(frames.map(frame => 'data: ' + JSON.stringify(frame) + '\n\n').join(''),
+        { headers: { 'Content-Type': 'text/event-stream' } });
+    }
+    return Response.json(reply);
+  });
+  assert.deepEqual(await call('card'), card);
+  assert.deepEqual(JSON.parse((await run('card')).structuredContent.output), {
+    name: 'Peer', description: 'Review code', streaming: true,
+    skills: [{ id: 'check', name: 'Check', description: 'Check code' }],
+  });
+  reply = { tasks: [task], nextPageToken: 'next' };
+  const page = (await run('tasks')).structuredContent;
+  assert.deepEqual(JSON.parse(page.output), [{ ...ids, state: 'completed' }]);
+  assert.equal(page.nextPageToken, 'next');
+  reply = { task: { ...task, status: { state: 'TASK_STATE_INPUT_REQUIRED', message: agent }, artifacts: [] } };
+  assert.deepEqual((await run('send', { text: 'work' })).structuredContent,
+    { ...ids, output: 'more input?', state: 'input_required', truncated: false });
+  reply = task;
+  const expected = { ...ids, state: 'completed', output: 'answer', truncated: false };
+  assert.deepEqual((await run('get', ids)).structuredContent, expected);
+  assert.equal(requests.at(-1), '/tasks/t?historyLength=0');
+  const updates = [];
+  assert.deepEqual((await run('subscribe', ids, update => updates.push(update))).structuredContent, expected);
+  assert.equal(requests.at(-1), '/tasks/t?historyLength=0');
+  assert.deepEqual(updates.map(u => u.structuredContent.state), ['working', 'completed']);
+  assert.doesNotMatch(JSON.stringify(updates), /answer|hello|omit/);
+  assert.deepEqual((await call('get', ids)).history, [message]);
+  assert.equal(requests.at(-1), '/tasks/t');
+  reply = { ...task, status: { state: 'TASK_STATE_CANCELED' } };
+  assert.deepEqual((await run('cancel', ids)).structuredContent, { ...ids, state: 'canceled', output: '', truncated: false });
+});
+
+test('A2A uses Bash line and UTF-8 previews, session logs and save failures', async t => {
+  const { renderReply } = await import('../engine/a2a/tool.ts');
+  const { bindBashOutputDirectory } = await import('../engine/bash-output-path.mjs');
+  const sessionDir = historyDirectory(t);
+  bindBashOutputDirectory({ mode: 'rpc', sessionDir });
+  t.after(() => bindBashOutputDirectory({}));
+  const fields = { taskId: 't', contextId: 'c', state: 'completed' };
+  const lines = Array.from({ length: 2001 }, (_, i) => String(i)).join('\n');
+  const many = await renderReply({ ...fields, output: lines });
+  assert.equal(many.structuredContent.output, lines.slice(2));
+  assert.equal(many.structuredContent.truncated, true);
+  assert.equal(many.structuredContent.taskId, fields.taskId);
+  assert.equal(many.structuredContent.full_output_path, many.details.fullOutputPath);
+  assert.ok(many.details.fullOutputPath.startsWith(join(sessionDir, 'pi-a2a-')));
+  assert.equal(readFileSync(many.details.fullOutputPath, 'utf8'), lines);
+  assert.equal(many.content[0].text, JSON.stringify(fields) + '\n' + lines.slice(2) +
+    '\n\n[Showing lines 2-2001 of 2001. Full output: ' + many.details.fullOutputPath + ']');
+  const { projectReply } = await import('../engine/a2a/output.mjs');
+  for (const state of ['TASK_STATE_INPUT_REQUIRED', 'TASK_STATE_AUTH_REQUIRED', 'TASK_STATE_FAILED']) {
+    const status = { state, message: { parts: [{ text: 'action needed' }] } };
+    const task = { id: 't', contextId: 'c', status, artifacts: [{ parts: [{ text: lines }] }] };
+    const result = await renderReply(projectReply('send', { task }));
+    assert.ok(result.structuredContent.output.endsWith('action needed'), state);
+    assert.ok(readFileSync(result.details.fullOutputPath, 'utf8').includes(lines));
+  }
+  for (const length of [19000, 22000]) {
+    const contextId = 'c'.repeat(length);
+    const body = 'reply'.repeat(3900);
+    const result = await renderReply({ ...fields, contextId, output: body });
+    assert.equal(result.structuredContent.truncated, true);
+    assert.equal(result.structuredContent.taskId, fields.taskId);
+    assert.equal(result.structuredContent.state, fields.state);
+    assert.equal(result.structuredContent.contextId, undefined);
+    assert.equal(result.structuredContent.output, body);
+    assert.equal(readFileSync(result.details.fullOutputPath, 'utf8'), JSON.stringify({ contextId }) + '\n' + body);
+  }
+  const output = '界'.repeat(10000);
+  const progress = await renderReply({ output }, true);
+  assert.equal(progress.structuredContent.output, '界'.repeat(Math.floor(20480 / 3)));
+  assert.equal(progress.details.fullOutputPath, undefined);
+  bindBashOutputDirectory({ mode: 'rpc', sessionDir: many.details.fullOutputPath });
+  const failed = await renderReply({ output });
+  assert.ok(failed.structuredContent.full_output_error);
+  assert.equal(failed.structuredContent.full_output_path, undefined);
+  assert.equal(failed.structuredContent.output, progress.structuredContent.output);
+  assert.match(failed.content[0].text, /Could not save the full output:/);
+});
+
 test('Pi delegates through the configured A2A tool to a 1.0 HTTP+JSON peer only after approval', { timeout: 60000 }, async t => {
   const f = await fixture();
   const received = [];
@@ -792,8 +950,14 @@ test('Pi delegates through the configured A2A tool to a 1.0 HTTP+JSON peer only 
   writeFileSync(join(f.agent, 'a2a.json'), JSON.stringify({ agents: { reviewer: { url: origin, tokenEnv: 'REVIEWER_TOKEN' } } }));
   const api = await connect(f);
   const { sessionId } = await api.call('session/new', { cwd: f.project, mcpServers: [] });
+  await ask(api, sessionId, 'delegate-proof missing');
+  const schema = f.requests[0].tools.find(tool => tool.function.name === 'a2a').function.parameters;
+  assert.deepEqual(schema.properties.action.enum, ['list', 'card', 'send', 'tasks', 'get', 'cancel', 'subscribe']);
+  assert.match(schema.properties.taskId.description, /get, cancel, subscribe.*paused task/);
+  assert.match(schema.properties.contextId.description, /conversation/);
+  assert.match(f.requests.at(-1).messages.at(-1).content, /text is required/);
+  assert.equal(api.approvals.length, 0);
   await ask(api, sessionId, 'delegate-proof');
-  assert.ok(f.requests[0].tools.some(tool => tool.function.name === 'a2a'));
   assert.equal(api.approvals[0].toolCall.name, 'a2a');
   assert.equal(received.length, 0);
   f.allow = true;
@@ -801,8 +965,12 @@ test('Pi delegates through the configured A2A tool to a 1.0 HTTP+JSON peer only 
   assert.deepEqual(received.map(r => r.url), ['/.well-known/agent-card.json', '/message:send']);
   assert.ok(received.every(r => r.headers['a2a-version'] === '1.0' && r.headers.authorization === 'Bearer ' + token));
   assert.deepEqual(received[1].body.message.parts, [{ text: 'Check this change' }]);
-  const result = JSON.parse(f.requests.at(-1).messages.at(-1).content);
-  assert.equal(result.message.parts[0].text, peerText);
+  const result = f.requests.at(-1).messages.at(-1).content;
+  const [, path] = result.match(/\[Showing last 20\.0KB of line 1 \(line is [\d.]+KB\)\. Full output: (.+pi-a2a-[a-f0-9]{16}\.log)\]$/);
+  t.after(() => rmSync(path, { force: true }));
+  assert.equal(readFileSync(path, 'utf8'), peerText);
+  assert.equal(result.split('\n\n[')[0], Buffer.from(peerText).subarray(-20 * 1024).toString());
+  assert.ok(!JSON.stringify([api.updates, f.requests]).includes(peerText));
   assert.ok(!JSON.stringify([f.requests, api.updates, api.approvals]).includes(token));
 });
 
@@ -821,10 +989,11 @@ for (const codeMode of ['on', 'only', 'auto']) {
     const first = f.requests[0];
     assert.ok(first.tools.some(tool => tool.function.name === 'codemode'));
     assert.ok(!first.tools.some(tool => tool.function.name === 'a2a'));
-    assert.doesNotMatch(JSON.stringify(first.messages.filter(m => m.role === 'system')), /\ba2a\b|List agents, inspect cards/i);
+    assert.doesNotMatch(JSON.stringify(first.messages.filter(m => m.role === 'system')), /\ba2a\b|Discover remote agents/i);
     const result = JSON.stringify(f.requests.at(-1).messages.at(-1));
     assert.match(result, /reviewer/);
-    assert.match(result, /List agents, inspect cards/);
+    assert.match(result, /Discover remote agents, delegate text tasks/);
+    assert.match(result, /full_output_path/);
     saveA2aAccess(false, f.agent);
     await ask(api, sessionId, 'a2a-discovery-proof again');
     assert.match(JSON.stringify(f.requests.at(-1).messages.at(-1)), /A2A is disabled/);

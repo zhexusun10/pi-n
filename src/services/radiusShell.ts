@@ -10,13 +10,33 @@ export function installRadiusShell() {
   const length = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : 0;
   let sequence = 0, visiting = true, accepted = false, pending = false;
   let frame = 0;
+  let departure: MessagePort | undefined;
+  function scheduleReady() {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        send({ kind: 'ready', version: 1, sequence });
+        pending = false;
+      });
+    });
+  }
   window.addEventListener('message', event => {
     if (!visiting || event.source !== window.parent || event.origin !== shell || event.data?.channel !== 'pi-host') return;
     const message = event.data.message;
     if (message?.version !== 1 || (message.kind !== 'hello' && !(accepted && message.kind === 'values')) ||
-        !Number.isSafeInteger(message.sequence) || message.sequence <= sequence) return;
+        !Number.isSafeInteger(message.sequence) || message.sequence < 1) return;
+    // Each greeting needs a reply, but only newer values can change layout.
+    if (message.kind === 'hello') {
+      if (event.ports.length === 1) {
+        departure?.close();
+        departure = event.ports[0];
+      }
+      accepted = pending = true;
+    }
+    const newer = message.sequence > sequence;
+    if (pending && (message.kind === 'hello' || newer)) scheduleReady();
+    if (!newer) return;
     sequence = message.sequence;
-    if (message.kind === 'hello') accepted = pending = true;
     const { titlebarArea: area, insets: inset, regions, linkBase } = message.values ?? {};
     const top = Math.min(160, Math.max(length(inset?.top), length(area?.y) + length(area?.height)));
     root.style.setProperty('--radius-top', top + 'px');
@@ -38,20 +58,13 @@ export function installRadiusShell() {
     for (const edge of ['left', 'bottom', 'right']) {
       root.style.setProperty('--radius-' + edge, Math.min(120, length(inset?.[edge])) + 'px');
     }
-    if (!pending) return;
-    cancelAnimationFrame(frame);
-    frame = requestAnimationFrame(() => {
-      frame = requestAnimationFrame(() => {
-        send({ kind: 'ready', version: 1, sequence });
-        pending = false;
-      });
-    });
   });
   const hello = () => send({ kind: 'hello', version: 1, appearance: 'system' });
   window.addEventListener('pagehide', () => {
     visiting = accepted = pending = false;
     cancelAnimationFrame(frame);
-    send({ kind: 'bye', version: 1 });
+    // The departing frame's window may already be gone when the host receives this.
+    departure?.postMessage({ channel: 'pi-host', message: { kind: 'bye', version: 1 } });
   });
   window.addEventListener('pageshow', event => {
     if (event.persisted) { visiting = true; hello(); }

@@ -21,6 +21,8 @@
 
 按上方 JSON 示例创建 `~/.pi-n/pi-agent/a2a.json`，把 `url` 换为对方的 HTTPS 站点或完整 Agent Card 地址。公开服务可省略 `tokenEnv`；否则在启动 Piⁿ 的环境中设置对应变量，文件中只放变量名。只允许回环地址使用 HTTP，不接受跳转或跨源调用。配置至少一个有效 Agent 后，新会话才会注册 `a2a`。Code Mode 生效时该工具为 `deferred`，不会默认向模型声明或内联参数，可通过 `api("a2a")` 查询和 `await tools.a2a({ action: "list" })` 调用。非 Code Mode 下优先使用工具搜索，否则直接声明。新建 Direct、Planner 或图节点会话后可要求模型“用 a2a 工具把这段摘要交给 reviewer 审查”。只向可信服务发送允许外传的内容。
 
+工具只返回精简的名片、任务列表、状态和回复正文，不附带原始协议消息或任务历史。与前台 Bash 一样，最多显示末尾 20 KiB 或 2,000 行，先达到哪个限制就按哪个截断。截断时，完整输出保存到 `pi-a2a-*.log`。Code Mode 返回 `output`、`truncated`，截断时另附 `full_output_path` 或 `full_output_error`。任务 ID、上下文 ID、状态和分页令牌作为独立字段返回。如果超过 1 KiB 的标识或令牌与正文合计超出预览限制，请从完整日志首行读取该字段。CLI 仍返回协议 JSON。
+
 通过 ACP 使用 Direct 时，拒绝 `a2a` 工具调用会阻止本次获取远端名片或发送任务，但不会撤销模型推理或取消已提交的远端任务。ACP 的 Compile 模式按整轮授权，不逐次询问工具权限。
 
 ## 提供 Piⁿ 服务

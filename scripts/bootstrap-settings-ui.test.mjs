@@ -425,6 +425,28 @@ async function radiusPhone(handler = async () => false, reducedMotion = "reduce"
   }
 }
 
+test("Radius acknowledges repeated host greetings without rolling back layout and uses the departure port", async () => {
+  const { page, context, frame, toggle } = await radiusPhone();
+  try {
+    await page.evaluate(() => {
+      window.layout(95); // values #2
+      const channel = new MessageChannel();
+      channel.port1.onmessage = e => { window.departure = e.data; };
+      window.addEventListener("message", e => {
+        if (e.data?.message?.kind === "ready") window.ready = e.data.message.sequence;
+      });
+      document.querySelector("iframe").contentWindow.postMessage({ channel: "pi-host", message: {
+        kind: "hello", version: 1, sequence: 1, capabilities: [], values: { insets: { top: 10 } },
+      } }, "https://workbench.invalid", [channel.port2]);
+    });
+    await until(() => page.evaluate(() => window.ready === 2));
+    assert.equal((await toggle.boundingBox()).x, 55);
+    await frame.locator("html").evaluate(() => window.dispatchEvent(new PageTransitionEvent("pagehide")));
+    await until(() => page.evaluate(() => !!window.departure));
+    assert.deepEqual(await page.evaluate(() => window.departure), { channel: "pi-host", message: { kind: "bye", version: 1 } });
+  } finally { await context.close(); }
+});
+
 test("Radius phone dismisses the sidebar on an outside tap without activating the workbench", async () => {
   const { page, context, frame, toggle } = await radiusPhone();
   try {
@@ -3344,15 +3366,17 @@ for (const outcome of ["unknown", "deleted", "malformed", "gateway", "empty-erro
   } finally { gate.resolve(); await context.close(); }
 });
 
-for (const [action, hint, reason] of [
+const fileOnlyGoal = '@"/mock/attachment-inputs/00000000-0000-4000-8000-000000000001/notes.txt"';
+for (const [action, hint, reason, goal = "/display-only"] of [
   ["wait", null, "verification_pending"],
   ["wait", null, "exiting"],
   ["new", "Start a new conversation and check the message and attachments"],
+  ["new", "Start a new conversation and check the message and attachments", undefined, fileOnlyGoal],
   ["reinvoke", "Run the extension again in a new conversation"],
-]) test(`Direct recovery action ${reason ?? action} cannot silently replay an opening`, { timeout: 30_000 }, async () => {
+]) test(`Direct recovery action ${goal === fileOnlyGoal ? "file-only" : reason ?? action} cannot silently replay an opening`, { timeout: 30_000 }, async () => {
   // Durable hints deliberately still allow resume. The current host verdict
   // is stricter and must also guard the prompt-box keyboard shortcut.
-  const current = { ...admittedDirect("interrupted", "/display-only", 7, true),
+  const current = { ...admittedDirect("interrupted", goal, 7, true),
     ...runFixture("interrupted", 7, { direct: action, canResume: true, allow: ["resume"] }) };
   if (reason) current.workbench.directRecovery.reason = reason;
   const { context, page, errors, calls } = await app(async (route, command, body) => {
@@ -3385,7 +3409,7 @@ for (const [action, hint, reason] of [
     }
     const fresh = page.getByRole("button", { name: "New Direct", exact: true });
     const copy = page.getByRole("button", { name: "Copy text to a new draft", exact: true });
-    assert.equal(await copy.count(), action === "new" ? 1 : 0);
+    assert.equal(await copy.count(), action === "new" && goal !== fileOnlyGoal ? 1 : 0);
     if (action === "wait") assert.equal(await fresh.count(), 0);
     else {
       await fresh.click();
@@ -3403,7 +3427,7 @@ for (const previous of ["", "An unrelated draft"]) test(
   `Direct recovery copies only text with explicit consent and preserves existing drafts (${!!previous})`,
   { timeout: 30_000 }, async () => {
     const text = "Inspect this material";
-    const goal = text + ' @"/mock/attachment-inputs/00000000-0000-4000-8000-000000000001/notes.txt"';
+    const goal = text + " " + fileOnlyGoal;
     const current = { ...admittedDirect("copyable", goal, 7, true),
       ...runFixture("copyable", 7, { direct: "new", canResume: true, allow: ["resume"] }) };
     const { context, page, errors, calls } = await app(async (route, command, body) => {

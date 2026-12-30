@@ -60,6 +60,8 @@ function buildManifest({ upstream, packages }, includeDev) {
     add('typescript', upstream.devDependencies.typescript);
     add('@types/node', upstream.devDependencies['@types/node']);
   }
+  // GHSA-p9q2-3w37-w9wr: use the patched release until Pi updates its pin.
+  if (dependencies.minimatch === '11.0.13') dependencies.minimatch = '11.0.31';
   return {
     name: 'pi-n-pi-dependencies', version, private: true, type: 'module',
     description: 'Pinned dependencies for the unmodified Pi source runtime; no example workspaces or shelljs build chain.',
@@ -222,11 +224,9 @@ export function verifyPiDependencies(root, { installationRoot = root, profileCac
 export function installPiDependencies(root, runNpm) {
   verifyDependencyProfile(root);
   const profile = profileDirectory(root);
-  runNpm(profile, 'ci', '--ignore-scripts');
-  // Apply the reviewed workaround to the install that will actually be used,
-  // then audit the entire reviewed profile. An upstream patched release replaces it.
+  // The security-audit workflow checks advisories separately from locked installs.
+  runNpm(profile, 'ci', '--ignore-scripts', '--no-audit');
   execFileSync(process.execPath, [join(root, 'scripts/patch-picomatch.mjs'), profile], { stdio: 'inherit' });
-  execFileSync(process.execPath, [join(root, 'scripts/npm-audit.mjs'), '--prefix', profile, '--audit-level', 'moderate'], { stdio: 'inherit' });
   const source = join(root, 'pi');
   const modules = join(source, 'node_modules');
   try {

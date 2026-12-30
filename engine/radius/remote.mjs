@@ -32,19 +32,20 @@ async function identify(token, signal) {
   return { user, org };
 }
 
-export function radiusHostUrl(id, host = hostname()) {
+export function radiusHostUrl(id, host = hostname(), replace = true) {
   // Radius caps the complete display name at 63 Unicode characters.
   const name = Array.from('Piⁿ - ' + host.trim()).slice(0, 63).join('').trimEnd();
   const url = new URL('/v1/servers/' + id + '/connect', gateway);
   url.protocol = 'wss:';
   // The v6 handshake requires a join prefix; this host offers no invites.
   url.search = new URLSearchParams({ name, bridge: 'pi-host', channel_tickets: '1',
-    join_prefix: '/_pi-roam/invite/', replace: '1' });
+    join_prefix: '/_pi-roam/invite/' });
+  if (replace) url.searchParams.set('replace', '1');
   return url;
 }
 
-function dial(id, token) {
-  return new WebSocket(radiusHostUrl(id), 'pi-server.host.v6', {
+function dial(id, token, replace) {
+  return new WebSocket(radiusHostUrl(id, hostname(), replace), 'pi-server.host.v6', {
     headers: { authorization: 'Bearer ' + token }, followRedirects: false,
     handshakeTimeout: 10000, perMessageDeflate: false, maxPayload: 1024 * 1024,
   });
@@ -61,7 +62,8 @@ function host(socket, target, signal, online) {
     };
     signal.addEventListener('abort', stop, { once: true });
     socket.on('unexpected-response', (_, response) => {
-      if ([401, 403, 409].includes(response.statusCode)) rejection = 'denied';
+      if (response.statusCode === 409) rejection = 'replaced';
+      else if ([401, 403].includes(response.statusCode)) rejection = 'denied';
       else if (response.statusCode !== 429 && response.statusCode < 500) rejection = 'failed';
       response.destroy();
       stop();
@@ -88,11 +90,11 @@ function host(socket, target, signal, online) {
       catch { stop(); }
     });
     socket.on('error', stop);
-    socket.once('close', code => {
+    socket.once('close', (code, reason) => {
       signal.removeEventListener('abort', stop);
       clearInterval(timer);
       channels?.close();
-      resolve(code === 1012 ? 'denied' : rejection);
+      resolve(code === 1012 && reason.toString() === 'Server host replaced' ? 'replaced' : rejection);
     });
   });
 }
@@ -154,7 +156,7 @@ export class RadiusAccess {
   }
 
   async #run(signal) {
-    let delay = 1000;
+    let delay = 1000, displaced;
     while (!signal.aborted) {
       let reason = 'retrying';
       try {
@@ -170,11 +172,16 @@ export class RadiusAccess {
           else {
             const id = this.#settings.serverId(owner);
             const url = shell + '/pi/' + encodeURIComponent(owner.org) + '/' + id;
-            const rejection = await host(this.connect(id, token), { ...this.#workbench, ...owner }, signal, () => {
+            // Reclaim a stale connection after network loss, but never evict
+            // a newer host on each retry. Wait until it releases this ID.
+            const socket = this.connect(id, token, id !== displaced);
+            const rejection = await host(socket, { ...this.#workbench, ...owner }, signal, () => {
+              displaced = undefined;
               delay = 1000;
               this.#view = { enabled: true, status: 'online', url };
             });
-            if (rejection) reason = rejection;
+            if (rejection === 'replaced') displaced = id;
+            else if (rejection) reason = rejection;
           }
         }
       } catch {

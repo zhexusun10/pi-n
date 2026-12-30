@@ -499,19 +499,6 @@ impl Drop for ChildReaper {
     }
 }
 
-struct ProcessGuard(process_control::ProcessTree);
-
-impl Drop for ProcessGuard {
-    fn drop(&mut self) {
-        // Terminate only when this guard is the last owner of the boundary. A
-        // held service keeps a clone, and its Job/process group must stay open
-        // so the service survives the node agent's exit.
-        if self.0.strong_count() <= 1 {
-            self.0.terminate();
-        }
-    }
-}
-
 pub fn terminate_all() {
     process_control::terminate_all();
 }

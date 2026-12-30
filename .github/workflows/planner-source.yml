@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+  workflow_call:
   schedule:
     - cron: '17 4 * * 2'
 
@@ -19,12 +20,66 @@ concurrency:
   cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
+  plan:
+    name: Select checks
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      scope: ${{ steps.changes.outputs.scope || 'full' }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2
+      # Manual, weekly and release-tag runs never use path shortcuts.
+      - id: changes
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-scope.mjs >> "$GITHUB_OUTPUT"
+      - name: Check documentation links without installing dependencies
+        if: steps.changes.outputs.scope == 'docs'
+        run: node --test scripts/documentation-links.test.mjs
+
+  frontend:
+    name: Frontend and repository contracts
+    needs: plan
+    if: needs.plan.outputs.scope != 'docs'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: ./.github/actions/install-node-deps
+      - run: npm run pi:setup
+      - name: Verify development scripts and test inventory
+        run: npm run test:scripts
+      - name: Type-check the frontend
+        run: npm run check
+      - name: Type-check TypeScript tests and browser fixtures against the current APIs
+        run: npm run check:tests
+      # Pure state and rendering tests use mocked desktop transports.
+      - name: Verify frontend state, i18n and transcript contracts
+        run: npm run test:frontend
+      - name: Install Chromium and fonts for bilingual UI fixtures
+        run: |
+          node node_modules/@playwright/test/cli.js install --with-deps chromium
+          sudo apt-get install -y fonts-noto-cjk
+      - name: Verify browser edits, history, delayed actions and workspace refresh
+        timeout-minutes: 20
+        run: npm run test:ui:gate
+
   planner-source:
+    needs: plan
+    if: needs.plan.outputs.scope == 'native' || needs.plan.outputs.scope == 'full'
     name: Planner source / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    # Intel audits run the full prewarm matrix, build the fixture test binary
-    # and exercise three additional native suites on the same runner.
-    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 90 || 60 }}
+    timeout-minutes: ${{ matrix.os == 'macos-15-intel' && needs.plan.outputs.scope == 'full' && 90 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -60,25 +115,9 @@ jobs:
           /usr/bin/sandbox-exec -p '(version 1)(allow default)' /bin/sh -c ': <>/dev/null'
       - uses: ./.github/actions/install-node-deps
       - run: npm run pi:setup
-      - name: Verify development scripts and test inventory
-        if: runner.os == 'Linux' || runner.os == 'Windows'
+      - name: Verify platform-specific development scripts
+        if: runner.os == 'Windows'
         run: npm run test:scripts
-      # The check is host-neutral, so Linux covers it.
-      - name: Type-check the frontend
-        if: runner.os == 'Linux'
-        run: npm run check
-      - name: Type-check TypeScript tests and browser fixtures against the current APIs
-        if: runner.os == 'Linux'
-        run: npm run check:tests
-      # test:pi includes test:pi:host (SDK boundary and session lifetimes).
-      - name: Verify pinned Pi helpers, transports and SDK compatibility
-        if: runner.os == 'Linux'
-        timeout-minutes: 15
-        run: npm run test:pi
-      # Pure state and rendering tests use mocked desktop transports.
-      - name: Verify frontend state, i18n and transcript contracts
-        if: runner.os == 'Linux'
-        run: npm run test:frontend
       # Cwd and PATH behavior is host-specific; check these fast cases before
       # compiling Rust and running the full native environment acceptance.
       - name: Verify native launch bindings
@@ -91,10 +130,6 @@ jobs:
       - name: Verify Rust-to-TypeScript API wire contract alignment
         if: runner.os == 'Linux'
         run: npm run api:check
-      # Weekly and manual probes below reuse the full fixture build.
-      - name: Verify Compile scheduling, snapshot inheritance, failed revisions and event replay
-        if: runner.os == 'Linux' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
-        run: npm run test:backend
       - name: Verify production HTTP paths and safe workspace cleanup
         run: npm run test:hardening
       # The same production binary serves check-project-binding.mjs.
@@ -125,14 +160,9 @@ jobs:
         timeout-minutes: 4
         run: node scripts/cargo.mjs test --manifest-path backend/Cargo.toml --no-default-features --lib linux_sandbox::tests
       - name: Verify prewarm and shared native runtime acceptance
-        # Linux covers all admission scenarios on every change. Keep native
-        # lifecycle cases on desktop pushes/PRs and the full matrix on audits.
-        timeout-minutes: >-
-          ${{ runner.os == 'Linux' && 20 ||
-          runner.os == 'macOS' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 50 || 35 }}
-        run: >-
-          npm run ${{ runner.os != 'Linux' && (github.event_name == 'push' || github.event_name == 'pull_request')
-          && 'test:prewarm:desktop' || 'test:prewarm' }}
+        # Keep the expensive admission matrix off the everyday critical path.
+        timeout-minutes: ${{ runner.os == 'Linux' && 20 || runner.os == 'macOS' && needs.plan.outputs.scope == 'full' && 50 || 35 }}
+        run: npm run ${{ needs.plan.outputs.scope == 'full' && 'test:prewarm' || 'test:prewarm:smoke' }}
       - name: Verify macOS filesystem policy with real child processes
         if: runner.os == 'macOS'
         run: node scripts/cargo.mjs test --manifest-path backend/Cargo.toml --test sandbox
@@ -140,10 +170,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: '"PI_N_ENV_TEST_PARENT=C:\g-env-tests" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append'
-      # Unlike Linux, macOS runs test:backend on a different runner. A cold
-      # Intel fixture build can exhaust the six-minute measurement step.
-      - name: Build the macOS dependency probe binary
-        if: runner.os == 'macOS' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      # Prebuild outside the timed probes; Linux backend tests run on a separate host.
+      - name: Build the dependency probe binary
+        if: runner.os != 'Windows' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         timeout-minutes: 12
         run: node scripts/cargo.mjs test --manifest-path backend/Cargo.toml --no-default-features --features fixture --lib --no-run
       # Component cost evidence only on explicit/weekly runs; no release/publication
@@ -177,15 +206,15 @@ jobs:
       # `test:backend` and `environment-launch.test.mjs` already cover the Rust
       # and launch-binding units, so CI invokes `test:environment:acceptance`.
       - name: Verify managed E/L with real native Python, editable package and lifecycle
-        if: runner.os == 'Linux' || (runner.os == 'macOS' && github.event_name != 'push')
+        if: runner.os == 'Linux' || (runner.os == 'macOS' && needs.plan.outputs.scope == 'full')
         timeout-minutes: 10
         run: npm run test:environment:acceptance
       - name: Verify default environment discovery across a Graph chain (local model)
-        if: runner.os == 'Linux' || (runner.os == 'macOS' && github.event_name != 'push')
+        if: runner.os == 'Linux' || (runner.os == 'macOS' && needs.plan.outputs.scope == 'full')
         timeout-minutes: 10
         run: npm run test:environment-chain
       - name: Verify production Planner revisions, dependency composition and Merger (local model)
-        if: runner.os == 'Linux' || (runner.os == 'macOS' && github.event_name != 'push')
+        if: runner.os == 'Linux' || (runner.os == 'macOS' && needs.plan.outputs.scope == 'full')
         timeout-minutes: 10
         run: npm run test:merger
       - name: Verify Windows native Planner and production Graph acceptance (local model responses)
@@ -193,11 +222,11 @@ jobs:
         timeout-minutes: 8
         run: npm run test:windows-native
 
-  # Keep the fixture build and production acceptance on separate runners.
-  # The full Rust suite also launches the pinned native Pi entry point.
+  # Run Pi before any native builds, in parallel with production acceptance.
   linux-backend:
-    name: Linux backend tests
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
+    needs: plan
+    if: needs.plan.outputs.scope == 'native' || needs.plan.outputs.scope == 'full'
+    name: Linux backend and Pi contracts
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
@@ -217,42 +246,17 @@ jobs:
       - uses: ./.github/actions/install-linux-tools
       - uses: ./.github/actions/install-node-deps
       - run: npm run pi:setup
+      # test:pi includes test:pi:host (SDK boundary and session lifetimes).
+      - name: Verify pinned Pi helpers, transports and SDK compatibility
+        timeout-minutes: 15
+        run: npm run test:pi
       - name: Verify Compile scheduling, snapshot inheritance, failed revisions and event replay
         run: npm run test:backend
-      # Mocked browser checks need no macOS APIs. Reuse this short Linux
-      # job and the same Chromium/font prerequisites as Browser Audit.
-      - name: Install Chromium and fonts for bilingual UI fixtures
-        run: |
-          node node_modules/@playwright/test/cli.js install --with-deps chromium
-          sudo apt-get install -y fonts-noto-cjk
-      - name: Verify browser edits, history, delayed actions and workspace refresh
-        timeout-minutes: 20
-        run: npm run test:ui:gate
-
-  windows-backend:
-    name: Windows backend file-change review
-    if: github.event_name == 'push' || github.event_name == 'pull_request'
-    runs-on: windows-latest
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '22.19.0'
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            backend
-            crates/host
-          save-if: ${{ github.event_name != 'pull_request' }}
-      - name: Verify local Git file-change review on Windows
-        env:
-          PI_N_TEST_LIBTEST_IDLE_MINUTES: '5'
-        run: node scripts/cargo.mjs test --manifest-path backend/Cargo.toml --no-default-features --features fixture --lib -- file_changes --test-threads=1
 
   windows-terminal:
-    name: Windows PTY lifecycle
+    needs: plan
+    if: needs.plan.outputs.scope == 'native' || needs.plan.outputs.scope == 'full'
+    name: Windows PTY, filesystem and backend fixtures
     runs-on: windows-latest
     timeout-minutes: 45
     env:
@@ -285,11 +289,17 @@ jobs:
         env:
           PI_N_TEST_LIBTEST_IDLE_MINUTES: '5'
         run: npm run test:compile-scheduling
+      # Reuse the backend fixture compiled for filesystem and scheduling tests.
+      - name: Verify local Git file-change review on Windows
+        env:
+          PI_N_TEST_LIBTEST_IDLE_MINUTES: '5'
+        run: node scripts/cargo.mjs test --manifest-path backend/Cargo.toml --no-default-features --features fixture --lib -- file_changes --test-threads=1
 
-  # Run independently of Compile. Real-interpreter recovery stays serial on NTFS.
+  # Real-interpreter recovery stays serial on NTFS.
   windows-recovery:
     name: Windows native runtime recovery
-    if: github.event_name == 'push'
+    needs: plan
+    if: needs.plan.outputs.scope == 'full'
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -326,6 +336,8 @@ jobs:
         run: node scripts/cargo.mjs test --manifest-path backend/Cargo.toml --no-default-features --features fixture --lib trusted_node_probe_never_loads -- --test-threads=1
 
   macos-filesystem:
+    needs: plan
+    if: needs.plan.outputs.scope == 'native' || needs.plan.outputs.scope == 'full'
     name: macOS filesystem / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 55
@@ -350,7 +362,7 @@ jobs:
       - name: Install Playwright Chromium
         run: node node_modules/@playwright/test/cli.js install chromium
       - name: Verify browser edits, history, delayed actions and workspace refresh
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        if: needs.plan.outputs.scope == 'full'
         timeout-minutes: 20
         run: npm run test:ui:gate
       # Changing PKG_CONFIG_PATH between fixture invocations rebuilds libz
@@ -361,14 +373,15 @@ jobs:
       - name: Verify native ACLs, aliases, POSIX links and snapshot integrity on the host volume
         timeout-minutes: 12
         run: npm run test:filesystem
-      # Other events run these fixtures through test:backend below.
+      # Full runs cover the same fixtures through test:backend below.
       - name: Verify Compile node scheduling and write-back on macOS
-        if: github.event_name == 'push'
+        if: needs.plan.outputs.scope != 'full'
         env:
           PI_N_TEST_LIBTEST_IDLE_MINUTES: '5'
         run: npm run test:compile-scheduling
       # Exercise both volume behaviors on the same host and test binary.
       - name: Verify the same regressions on case-sensitive APFS
+        if: needs.plan.outputs.scope == 'full'
         timeout-minutes: 8
         run: |
           set -euo pipefail
@@ -448,5 +461,5 @@ jobs:
       # Reuse the fixture library built for both filesystem passes. Keep the
       # browser checks ahead of the long suite so failures surface early.
       - name: Verify Compile scheduling, snapshot inheritance, failed revisions and event replay
-        if: github.event_name != 'push'
+        if: needs.plan.outputs.scope == 'full'
         run: npm run test:backend

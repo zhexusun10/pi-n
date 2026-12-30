@@ -190,7 +190,9 @@ export async function fixture() {
         function: script('return [await api("a2a"), await tools.a2a({ action: "list" })]') }] });
       emit({}, 'tool_calls');
     } else if (user.includes('delegate-proof') && result.role !== 'tool') {
-      const args = { action: 'send', agent: 'reviewer', text: 'Check this change' };
+      const args = user.includes('delegate-proof missing')
+        ? { action: 'send', agent: 'reviewer' }
+        : { action: 'send', agent: 'reviewer', text: 'Check this change' };
       emit({ tool_calls: [{ id: 'delegate', index: 0, type: 'function',
         function: { name: 'a2a', arguments: JSON.stringify(args) } }] });
       emit({}, 'tool_calls');

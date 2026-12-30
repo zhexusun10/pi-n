@@ -76,10 +76,10 @@ function frame(id, type, content = '') {
   return Buffer.concat([Buffer.from([2, type]), Buffer.from(id.replaceAll('-', ''), 'hex'), Buffer.from(content)]);
 }
 
-async function setup(t, handler) {
+async function setup(t, handler, verifyClient) {
   const server = createServer(handler);
   server.listen(0, '127.0.0.1');
-  const relay = new WebSocketServer({ port: 0, host: '127.0.0.1' });
+  const relay = new WebSocketServer({ port: 0, host: '127.0.0.1', verifyClient });
   relay.on('headers', lines => lines.push('x-radius-origin: ' + origin));
   await Promise.all([once(server, 'listening'), once(relay, 'listening')]);
   let person = owner;
@@ -87,10 +87,11 @@ async function setup(t, handler) {
   const target = workbench(t, server.address().port);
   const make = () => new RadiusAccess(async () => 'test-token', {
     workbench: target, build, identity: async () => person,
-    connect(_, token) {
+    connect(id, token, replace) {
       assert.equal(token, 'test-token');
       attempts++;
-      return new WebSocket('ws://127.0.0.1:' + relay.address().port, 'pi-server.host.v6');
+      const { search } = radiusHostUrl(id, 'test', replace);
+      return new WebSocket('ws://127.0.0.1:' + relay.address().port + '/' + search, 'pi-server.host.v6');
     },
   });
   const access = make();
@@ -115,7 +116,7 @@ async function setup(t, handler) {
       kind: 'http', principal, request, ...extra }));
     return connection_id;
   };
-  return { access, ws, open, messages, make, target, signIn(value) { person = value; }, attempts: () => attempts };
+  return { access, relay, ws, open, messages, make, target, signIn(value) { person = value; }, attempts: () => attempts };
 }
 
 test('Radius relay admits only owner requests for this origin and excludes internal and forwarded routes', async t => {
@@ -198,6 +199,23 @@ test('Radius persists opt-in and per-account bookmarks but never credentials', a
     assert.equal(make().view().enabled, false);
     assert.doesNotMatch(readFileSync(target.settings, 'utf8'), /test-token|usr_owner|org_owner/);
   } finally { next.stop(); }
+});
+
+test('Radius waits after replacement until it holds the registration again', { timeout: 12000 }, async t => {
+  const claims = [];
+  const { access, ws, relay } = await setup(t, (_, res) => res.end(), ({ req }, done) => {
+    claims.push(new URL(req.url, origin).searchParams.get('replace'));
+    if (claims.length === 2) return done(false, 409);
+    done(true);
+  });
+  const url = access.view().url;
+  ws.close(1012, 'Server host replaced');
+  await t.waitFor(() => assert.equal(claims.length, 3), { timeout: 6500 });
+  await t.waitFor(() => assert.equal(access.view().url, url));
+  assert.deepEqual(claims, ['1', null, null]);
+  for (const socket of relay.clients) socket.close(1012, 'Service restart');
+  await t.waitFor(() => assert.equal(claims.length, 4), { timeout: 3500 });
+  assert.equal(claims.at(-1), '1');
 });
 
 test('Radius closes SSE on network loss and reconnects on the same link', async t => {

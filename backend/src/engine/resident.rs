@@ -384,12 +384,12 @@ pub fn reap_idle_lingering() -> usize {
         services.prune_dead();
         let probes = services.probes(|service| {
             let (_, input) = service.parent.as_ref()?;
-            Some((service.tree.clone(), input.clone()))
+            Some((service.tree.observer(), input.clone()))
         });
-        for (tree, input) in probes {
+        for (boundary, input) in probes {
             // No timers kill a serving parent. With no descendants the
             // fenced process may let Node decide whether it can exit.
-            if tree.leader_is_alone() { input.probe(); }
+            if boundary.leader_is_alone() { input.probe(); }
         }
     }
     reaped

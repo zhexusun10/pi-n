@@ -629,7 +629,7 @@ sys.stdin.read()
 
 #[cfg(not(feature = "fixture"))]
 #[test]
-fn dropping_the_guard_does_not_kill_a_held_boundary() {
+fn only_worker_owners_keep_a_background_service_alive() {
     let temp = tempfile::tempdir().unwrap();
     let bg = temp.path().join("bg.js");
     let pidfile = temp.path().join("pid");
@@ -659,14 +659,14 @@ const ready=setInterval(()=>{if(fs.existsSync(pidfile)){clearInterval(ready);cle
         pidfile.is_file(),
         "the background child must start before its parent exits"
     );
-    // A held boundary keeps a clone, exactly as the registry does.
+    let observer = tree.observer();
     let held = tree.clone();
-    drop(ProcessGuard(tree.clone()));
-    assert!(
-        held.has_live_members(),
-        "the guard must not kill a boundary held elsewhere"
-    );
-    held.terminate();
+    drop(tree);
+    assert!(held.has_live_members(), "the service still owns the tree");
+    drop(held);
+    observer
+        .drain_until(Instant::now() + Duration::from_secs(5))
+        .expect("a maintenance probe must not keep the service alive");
 }
 
 #[cfg(not(feature = "fixture"))]
@@ -1223,7 +1223,6 @@ fn assert_settled_service_handoff(role: PiRole) {
     if role == PiRole::NodeAgent {
         assert!(child.wait().unwrap().success());
     }
-    let guard = ProcessGuard(tree.clone());
     let parked = Arc::new(AtomicBool::new(false));
     let receiver = process_output_channels(
         child.stdout.take().unwrap(),
@@ -1313,7 +1312,6 @@ fn assert_settled_service_handoff(role: PiRole) {
     assert!(output.contains("pi_n_process_exited"));
     assert!(!output.contains("pi_n_session_parked"));
     assert_eq!(planner_service_count_for_run(&run_id), 1);
-    drop(guard);
 
     let started = std::time::Instant::now();
     while !marker.exists() && started.elapsed() < Duration::from_secs(3) {

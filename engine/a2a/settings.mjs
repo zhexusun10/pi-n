@@ -63,7 +63,9 @@ export async function hasA2aAgents(directory) {
 
 export function endpoint(value, allowQuery = false) {
   const url = URL.parse(value);
-  if (!url || url.username || url.password || url.hash || (!allowQuery && url.search) ||
+  // Empty '?' and '#' still swallow appended REST paths, even though
+  // URL.search and URL.hash both report an empty string.
+  if (!url || url.username || url.password || url.href.includes('#') || (!allowQuery && url.href.includes('?')) ||
       !(url.protocol === 'https:' || (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) {
     throw new Error('Expected an HTTPS or loopback A2A URL without credentials, query or fragment');
   }

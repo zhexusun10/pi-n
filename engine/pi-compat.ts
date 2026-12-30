@@ -12,7 +12,7 @@ export {
   createCodemodeExtension,
   createBashToolDefinition,
   createLocalBashOperations,
-  DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateTail,
+  DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, formatSize, truncateTail,
   createReadToolDefinition,
   createFindToolDefinition,
   createGrepToolDefinition,

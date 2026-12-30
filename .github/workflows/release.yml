@@ -37,6 +37,15 @@ jobs:
             exit 1
           fi
 
+  # The main push can be path-filtered. Recheck the exact tag with the full
+  # matrix alongside packaging, without exposing signing secrets to tests.
+  verify-source:
+    needs: preflight
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/planner-source.yml
+
   build-release:
     name: Build and verify ${{ matrix.target }}
     needs: preflight
@@ -335,6 +344,7 @@ jobs:
       - preflight
       - build-release
       - verify-arm64
+      - verify-source
     # Serialize writers for a tag without interrupting an asset upload.
     concurrency:
       group: release-draft-${{ github.ref }}

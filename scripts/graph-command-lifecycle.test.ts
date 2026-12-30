@@ -336,6 +336,9 @@ test("Direct restart and text copy require the same current host verdict, even a
   });
   const prompt = lost("new"), call = lost("reinvoke");
   assert.ok(canRestartDirect(prompt, prompt, lost("new"), true));
+  const fileOnly = { ...prompt, originalGoal: '@"/mock/attachment-inputs/00000000-0000-4000-8000-000000000001/notes.txt"' };
+  assert.equal(canRestartDirect(fileOnly, fileOnly, fileOnly, true), false);
+  assert.ok(canRestartDirect(fileOnly, fileOnly, fileOnly, false));
   assert.ok(canRestartDirect(call, call, call, false));
   assert.equal(canRestartDirect(call, call, call, true), false);
   for (const latest of [lost("wait"), lost("resume"), call, lost("new", 8), revokeDecisions(prompt), undefined]) {

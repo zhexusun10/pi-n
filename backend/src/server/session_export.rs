@@ -132,7 +132,7 @@ pub(super) fn export_main_session(
     let output = crate::environment::controlled_output_with_limits(
         cmd,
         Some(Duration::from_secs(45)),
-        64 * 1024 * 1024,
+        crate::environment_resources::OutputLimit::checked(64 * 1024 * 1024)?,
     )?;
     let content = String::from_utf8(output).map_err(|_| "Invalid Pi session output")?;
     Ok(serde_json::json!({ "runId": run, "content": content }))

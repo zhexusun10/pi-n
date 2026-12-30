@@ -31,7 +31,7 @@
     "test:filesystem": "node scripts/test.mjs filesystem",
     "test:compile-scheduling": "node scripts/test.mjs compile-scheduling",
     "test:prewarm": "node scripts/test.mjs prewarm",
-    "test:prewarm:desktop": "node scripts/test.mjs prewarm:desktop",
+    "test:prewarm:smoke": "node scripts/test.mjs prewarm:smoke",
     "probe:prewarm": "node scripts/probe-prewarm.mjs",
     "probe:frontend-performance": "node scripts/node-ts.mjs scripts/probe-frontend-performance.ts",
     "test:merger": "node scripts/test.mjs merger",
@@ -128,7 +128,7 @@
   },
   "overrides": {
     "cross-spawn": "7.1.2",
-    "minimatch": "11.0.13",
+    "minimatch": "11.0.31",
     "undici": "8.12.4"
   }
 }

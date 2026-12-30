@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { validateRequest } from './request.mjs';
 import { configuredAgents, endpoint, maxResponseBytes, requireA2aAccess } from './settings.mjs';
 import {
   A2A_PROTOCOL_VERSION, AGENT_CARD_PATH, AgentCard, CancelTaskRequest, GetTaskRequest, ListTasksRequest, ListTasksResponse,
@@ -63,10 +64,20 @@ function checkArtifact(artifact) {
   if (!hasTextParts(artifact)) throw new Error('Invalid A2A text artifact');
 }
 
-function checkedState(status) {
+function checkMessageBinding(message, { taskId, contextId }) {
+  if ((taskId && message.taskId && message.taskId !== taskId) ||
+      (contextId && message.contextId && message.contextId !== contextId)) {
+    throw new Error('A2A task or context mismatch');
+  }
+}
+
+function checkedState(status, binding) {
   // The SDK maps missing and unknown enum values to UNSPECIFIED and UNRECOGNIZED.
   if (!status || status.state <= TaskState.TASK_STATE_UNSPECIFIED) throw new Error('Invalid A2A task state');
-  if (status.message && !hasTextParts(status.message)) throw new Error('Invalid A2A status message');
+  if (status.message) {
+    checkMessageBinding(status.message, binding);
+    if (!hasTextParts(status.message)) throw new Error('Invalid A2A status message');
+  }
   return status.state;
 }
 
@@ -78,16 +89,13 @@ function checkedTask(task, { taskId, contextId }) {
       (contextId && task.contextId !== contextId)) {
     throw new Error('A2A task or context mismatch');
   }
-  checkedState(task.status);
+  checkedState(task.status, { taskId: task.id, contextId: task.contextId });
   for (const artifact of task.artifacts) checkArtifact(artifact);
   return task;
 }
 
-function checkedMessage(message, { taskId, contextId }) {
-  if ((taskId && message.taskId && message.taskId !== taskId) ||
-      (contextId && message.contextId && message.contextId !== contextId)) {
-    throw new Error('A2A task or context mismatch');
-  }
+function checkedMessage(message, binding) {
+  checkMessageBinding(message, binding);
   // The SDK also parses an empty object as a Message. A standalone reply
   // completes the whole send, so require an agent message with actual parts.
   if (!message.messageId.trim() || message.role !== Role.ROLE_AGENT || !hasTextParts(message)) {
@@ -117,7 +125,7 @@ async function consumeStream(events, request, onEvent) {
           payload.value.taskId !== task.id || payload.value.contextId !== task.contextId) {
         throw new Error('A2A stream update mismatch');
       }
-      if (payload.$case === 'statusUpdate') state = checkedState(payload.value.status);
+      if (payload.$case === 'statusUpdate') state = checkedState(payload.value.status, payload.value);
       else checkArtifact(payload.value.artifact);
     }
     await onEvent(StreamResponse.toJSON(frame));
@@ -128,23 +136,18 @@ async function consumeStream(events, request, onEvent) {
   return { contextId: task?.contextId, state };
 }
 
-/** @param {{ signal?: AbortSignal, onEvent?: (event: unknown) => unknown, snapshot?: boolean }} [options] */
-export async function callAgent(directory, request, { signal, onEvent, snapshot } = {}) {
-  const { agent, action, taskId, contextId, text, pageToken, returnImmediately } = request;
+/** @param {{ signal?: AbortSignal, onEvent?: (event: unknown) => unknown, snapshot?: boolean, historyLength?: number }} [options] */
+export async function callAgent(directory, request, { signal, onEvent, snapshot, historyLength } = {}) {
   requireA2aAccess(directory);
+  const { agent, action, taskId, contextId, text, pageToken, returnImmediately } = validateRequest(request);
   const agents = await configuredAgents(directory);
   if (action === 'list') return Object.keys(agents);
-  if (!agent || !Object.hasOwn(agents, agent)) throw new Error('Unknown A2A agent; use list to see configured names');
+  if (!Object.hasOwn(agents, agent)) throw new Error('Unknown A2A agent; use list to see configured names');
   const config = agents[agent];
   const url = endpoint(config.url);
   const token = config.tokenEnv && process.env[config.tokenEnv];
   if (config.tokenEnv && !token) throw new Error(`Missing A2A credential: ${config.tokenEnv}`);
   if (token && !/^[A-Za-z0-9._~+/-]+=*$/.test(token)) throw new Error('Invalid A2A bearer token');
-  if (['get', 'cancel', 'subscribe'].includes(action) && !taskId) throw new Error('taskId is required');
-  if (action === 'send' && !text?.trim()) throw new Error('text is required');
-  if (request.messageId !== undefined && (typeof request.messageId !== 'string' || !request.messageId.trim())) {
-    throw new Error('Expected a nonempty messageId');
-  }
   const timeout = AbortSignal.timeout(config.taskTimeoutMs ?? 15 * 60_000);
   const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
   const fetchImpl = scopedFetch(directory, url.origin, token, deadline, config, Boolean(onEvent));
@@ -159,7 +162,11 @@ export async function callAgent(directory, request, { signal, onEvent, snapshot 
   const compatible = card.supportedInterfaces.filter(iface =>
     iface.protocolVersion === A2A_PROTOCOL_VERSION && ['JSONRPC', 'HTTP+JSON'].includes(iface.protocolBinding));
   if (!compatible.length) throw new Error('No supported A2A 1.0 JSONRPC or HTTP+JSON interface');
-  const selected = compatible.find(iface => URL.parse(iface.url)?.origin === url.origin);
+  const selected = compatible.find(iface => {
+    // REST appends method paths to the base URL; only JSON-RPC can use a query here.
+    try { return endpoint(iface.url, iface.protocolBinding === 'JSONRPC').origin === url.origin; }
+    catch { return false; }
+  });
   if (!selected) throw new Error('Cross-origin A2A interface denied');
   if (card.capabilities?.extensions?.some(extension => extension.required)) {
     throw new Error('Agent requires unsupported A2A extensions');
@@ -169,17 +176,20 @@ export async function callAgent(directory, request, { signal, onEvent, snapshot 
   });
   const client = await factory.createFromAgentCard({ ...card, supportedInterfaces: [selected] });
   const options = { signal: deadline };
-  const readTask = async stream => {
-    const result = await client.getTask(GetTaskRequest.fromJSON({ id: taskId }), options);
+  const readTask = async (limit, stream) => {
+    const result = await client.getTask(GetTaskRequest.fromJSON({ id: taskId, historyLength: limit }), options);
     checkedTask(result, { taskId, contextId: stream?.contextId ?? contextId });
     // A paused task can resume between the stream and GetTask, but a terminal verdict cannot change.
     if (terminal.has(stream?.state) && result.status.state !== stream.state) throw new Error('A2A task state mismatch');
-    return Task.toJSON(result);
+    return result;
   };
   switch (action) {
     case 'get':
-      return readTask();
+      return Task.toJSON(await readTask(historyLength));
     case 'cancel':
+      // CancelTask takes only an ID. Check the caller's context before this
+      // irreversible request, then validate the returned task as usual.
+      if (contextId) await readTask(0);
       return Task.toJSON(checkedTask(await client.cancelTask(CancelTaskRequest.fromJSON({ id: taskId }), options), request));
     case 'tasks': {
       const page = await client.listTasks(ListTasksRequest.fromJSON({ contextId, pageToken, historyLength: 0 }), options);
@@ -205,7 +215,7 @@ export async function callAgent(directory, request, { signal, onEvent, snapshot 
       const stream = await consumeStream(events, request, onEvent);
       // A status frame doesn't contain the artifact. Use the same authenticated
       // peer and overall deadline, without rediscovering or switching peers.
-      if (action === 'subscribe' && snapshot) return readTask(stream);
+      if (action === 'subscribe' && snapshot) return Task.toJSON(await readTask(historyLength, stream));
       return;
     }
     default: throw new Error('Unknown A2A action');

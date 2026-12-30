@@ -5,7 +5,7 @@
 use crate::keyed_gates::KeyedGates;
 use crate::model::{ExecutionFailure, FailureKind};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{BTreeMap, BTreeSet},
     process::{Child, Command},
     sync::{
@@ -54,7 +54,8 @@ pub(crate) fn child_state(child: &mut Child) -> ChildState {
     ChildState::observed(child.try_wait())
 }
 
-struct ProcessBoundary {
+/// Observing a boundary does not own the worker or postpone its termination.
+pub(crate) struct ProcessBoundary {
     #[cfg(unix)]
     pid: u32,
     #[cfg(windows)]
@@ -110,36 +111,57 @@ type ProcessRegistry = OnceLock<Mutex<Vec<RegisteredProcess>>>;
 static PROCESSES: ProcessRegistry = OnceLock::new();
 thread_local! {
     static OWNER: RefCell<String> = const { RefCell::new(String::new()) };
-    static LIMITS: RefCell<NativeLimits> = const { RefCell::new(NativeLimits { memory_bytes: None, cpu_rate: None }) };
+    static LIMITS: Cell<JobLimits> = const { Cell::new(JobLimits { memory_bytes: None, cpu_rate: None }) };
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Copy, Default)]
-struct NativeLimits {
-    memory_bytes: Option<u64>,
+/// Only checked, host-representable quotas may reach the native Job API.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct JobLimits {
+    memory_bytes: Option<usize>,
     cpu_rate: Option<u32>,
+}
+
+impl JobLimits {
+    pub(crate) fn new(memory_bytes: Option<u64>, cpu_rate: Option<u32>) -> Result<Self, String> {
+        if !cfg!(windows) && (memory_bytes.is_some() || cpu_rate.is_some()) {
+            return Err("Aggregate CPU/memory quotas require a supported native Job backend on this host; no per-process substitute".into());
+        }
+        let memory_bytes = memory_bytes
+            .map(|bytes| {
+                usize::try_from(bytes)
+                    .ok()
+                    .filter(|&n| n >= 32 * 1024 * 1024)
+                    .ok_or("Native memory quota must be at least 32 MiB and fit the host")
+            })
+            .transpose()?;
+        if cpu_rate.is_some_and(|rate| !(1..=10000).contains(&rate)) {
+            return Err("Native CPU rate must be 1..10000 basis points".into());
+        }
+        Ok(Self {
+            memory_bytes,
+            cpu_rate,
+        })
+    }
+
+    pub(crate) fn has_cpu_limit(self) -> bool {
+        self.cpu_rate.is_some()
+    }
+
+    pub(crate) fn has_memory_limit(self) -> bool {
+        self.memory_bytes.is_some()
+    }
 }
 
 /// Limits are attached while the Windows child is still suspended. The TLS
 /// binding is scoped to this writer, never leaked into another Run or metadata.
-pub(crate) fn with_resource_limits<T>(
-    resources: Option<&crate::environment_resources::Resources>,
-    work: impl FnOnce() -> T,
-) -> T {
-    struct Restore(NativeLimits);
+pub(crate) fn with_resource_limits<T>(limits: JobLimits, work: impl FnOnce() -> T) -> T {
+    struct Restore(JobLimits);
     impl Drop for Restore {
         fn drop(&mut self) {
-            LIMITS.with(|limits| *limits.borrow_mut() = self.0);
+            LIMITS.set(self.0);
         }
     }
-    let selected = resources
-        .map(|r| NativeLimits {
-            memory_bytes: r.memory_bytes,
-            cpu_rate: r.cpu_rate,
-        })
-        .unwrap_or_default();
-    let previous = LIMITS.with(|limits| std::mem::replace(&mut *limits.borrow_mut(), selected));
-    let _restore = Restore(previous);
+    let _restore = Restore(LIMITS.replace(limits));
     work()
 }
 
@@ -1234,51 +1256,14 @@ impl ProcessTree {
         self.drain(POST_TERMINATE_DRAIN)
     }
 
-    /// Advisory LRU check, never proof of writer drain. A failed or ambiguous
-    /// query pins the agent. Keep the service-preserving handoff even on success:
-    /// a child may start between this observation and closing the RPC pipe.
+    #[cfg(not(feature = "fixture"))]
+    pub(crate) fn observer(&self) -> Arc<ProcessBoundary> {
+        Arc::clone(&self.0.boundary)
+    }
+
     #[cfg(not(feature = "fixture"))]
     pub(crate) fn leader_is_alone(&self) -> bool {
-        if self.is_stopping() {
-            return false;
-        }
-        let boundary = &self.0.boundary;
-        #[cfg(windows)]
-        {
-            // Check the leader *after* accounting: a lone surviving service
-            // must not be mistaken for a lone agent.
-            boundary.job_active_processes() == Ok(1)
-                && unsafe { WaitForSingleObject(boundary.leader.as_raw_handle(), 0) } == 258
-        }
-        #[cfg(target_os = "macos")]
-        {
-            // libproc returns bytes. Also check direct children that created
-            // their own process group (e.g. a detached shell).
-            const PROC_PGRP_ONLY: u32 = 2;
-            const PROC_PPID_ONLY: u32 = 6;
-            let mut pids = [0 as libc::pid_t; 2];
-            let bytes = std::mem::size_of_val(&pids) as libc::c_int;
-            unsafe {
-                let members = libc::proc_listpids(
-                    PROC_PGRP_ONLY, boundary.pid, pids.as_mut_ptr().cast(), bytes,
-                );
-                if members != std::mem::size_of::<libc::pid_t>() as libc::c_int
-                    || pids[0] != boundary.pid as libc::pid_t
-                {
-                    return false;
-                }
-                // proc_listpids returns zero for both an empty list and errors.
-                *libc::__error() = 0;
-                libc::proc_listpids(PROC_PPID_ONLY, boundary.pid, pids.as_mut_ptr().cast(), bytes) == 0
-                    && *libc::__error() == 0
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            linux_leader_is_alone(boundary.pid).unwrap_or(false)
-        }
-        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-        { false }
+        self.0.boundary.leader_is_alone()
     }
 
     /// Whether any process is still alive inside this lifecycle boundary.
@@ -1361,13 +1346,7 @@ impl ProcessTree {
     }
 
     pub(crate) fn is_stopping(&self) -> bool {
-        self.0.boundary.stopping.load(Ordering::SeqCst)
-            || self.0.boundary.drained.load(Ordering::SeqCst)
-    }
-
-    /// Worker leases, excluding registry pins used only for drain confirmation.
-    pub fn strong_count(&self) -> usize {
-        Arc::strong_count(&self.0)
+        self.0.boundary.is_stopping()
     }
 }
 
@@ -1406,6 +1385,57 @@ fn linux_leader_is_alone(leader: u32) -> std::io::Result<bool> {
 }
 
 impl ProcessBoundary {
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::SeqCst) || self.drained.load(Ordering::SeqCst)
+    }
+
+    /// Advisory LRU check, never proof of writer drain. A failed or ambiguous
+    /// query pins the agent. Keep the service-preserving handoff even on success:
+    /// a child may start between this observation and closing the RPC pipe.
+    #[cfg(not(feature = "fixture"))]
+    pub(crate) fn leader_is_alone(&self) -> bool {
+        if self.is_stopping() {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            // Check the leader *after* accounting: a lone surviving service
+            // must not be mistaken for a lone agent.
+            self.job_active_processes() == Ok(1)
+                && unsafe { WaitForSingleObject(self.leader.as_raw_handle(), 0) } == 258
+        }
+        #[cfg(target_os = "macos")]
+        {
+            // libproc returns bytes. Also check direct children that created
+            // their own process group (e.g. a detached shell).
+            const PROC_PGRP_ONLY: u32 = 2;
+            const PROC_PPID_ONLY: u32 = 6;
+            let mut pids = [0 as libc::pid_t; 2];
+            let bytes = std::mem::size_of_val(&pids) as libc::c_int;
+            unsafe {
+                let members =
+                    libc::proc_listpids(PROC_PGRP_ONLY, self.pid, pids.as_mut_ptr().cast(), bytes);
+                if members != std::mem::size_of::<libc::pid_t>() as libc::c_int
+                    || pids[0] != self.pid as libc::pid_t
+                {
+                    return false;
+                }
+                // proc_listpids returns zero for both an empty list and errors.
+                *libc::__error() = 0;
+                libc::proc_listpids(PROC_PPID_ONLY, self.pid, pids.as_mut_ptr().cast(), bytes) == 0
+                    && *libc::__error() == 0
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux_leader_is_alone(self.pid).unwrap_or(false)
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        {
+            false
+        }
+    }
+
     #[cfg(windows)]
     fn job_active_processes(&self) -> Result<u32, String> {
         unsafe {
@@ -1449,7 +1479,7 @@ impl ProcessBoundary {
         Ok(!active)
     }
 
-    fn drain_until(&self, deadline: Instant) -> Result<(), String> {
+    pub(crate) fn drain_until(&self, deadline: Instant) -> Result<(), String> {
         // Successful kill only requests termination; confirm all members left.
         let mut poll_delay = Duration::from_millis(10);
         loop {
@@ -1629,7 +1659,7 @@ fn create_job(child: &Child) -> Result<usize, String> {
     if job.is_null() {
         return Err(windows_error("CreateJobObject"));
     }
-    let selected = LIMITS.with(|limits| *limits.borrow());
+    let selected = LIMITS.get();
     let mut limits = JobObjectExtendedLimitInformation {
         basic: JobObjectBasicLimitInformation {
             per_process_user_time_limit: 0,
@@ -1656,7 +1686,7 @@ fn create_job(child: &Child) -> Result<usize, String> {
             other_bytes: 0,
         },
         process_memory_limit: 0,
-        job_memory_limit: selected.memory_bytes.unwrap_or(0) as usize,
+        job_memory_limit: selected.memory_bytes.unwrap_or(0),
         peak_process_memory_used: 0,
         peak_job_memory_used: 0,
     };
@@ -1721,6 +1751,30 @@ fn resume_child(child: &Child) -> Result<(), String> {
 mod tests {
     use super::*;
     use std::process::Stdio;
+
+    #[test]
+    fn writer_limits_restore_the_outer_scope_on_error_and_unwind() {
+        // Exercise TLS independently of whether this host can launch a Windows Job.
+        let outer = JobLimits {
+            memory_bytes: None,
+            cpu_rate: Some(2500),
+        };
+        assert_eq!(LIMITS.get(), JobLimits::default());
+        with_resource_limits(outer, || {
+            let result: Result<(), String> = with_resource_limits(JobLimits::default(), || {
+                assert_eq!(LIMITS.get(), JobLimits::default());
+                Err("writer failed".into())
+            });
+            assert_eq!(result.unwrap_err(), "writer failed");
+            assert_eq!(LIMITS.get(), outer);
+            let panic = std::panic::catch_unwind(|| {
+                with_resource_limits(JobLimits::default(), || panic!("aborted writer"))
+            });
+            assert!(panic.is_err());
+            assert_eq!(LIMITS.get(), outer);
+        });
+        assert_eq!(LIMITS.get(), JobLimits::default());
+    }
 
     #[test]
     fn expired_deadline_blocks_work_still_waiting_for_a_gate() {

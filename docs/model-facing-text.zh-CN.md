@@ -278,9 +278,12 @@
 
 ### `engine/a2a/tool.ts`
 
-- 工具描述只说明操作和续聊参数。Direct 和 Compile 都不在用户消息前添加来源标签。
+- 工具描述概括任务委派。字段说明列出各操作的必填参数，并区分继续对话和恢复暂停的任务。Direct 和 Compile 都不在用户消息前添加来源标签。
   - 原版：无
-  - 改后：`List agents, inspect cards, and send or manage text tasks. Use subscribe for progress on a running task. On send, contextId continues a conversation; taskId resumes a paused task.`
+  - 改后：`Discover remote agents, delegate text tasks, and track or cancel them. Use contextId to continue a conversation.`
+- 任务结果在正文前显示任务 ID、上下文 ID 和状态，不附带任务历史。超长正文沿用 Bash 的尾部预览和完整输出链接。
+  - 原版：无
+  - 改后：`{"taskId":"t","contextId":"c","state":"completed"}`<br>`All checks passed.`
 
 ### `engine/acp/content.mjs`、`engine/acp/session.mjs`、`engine/headless/worker.ts`
 

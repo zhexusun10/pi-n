@@ -278,9 +278,12 @@
 
 ### `engine/a2a/tool.ts`
 
-- The tool description covers operations and continuation parameters only. Neither Direct nor Compile prefixes user messages with a source label.
+- The description summarizes delegation. Field descriptions explain action requirements and distinguish conversation continuation from resuming a paused task. Neither Direct nor Compile prefixes user messages with a source label.
   - Upstream: None.
-  - Piⁿ: `List agents, inspect cards, and send or manage text tasks. Use subscribe for progress on a running task. On send, contextId continues a conversation; taskId resumes a paused task.`
+  - Piⁿ: `Discover remote agents, delegate text tasks, and track or cancel them. Use contextId to continue a conversation.`
+- A task result shows its IDs and state above the answer. Long answers use the Bash tail preview and full output link, without the task history.
+  - Upstream: None.
+  - Piⁿ: `{"taskId":"t","contextId":"c","state":"completed"}`<br>`All checks passed.`
 
 ### `engine/acp/content.mjs`, `engine/acp/session.mjs`, `engine/headless/worker.ts`
 

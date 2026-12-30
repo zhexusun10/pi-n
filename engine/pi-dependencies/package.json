@@ -40,7 +40,7 @@
     "lovely-mermaid": "0.3.3",
     "marked": "18.0.11",
     "marked-cjk-friendly": "0.1.2",
-    "minimatch": "11.0.13",
+    "minimatch": "11.0.31",
     "openai": "7.59.0",
     "partial-json": "0.1.7",
     "proper-lockfile": "4.1.2",

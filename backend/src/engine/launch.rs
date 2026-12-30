@@ -402,8 +402,7 @@ pub(super) fn run_pi_inner(
         let stdout = BufReader::new(child.stdout.take().ok_or("Pi stdout unavailable")?);
         (child, stdout, None::<()>, tree)
     };
-    let _guard = ProcessGuard(process_tree.clone());
-    let mut child = ChildReaper::new(child, process_tree.clone());
+    let mut child = ChildReaper::new(child, process_tree);
     #[cfg(feature = "fixture")]
     let prewarmed = false;
     let usage_owner = cache_usage::Owner::for_request(&request);
@@ -467,7 +466,7 @@ pub(super) fn run_pi_inner(
     // Match resumed turns: no edit may observe a writer before its first
     // prompt is in the FIFO. Never invoke an output callback under the gate.
     #[cfg(not(feature = "fixture"))]
-    let source = if source_role { resident::SourceTurn::begin(&request, &process_tree) } else { None };
+    let source = if source_role { resident::SourceTurn::begin(&request, &child.tree) } else { None };
     drop(gate);
     on_output(format!(
         "{}\n",

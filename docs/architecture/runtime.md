@@ -1404,10 +1404,16 @@ retains its earlier input. A directory left on disk grants no handoff.
    after publication. The driver neither rescans graph edges under the Run
    lock nor supplies node names as an alternative set of checkout inputs.
 
-**Worker handoff.** The [worker](../../backend/src/runtime/worker.rs) keeps
-the resource limits and device lease through all four stages:
+**Worker handoff.** The [worker](../../backend/src/runtime/worker.rs) checks
+the admitted path first. Managed workers and the [result runner](../../backend/src/runtime/result.rs)
+then enter the same [environment scope](../../backend/src/environment.rs).
+Persisted requests remain readable independently of the host. The scope
+validates the entire policy before running a device probe. It applies
+[native limits](../../backend/src/environment_resources.rs) to the current
+thread and acquires GPU leases in a stable order without changing CUDA
+visibility order. The worker keeps these limits and leases through all four stages:
 
-1. `Work` checks the admitted path and inspects the physical slot. A retained
+1. `Work` inspects the physical slot. A retained
    checkout must still belong to the original writer. It cannot fall through
    to composition. [Environment preflight](../../backend/src/runtime/worker/managed.rs)
    validates the selected input before [checkout](../../backend/src/runtime/worker/checkout.rs)

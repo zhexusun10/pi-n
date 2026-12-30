@@ -1,6 +1,7 @@
 //! Native workspace environment control with backend-owned new-Run admission. Workspace allocation and writer
 //! ownership remain Runtime's authority; this module never allocates a slot.
 use crate::{
+    environment_resources::{ExecutionResources, OutputLimit},
     native, path_safety::real_child_path,
     workspace::{self, PreparationError},
     workspace_files::Files,
@@ -328,6 +329,10 @@ impl LaunchConfig {
 
 impl EnvironmentConfig {
     pub fn validate(&self) -> Result<(), String> {
+        self.admit().map(drop)
+    }
+
+    fn admit(&self) -> Result<ExecutionResources, String> {
         if self.mode != "native-workspace" || !capabilities().native_workspace {
             return Err(format!(
                 "Unverified native environment mode: {} (no execution fallback)",
@@ -407,30 +412,18 @@ impl EnvironmentConfig {
         {
             return Err("NUL in environment command".into());
         }
-        if let Some(resources) = &self.resources {
-            resources.validate()?;
-        }
+        let resources = ExecutionResources::check(self.resources.as_ref())?;
         for requirement in &self.require {
-            let resources = self.resources.as_ref();
             let supported = match requirement.as_str() {
                 "fixed-layout" | "basic-snapshots" | "private-copies" | "process-drain" => true,
-                "cpu-quota" => cfg!(windows) && resources.is_some_and(|r| r.cpu_rate.is_some()),
-                "memory-quota" => {
-                    cfg!(windows) && resources.is_some_and(|r| r.memory_bytes.is_some())
-                }
-                "cuda" | "device-leases" => {
-                    resources
-                        .and_then(|r| r.device.as_ref())
-                        .is_some_and(|d| d.backend == "cuda")
-                        && cfg!(any(windows, target_os = "linux"))
-                }
-                _ => false,
+                name => resources.supports(name),
             };
             if !supported {
                 return Err(format!("Native capability not verified: {requirement}; refusing rather than changing mode/OS"));
             }
         }
-        self.launch.validate()
+        self.launch.validate()?;
+        Ok(resources)
     }
 
     pub(crate) fn exclusions(&self) -> Vec<String> {
@@ -476,6 +469,7 @@ pub(crate) struct Environments {
     pub(crate) files: Files,
     directory: PathBuf,
     config: EnvironmentConfig,
+    resources: ExecutionResources,
 }
 
 /// Discovery can change the launch and its owned scopes in a live slot.
@@ -537,12 +531,38 @@ fn persist(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 impl Environments {
     pub(crate) fn new(data: &Path, run: &str, config: &EnvironmentConfig) -> Result<Self, String> {
-        config.validate()?;
+        Self::open(data, run, config, Self::admit(run, config)?)
+    }
+
+    fn admit(run: &str, config: &EnvironmentConfig) -> Result<ExecutionResources, String> {
+        let resources = config.admit()?;
         #[cfg(not(any(test, feature = "fixture")))]
         if !config.launch.state_bound() {
             return Err("Unsupported workspace contract: native process state must use the external {state} root; create a new Run".into());
         }
         Uuid::parse_str(run).map_err(|_| "Invalid environment Run ID")?;
+        Ok(resources)
+    }
+
+    /// Validate the complete host policy before executing any configured probe.
+    /// Open the store only after the writer owns its devices.
+    pub(crate) fn with_execution_scope<T, E: From<String>>(
+        data: &Path,
+        run: &str,
+        config: &EnvironmentConfig,
+        work: impl FnOnce(Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        Self::admit(run, config)?.with_execution_scope(|resources| {
+            work(Self::open(data, run, config, resources)?)
+        })
+    }
+
+    fn open(
+        data: &Path,
+        run: &str,
+        config: &EnvironmentConfig,
+        resources: ExecutionResources,
+    ) -> Result<Self, String> {
         fs::create_dir_all(data).map_err(|e| e.to_string())?;
         let directory = data.join("environments").join(run);
         real_child_path(data, &directory, false)?;
@@ -557,6 +577,7 @@ impl Environments {
             files,
             directory,
             config: config.clone(),
+            resources,
         })
     }
 
@@ -711,7 +732,8 @@ impl Environments {
                 && !value.contains("{state}")
         });
         let policy_digest = digest(&serde_json::to_vec(&self.config).map_err(|e| e.to_string())?)?;
-        let cache_key = self.automatic_baseline_cache_key(&probe, &policy_digest)?;
+        let device = self.resources.device_identity()?;
+        let cache_key = self.automatic_baseline_cache_key(&probe, &policy_digest, device.as_deref())?;
         if let Some(key) = &cache_key {
             if let Ok(cache) = automatic_baseline_cache().lock() {
                 if let Some(domain) = cache.get(key) {
@@ -727,13 +749,6 @@ impl Environments {
         let executable =
             git2::Oid::hash_file(git2::ObjectType::Blob, Path::new(&self.config.baseline[0]))
                 .map_err(|e| e.to_string())?;
-        let device = self
-            .config
-            .resources
-            .as_ref()
-            .map(|r| r.device_identity())
-            .transpose()?
-            .flatten();
         let bytes = if let Some(device) = device {
             serde_json::to_vec(&(executable.to_string(), &output, device))
         } else {
@@ -763,6 +778,7 @@ impl Environments {
         &self,
         probe: &LaunchConfig,
         policy_digest: &str,
+        device: Option<&[String]>,
     ) -> Result<Option<String>, String> {
         // Only cache the built-in automatic Node.js baseline probe, whose
         // exact file inputs are `baseline[0]` (node), `baseline[3]` (git),
@@ -813,13 +829,6 @@ impl Environments {
                 }
             }
         }
-        let device = self
-            .config
-            .resources
-            .as_ref()
-            .map(|r| r.device_identity())
-            .transpose()?
-            .flatten();
         let raw = serde_json::to_vec(&(
             &self.config.baseline,
             &probe.path,
@@ -1164,13 +1173,7 @@ impl Environments {
                 .args(self.config.initialize[1..].iter().map(|v| expand(v)))
                 .current_dir(native::host_path(path));
             clean_command(&mut command, &launch, None)?;
-            let timeout = self
-                .config
-                .resources
-                .as_ref()
-                .and_then(|r| r.initialize_timeout_seconds)
-                .unwrap_or(120);
-            controlled_output_with_timeout(command, Some(std::time::Duration::from_secs(timeout)))?;
+            controlled_output_with_timeout(command, Some(self.resources.initialize_timeout))?;
         }
         // Cache leaves are created by their actual consumer, outside project Git.
         if let Some(expected) = project_guard {
@@ -1651,13 +1654,7 @@ impl Environments {
         path: &Path,
         live: &LiveEnvironment<'_>,
     ) -> Result<(), String> {
-        if self
-            .config
-            .resources
-            .as_ref()
-            .and_then(|r| r.device.as_ref())
-            .is_none()
-        {
+        if !self.resources.has_cuda() {
             return Ok(());
         }
         let data = self
@@ -2046,32 +2043,25 @@ fn clean_command_with_environment(
 }
 
 pub(crate) fn controlled_output(command: Command) -> Result<Vec<u8>, String> {
-    controlled_output_with_limits(
-        command,
-        Some(std::time::Duration::from_secs(120)),
-        4 * 1024 * 1024,
-    )
+    controlled_output_with_timeout(command, Some(std::time::Duration::from_secs(120)))
 }
 
 pub(crate) fn controlled_output_with_timeout(
     command: Command,
     timeout: Option<std::time::Duration>,
 ) -> Result<Vec<u8>, String> {
-    controlled_output_with_limits(command, timeout, 4 * 1024 * 1024)
+    controlled_output_with_limits(command, timeout, OutputLimit::DEFAULT)
 }
 
 pub(crate) fn controlled_output_with_limits(
     command: Command,
     timeout: Option<std::time::Duration>,
-    output_limit: usize,
+    output_limit: OutputLimit,
 ) -> Result<Vec<u8>, String> {
-    if !(4 * 1024 * 1024..=256 * 1024 * 1024).contains(&output_limit) {
-        return Err("Native output cap is outside the supported range".into());
-    }
     capture_controlled_output(
         command,
         CaptureDeadline::Managed(timeout),
-        output_limit,
+        output_limit.bytes(),
         crate::process_control::configure_command,
     )
 }
@@ -2264,19 +2254,25 @@ fn capture_controlled_output(
     result
 }
 
-/// Bind a persisted L before Pi/extension initialization. No warmed private
-/// process may survive an environment/view change; managed launches are cold.
-pub(crate) fn bind_command(
-    command: &mut Command,
-    data: &Path,
-    run: &str,
-    config: &EnvironmentConfig,
-    input: &CompositeResult,
-    path: &Path,
-    session: &Path,
-) -> Result<(), String> {
-    let store = Environments::new(data, run, config)?;
-    bind_live_command(command, &store, &input.into(), path, session)
+impl Environments {
+    /// Bind the selected generation using the store that verified its metadata.
+    pub(crate) fn bind_command(
+        &self,
+        command: &mut Command,
+        input: &CompositeResult,
+        path: &Path,
+        session: &Path,
+    ) -> Result<(), String> {
+        bind_live_command(command, self, &input.into(), path, session)
+    }
+
+    pub(crate) fn result_output(&self, command: Command) -> Result<Vec<u8>, String> {
+        controlled_output_with_limits(
+            command,
+            self.resources.result_timeout,
+            self.resources.output_limit,
+        )
+    }
 }
 
 fn bind_live_command(
@@ -2370,7 +2366,7 @@ fn bind_live_command(
                 native::host_path(&std::env::current_exe().map_err(|e| e.to_string())?),
             );
     }
-    crate::environment_resources::bind(command, config)
+    store.resources.bind(command)
 }
 
 fn previous_agent_environment_hints(launch: &LaunchConfig) -> Option<String> {

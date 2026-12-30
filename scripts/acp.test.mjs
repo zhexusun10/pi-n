@@ -109,6 +109,28 @@ for (const version of [1, 2]) test(`ACP v${version} validates session instructio
   assert.deepEqual((await api.call('session/list', {})).sessions, []);
 });
 
+test('ACP v2 withdraws the Direct fork cursor on a mode switch before the next prompt', { timeout: 30000 }, async t => {
+  const f = await fixture();
+  t.after(() => f.close());
+  const api = await connect(f, 2);
+  const { sessionId } = await api.call('session/new', { cwd: f.project });
+  const session = { cwd: f.project, sessionId };
+  const mode = value => ({ configId: 'mode', type: 'id', value });
+  await waitForTurn(t, api, await ask(api, sessionId, 'hello'));
+  const cursor = () => api.updates.findLast(u => u.sessionUpdate === 'cursor_update');
+  const { cursorId } = cursor();
+  assert.ok(cursor().capabilities.fork);
+  await api.call('session/set_config_option', { sessionId, ...mode('compile') });
+  assert.equal(cursor().cursorId, cursorId);
+  assert.equal(cursor().capabilities, null);
+  await api.call('session/resume', { ...session, configOptions: [mode('direct')], replayFrom: { type: 'start' } });
+  assert.notEqual(cursor().cursorId, cursorId);
+  assert.ok(cursor().capabilities.fork);
+  await assert.rejects(api.call('session/fork', { ...session, cursorId }), { code: -32602 });
+  await api.call('session/resume', { ...session, configOptions: [mode('compile')] });
+  assert.equal(cursor().capabilities, null);
+});
+
 test('ACP v2 discovers options, approves a tool, replays stable IDs and deduplicates retries across restarts', { timeout: 30000 }, async t => {
   const f = await fixture();
   let api = await connect(f, 2);

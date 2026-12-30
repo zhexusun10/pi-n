@@ -808,7 +808,8 @@ test('release workflow enforces least-privilege permissions, desktop + archive b
 
   // The single target matrix produces both archive and desktop artifacts.
   assert.match(workflow, /build-release:\s*\n\s*name:.*\r?\n\s*needs: preflight/);
-  assert.match(workflow, /create-release:\s*\n\s*name:.*\r?\n\s*needs:\s*\n\s*- preflight\s*\n\s*- build-release/);
+  assert.match(workflow, /create-release:\s*\n\s*name:.*\r?\n\s*needs:\s*- preflight\s*- build-release\s*- verify-arm64\s*- verify-source/);
+  assert.match(workflow, /verify-source:\s*\n\s*needs: preflight[\s\S]*?uses: \.\/\.github\/workflows\/planner-source\.yml/);
   assert.match(workflow, /node scripts\/release-version\.mjs "\$RELEASE_TAG"/);
   assert.match(workflow, /build --release --locked --manifest-path backend\/Cargo.toml/);
   assert.match(workflow, /node scripts\/desktop-build\.mjs[^\n]*(?:\r?\n\s+--[^\n]+)*\r?\n\s+--skip-build\b/);

@@ -47,17 +47,19 @@ const casePattern = titles => titles.map(title =>
   title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
 const gatePattern = casePattern(Object.values(browserGate).flat());
 
-// Keep process ownership, child services, native handoff and restart paths on
-// every desktop push. Full admission coverage runs on Linux and all audits.
-export const desktopAdmission = [
-  'Prepared Home keeps startup UI', 'Direct fences stale bindings',
-  'Direct protects a localhost service', 'Direct history edit preserves the ',
-  'LRU cannot publish a late child', 'Direct failed follow-up preserves an earlier ',
-  'A Direct child server keeps its state', 'Compile protects a ',
-  'Compile source node protects the serving host', 'A stalled resident cancellation',
-  'Saved Direct launch after worker failure', 'Only a retired source parent',
-  'Compile keeps the sibling launch pinned', 'Native image openings keep their exact input',
-  'Direct edit restart after retirement', 'Direct D2 a lost response is recovered',
+// Exercise both roles, live services, cancellation and restart on every host.
+// Weekly, manual and release runs omit the filter entirely.
+export const smokeAdmission = [
+  'Prepared Home keeps startup UI',
+  'Direct fences stale bindings',
+  'A Direct child server keeps its state',
+  'A rejected native opening keeps the exact Pi call',
+  'Compile consumes its own native opening',
+  'A stalled resident cancellation',
+  'Native image openings keep their exact input',
+  'A restarted Direct Run cannot replay',
+  'Direct D2 a lost response is recovered',
+  'Compile admission checks the sole task',
 ];
 
 function prewarmSteps(admission) {
@@ -96,7 +98,7 @@ export const suites = {
   },
   scripts: {
     description: 'Test inventory, repo contracts, setup/dev helpers, build isolation and release packaging (no backend build).',
-    steps: [nodeTests('test-runner.test.mjs', 'repo-contracts.test.mjs', 'ensure-deps.test.mjs', 'dev.test.mjs'),
+    steps: [nodeTests('test-runner.test.mjs', 'repo-contracts.test.mjs', 'documentation-links.test.mjs', 'ensure-deps.test.mjs', 'dev.test.mjs'),
       { suite: 'build-cache' }, { suite: 'release' }],
   },
   frontend: {
@@ -218,9 +220,9 @@ export const suites = {
     description: 'Ignored Rust prewarm tests, headless backend build and HTTP/native acceptance.',
     steps: prewarmSteps(),
   },
-  'prewarm:desktop': {
-    description: 'Desktop prewarm and native lifecycle checks for pushes and pull requests.',
-    steps: prewarmSteps(desktopAdmission),
+  'prewarm:smoke': {
+    description: 'Prewarm, shared runtime and selected Direct and Compile admission checks on all hosts.',
+    steps: prewarmSteps(smokeAdmission),
   },
   'planner-bash': {
     description: 'Cross-platform Planner Bash semantics with the real host shell.',
@@ -251,8 +253,8 @@ export const suites = {
   },
   'acp-compile': {
     description: 'Headless ACP and A2A Planner streaming, automatic graph execution and review with loopback inference.',
-    // test:pi runs before the native binary exists on a clean Linux runner.
-    // Exercise the same transport contracts again with a production runtime.
+    // test:pi runs on a separate host without the production binary.
+    // Exercise the transport contracts here with the production runtime.
     steps: [
       productionBuild,
       nodeTests('acp-compile.test.mjs'),

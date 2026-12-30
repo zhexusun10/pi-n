@@ -29,7 +29,7 @@ import { PlannerTranscript } from "../../PlannerTranscript";
 import { AnimatedUserTurn } from "../../AnimatedUserTurn";
 import { plannerContinuation } from "../../../services/planningRecovery";
 import { editableOpeningExecution } from "../../../features/conversation/application/editTarget";
-import { directRecovery } from "../../../features/conversation/domain/nodeRecovery";
+import { directRecovery, directRecoveryText } from "../../../features/conversation/domain/nodeRecovery";
 import type { ComposerDestination } from "../../../features/conversation/domain/composerTarget";
 import type { ComposerDrafts } from "../../../services/composerDrafts";
 import { canEditFollowUp, type SerialTurn } from "../../../features/workbench/selectors/conversationProjection";
@@ -590,7 +590,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
               : t("原会话进程已退出，请新建对话并重新确认输入和附件。")}
           </span>
           {onNewDirect && <>
-            {recovery.action === "new" && state.originalGoal && (
+            {directRecoveryText(state) && (
               <button type="button" className="queue-cancel-btn" disabled={locked} onClick={() => onNewDirect(state.runId, true)}>
                 {t("复制文字到新草稿")}
               </button>

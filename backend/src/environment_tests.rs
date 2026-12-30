@@ -1790,6 +1790,32 @@ fn replay_of_a_foreign_environment_is_not_host_admission() {
 }
 
 #[test]
+fn execution_scope_admits_the_whole_policy_before_opening_storage() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("data");
+    let run = Uuid::new_v4().to_string();
+    let mut config = state_policy();
+    config.resources = Some(crate::environment_resources::Resources {
+        result_timeout_seconds: Some(37),
+        max_output_bytes: Some(9 * 1024 * 1024),
+        ..Default::default()
+    });
+    config.require.push("unverified".into());
+    let rejected: Result<(), String> = Environments::with_execution_scope(&root, &run, &config, |_| {
+        panic!("a rejected policy must not run the writer")
+    });
+    assert!(rejected.unwrap_err().contains("not verified"));
+    assert!(!root.exists());
+
+    config.require.clear();
+    Environments::with_execution_scope(&root, &run, &config, |store| {
+        assert_eq!(store.resources.result_timeout, Some(std::time::Duration::from_secs(37)));
+        assert_eq!(store.resources.output_limit.bytes(), 9 * 1024 * 1024);
+        Ok::<_, String>(())
+    }).unwrap();
+}
+
+#[test]
 fn admission_rejects_cross_domain_and_unverified_capabilities() {
     let config = policy();
     config.validate().unwrap();

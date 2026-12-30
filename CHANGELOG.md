@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Native node and result execution now share one scope for CPU, memory and GPU leases. CUDA requests reject duplicate UUIDs regardless of letter case. Background service checks no longer keep processes alive after their last owner exits.
+- CI now skips native builds for documentation-only and frontend-only changes and runs Pi tests in parallel with native acceptance. Weekly, manual and release runs retain full first-turn, APFS and Windows recovery checks.
+- The A2A tool returns concise cards, task status and answers without message history. Long output uses the Bash tail preview and full log path. CLI responses are unchanged.
+- The A2A tool now explains which fields each action needs and rejects missing or unrelated parameters before requesting approval or contacting a remote agent.
 - Refreshed the English and Chinese README screenshots for macOS, Windows and Radius in both themes to show the updated sidebar. The token comparison now shows the previously published Piⁿ readings in the current UI.
 - Workspace and conversation cards now share a fixed 31px height with 4px of padding above and below the text. Sidebar cards have 2px between them within a group and 8px before the next group heading. Collapsing Workspaces leaves 4px before the Conversation header.
 - The sidebar logo is now 23×19px with an 11px gap before the Workspace header on all clients. On Windows and the web, the logo is centered between the top of the sidebar and the Workspace text, with 19px on either side.
@@ -18,9 +22,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Radius now waits when another host takes over the same link instead of repeatedly disconnecting it. The workbench also acknowledges repeated shell greetings without reverting its layout and uses the shell’s departure port when leaving.
+- ACP v2 now withdraws the Direct fork cursor when switching to Compile, so clients no longer offer an unavailable fork action.
+- A2A now verifies a supplied context before canceling a task. Large partial results no longer hide a remote question or error, and oversized IDs can spill to the full log without hiding task status.
+- The A2A client now skips unusable interfaces on an Agent Card and rejects status messages that refer to another task or context, including streamed updates.
+- Direct recovery no longer offers **Copy text to a new draft** when the opening message contains only attachments.
 - If a follow-up loses its reply and the conversation history cannot confirm delivery, the composer now warns you to refresh before sending again.
 - Opening and closing File changes in a single-pane workbench now keeps the conversation at its original size and scroll position.
 - Fixed brief blank flashes when tapping the down arrow to jump to the latest message in long conversations, especially on phones using Radius.
+
+### Security
+
+- Moved the Pi dependency audit from `pi:setup` to the weekly and manually triggered security workflow. Moderate or higher advisories still fail that workflow without blocking routine builds.
+- Updated `minimatch` to `11.0.31` in the app and Pi runtime to fix a CPU denial of service when compiling glob patterns (GHSA-p9q2-3w37-w9wr).
 
 ## [3.0.1] - 2026-12-30
 

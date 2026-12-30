@@ -91,20 +91,35 @@ function timeoutCommands(pi: ExtensionAPI, allowBackground: boolean, inCodeMode:
   };
 }
 
-export async function timeoutModules(): Promise<TimeoutModules> {
+async function timeoutLoader() {
   const [{ createJiti }, { VIRTUAL_MODULES }] = await extensionLoaderModules();
+  const loader = createJiti(import.meta.url, { moduleCache: false, virtualModules: VIRTUAL_MODULES, tsconfigPaths: true });
+  return { loader, Type: (VIRTUAL_MODULES.typebox as typeof import('typebox')).Type };
+}
+
+// Only the stateless formatter is shared. A text-producing tool can use Bash's
+// preview policy without activating the shell, timeout commands or job registry.
+let formatter: TimeoutModules['output'] | undefined;
+function loadOutput(loader: Awaited<ReturnType<typeof timeoutLoader>>['loader']) {
+  return formatter ??= loader(join(bundled.timeout.directory, 'lib/bash-output.ts')) as TimeoutModules['output'];
+}
+
+export async function bashOutputFormat(): Promise<TimeoutModules['output']> {
+  return formatter ?? loadOutput((await timeoutLoader()).loader);
+}
+
+export async function timeoutModules(): Promise<TimeoutModules> {
+  const { loader, Type } = await timeoutLoader();
   const bashTimeoutPath = join(bundled.timeout.directory, 'lib/bash-timeout.ts');
-  const outputPath = join(bundled.timeout.directory, 'lib/bash-output.ts');
   const configPath = join(bundled.timeout.directory, 'lib/config.ts');
   const commandPath = join(bundled.timeout.directory, 'lib/timeout-command.ts');
-  const loader = createJiti(import.meta.url, { moduleCache: false, virtualModules: VIRTUAL_MODULES, tsconfigPaths: true });
   return {
-    output: loader(outputPath),
+    output: loadOutput(loader),
     timeout: loader(bashTimeoutPath),
     backgroundOutputSchema: loader(join(bundled.timeout.directory, 'lib/background.ts')).backgroundOutputSchema,
     config: loader(configPath),
     commands: loader(commandPath),
-    Type: (VIRTUAL_MODULES.typebox as typeof import('typebox')).Type,
+    Type,
   };
 }
 

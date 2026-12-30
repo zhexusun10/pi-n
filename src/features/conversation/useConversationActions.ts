@@ -6,7 +6,6 @@ import type { ConversationSearchMatch } from "../../services/apiContract.generat
 import { resetPresentedCardIds } from "../../services/cardAnimations";
 import { directConfig } from "../../services/configFields";
 import { landingDraftKey } from "../../services/landingDraft";
-import { stripManagedAttachmentMentions } from "../../utils/attachmentPath";
 import { workspaceKey } from "../../services/workspaceConversations";
 import { deduceRouteType } from "../../services/executionRoute";
 import { prefetchFileChangeSummary } from "../../services/fileChanges";
@@ -23,7 +22,7 @@ import type { RunForeground } from "../../hooks/useRunForeground";
 import type { RunContext } from "./application/runPublication";
 import type { ConfirmModalState } from "../../components/modals/ConfirmModal";
 import type { RunReceipts } from "./useRunReceipts";
-import { canRestartDirect } from "./domain/nodeRecovery";
+import { canRestartDirect, directRecoveryText } from "./domain/nodeRecovery";
 
 interface Options extends Pick<RunContext, "index" | "snapshots"> {
   state: Snapshot;
@@ -144,7 +143,7 @@ export function useConversationActions({
   const restartDirect = (runId: string, copy: boolean) => {
     if (connection.aborted || visit !== foregroundGeneration.current || runNavigation.pendingId ||
         state.runId !== runId || !canRestartDirect(state, snapshots.getView(), snapshots.latest(runId), copy)) return;
-    const text = copy ? stripManagedAttachmentMentions(state.originalGoal) : "";
+    const text = copy ? directRecoveryText(state) : "";
     handleNewConversation();
     if (!text) return;
     const key = landingDraftKey(config.repository);

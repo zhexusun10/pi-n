@@ -10,7 +10,8 @@ import test from 'node:test';
 import { watchLibtestProgress } from './cargo.mjs';
 import { compileRuntime } from '../engine/headless/native-runtime.mjs';
 import { checkInventory, root, runSteps, sanitizedTestEnv } from './test.mjs';
-import { browserGate, desktopAdmission, suiteSteps } from './test-suites.mjs';
+import { browserGate, smokeAdmission, suiteSteps } from './test-suites.mjs';
+import { scopeForPaths } from './ci-scope.mjs';
 
 function fixture(t) {
   const directory = mkdtempSync(join(tmpdir(), 'pi-n-tests-中文 space-'));
@@ -43,7 +44,7 @@ test('every script test has an executable suite and every suite has an npm entry
 
 test('production acceptance suites share one Cargo build without fixture features', async () => {
   const build = ['scripts/cargo.mjs', 'build', '--manifest-path', 'backend/Cargo.toml', '--bin', 'pi-n'];
-  for (const suite of ['hardening', 'extensions', 'bindings', 'prewarm', 'prewarm:desktop', 'merger', 'windows-native',
+  for (const suite of ['hardening', 'extensions', 'bindings', 'prewarm', 'prewarm:smoke', 'merger', 'windows-native',
     'macos-browser', 'graph-workspace', 'acp-compile', 'desktop']) {
     const builds = suiteSteps(suite).filter(([runner, cmd]) => runner === 'scripts/cargo.mjs' && cmd === 'build');
     assert.deepEqual(builds, [build], suite);
@@ -78,18 +79,32 @@ test('production acceptance suites share one Cargo build without fixture feature
   }
 });
 
-test('desktop prewarm filters only admission and every selected scenario exists', () => {
+test('CI scopes only known presentation changes and keeps mixed or uncertain diffs native', () => {
+  const docs = ['README.md', 'README.zh-CN.md', 'docs/architecture/runtime.md',
+    'assets/windows/readme-home.webp', 'assets/readme-radius-zh.webp'];
+  assert.equal(scopeForPaths(docs), 'docs');
+  const ui = [...docs, 'CHANGELOG.md', 'src/styles/sidebar.css', 'src/App.tsx', 'scripts/bootstrap-settings-ui.test.mjs'];
+  assert.equal(scopeForPaths(ui), 'frontend');
+  assert.equal(scopeForPaths([]), 'native');
+  for (const path of ['pi', 'package-lock.json', 'engine/pi-lock.json', 'backend/src/lib.rs',
+    'src/lib/runPhases.generated.ts', 'src/services/apiContract.generated.ts', '.github/workflows/planner-source.yml',
+    'scripts/ci-scope.mjs', 'assets/windows/installer.ico']) {
+    assert.equal(scopeForPaths([...ui, path]), 'native', path);
+  }
+});
+
+test('smoke prewarm filters only admission and every selected scenario exists', () => {
   const full = suiteSteps('prewarm');
-  const desktop = suiteSteps('prewarm:desktop');
+  const smoke = suiteSteps('prewarm:smoke');
   const admission = 'scripts/first-turn-admission.test.mjs';
-  const step = desktop.find(args => args.includes(admission));
+  const step = smoke.find(args => args.includes(admission));
   const flag = step.find(arg => arg.startsWith('--test-name-pattern='));
   assert.deepEqual(full.find(args => args.includes(admission)), ['--test', '--test-concurrency=1', admission]);
-  assert.deepEqual(desktop.map(args => args.filter(arg => arg !== flag)), full);
+  assert.deepEqual(smoke.map(args => args.filter(arg => arg !== flag)), full);
   const filter = new RegExp(flag.slice('--test-name-pattern='.length));
   const titles = [...readFileSync(join(root, admission), 'utf8').matchAll(/\bscenario\('([^'\n]+)'/g)]
     .map(match => match[1]);
-  for (const selector of desktopAdmission) {
+  for (const selector of smokeAdmission) {
     assert.ok(titles.some(title => title.includes(selector)), `Stale admission selector: ${selector}`);
     assert.match(selector, filter);
   }

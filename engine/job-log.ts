@@ -7,12 +7,14 @@ import { jobLogDirectory } from './bash-output-path.mjs';
 import type { AgentToolResult } from './pi-compat.ts';
 import type { ToolLifecycle } from './tool-lifecycle.ts';
 
+type LogTool = 'bash' | 'codemode' | 'a2a';
+
 // Public six-digit handles must never select a filename.
-export function jobLogPath(tool: 'bash' | 'codemode') {
+export function jobLogPath(tool: LogTool) {
   return join(jobLogDirectory(), `pi-${tool}-${randomBytes(8).toString('hex')}.log`);
 }
 
-export async function saveJobLog(tool: 'bash' | 'codemode', text: string) {
+export async function saveJobLog(tool: LogTool, text: string) {
   const path = jobLogPath(tool);
   try {
     const log = await writeNewLog(path, text);

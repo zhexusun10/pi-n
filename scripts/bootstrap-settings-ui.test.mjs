@@ -46,7 +46,7 @@ after(async () => { await browser?.close(); server?.httpServer?.closeAllConnecti
 
 describe("bootstrap settings", { concurrency: 2 }, () => {
 
-async function app(handler, projects = [{ id: repository, path: repository, name: "Responsiveness", lastOpened: 1 }], cachedRuns, connectedEvents = false, reducedMotion = "reduce", storageHints = {}) {
+async function app(handler, projects = [{ id: repository, path: repository, name: "Responsiveness", lastOpened: 1 }], cachedRuns, connectedEvents = false, reducedMotion = "reduce", storageHints = {}, { mockClock = true } = {}) {
   const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, locale: "en-US", reducedMotion });
   await context.addInitScript(({ projects, config, cachedRuns, connectedEvents, storageHints }) => {
     localStorage.setItem("pi_n_language_v1", "en");
@@ -94,7 +94,7 @@ async function app(handler, projects = [{ id: repository, path: repository, name
   page.setDefaultNavigationTimeout(20_000);
   page.on("pageerror", error => errors.push(String(error)));
   try {
-    await page.clock.install();
+    if (mockClock) await page.clock.install();
     await page.goto(origin, { waitUntil: "domcontentloaded" });
     return { context, page, errors, calls };
   } catch (error) {
@@ -380,8 +380,8 @@ async function integrationsPage(handleA2a, reducedMotion = 'reduce') {
   return { ...ui, card, setup };
 }
 
-async function radiusPhone(handler = async () => false, reducedMotion = "reduce") {
-  const client = await app(handler, undefined, undefined, false, reducedMotion);
+async function radiusPhone(handler = async () => false, reducedMotion = "reduce", options) {
+  const client = await app(handler, undefined, undefined, false, reducedMotion, {}, options);
   const { page, context } = client;
   try {
     await page.setViewportSize({ width: 390, height: 820 });
@@ -577,6 +577,57 @@ test("Radius requires a new selection when a browsed path resolves to another di
     assert.deepEqual(calls.filter(c => c.command === "detect_repository").map(c => c.body.path), ["/project"]);
     assert.equal(await frame.locator(".project-workspace-item", { hasText: "Other" }).count(), 0);
   } finally { await context.close(); }
+});
+
+test("Radius slides the sidebar over Home and animates Add workspace before its browser loads", async () => {
+  const { context, frame, toggle } = await radiusPhone(async (route, command) => {
+    if (command !== "browse_folders") return false;
+    await route.fulfill({ json: { result: { path: "/home", parent: "/", folders: [], more: false } } });
+    return true;
+  }, "no-preference", { mockClock: false });
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  try {
+    await context.route("**/modals/WorkspacePicker.tsx*", async route => { await pending; await route.fallback(); });
+    const drawer = await toggle.evaluate(async button => {
+      const sidebar = document.querySelector(".sidebar-content");
+      const home = document.querySelector(".main");
+      const width = home.clientWidth;
+      const start = sidebar.getBoundingClientRect().left;
+      button.click();
+      let sliding = false, resized = false;
+      for (let i = 0; i < 60; i++) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        const left = sidebar.getBoundingClientRect().left;
+        if (left > start + 1 && left < -1) sliding = true;
+        if (home.clientWidth !== width) resized = true;
+        if (left === 0) return { sliding, resized };
+      }
+    });
+    assert.deepEqual(drawer, { sliding: true, resized: false });
+
+    const entrance = await frame.getByRole("button", { name: "Add workspace" }).evaluate(async button => {
+      button.click();
+      let openingTop;
+      for (let i = 0; i < 60; i++) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        const dialog = document.querySelector(".workspace-picker");
+        if (!dialog) continue;
+        const opacity = Number(getComputedStyle(dialog).opacity);
+        const tint = Number(getComputedStyle(dialog.parentElement.querySelector(".modal-backdrop-tint")).opacity);
+        const top = dialog.getBoundingClientRect().top;
+        if (opacity > 0 && opacity < 1 && tint > 0 && tint < 1) openingTop ??= top;
+        if (opacity === 1) return openingTop > top && !!dialog.querySelector('[role="status"]');
+      }
+      return false;
+    });
+    assert.ok(entrance, "the picker and veil should animate together while the folder browser is pending");
+    const surface = await frame.locator(".workspace-picker").elementHandle();
+    assert.ok(await frame.getByRole("button", { name: "Cancel" }).isEnabled());
+    release();
+    await frame.getByText("No subfolders").waitFor();
+    assert.ok(await surface.evaluate(el => el.isConnected), "loading the browser must not replace the dialog");
+  } finally { release(); await context.close(); }
 });
 
 test("Radius slides only the folder list, reversing direction on the way up", async () => {

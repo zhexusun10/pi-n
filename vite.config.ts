@@ -106,6 +106,7 @@ export default defineConfig({
           if (/\/src\/components\/ui\/(?:ComposerNotice|CopyButton|ExtensionCommandUI|prompt-input\/PromptSuggestions)\.tsx$/.test(path) ||
               path.endsWith("/src/hooks/useDialogFocus.ts") ||
               path.endsWith("/src/components/modals/ConfirmSurface.tsx") ||
+              path.endsWith("/src/components/layout/SidebarFrame.tsx") ||
               path.endsWith("/src/components/CollapsibleCardBody.tsx") ||
               path.endsWith("/src/components/ui/GlslShaderCanvas.tsx") ||
               path.endsWith("/src/services/customBackground.ts") ||

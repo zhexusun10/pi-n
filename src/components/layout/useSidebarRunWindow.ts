@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo, useState, type RefObject } from "react";
 import type { groupSidebarRuns } from "../../features/conversation/sidebarGroups";
+import { CARD_GAP, CARD_HEIGHT, GROUP_MARGIN } from "./sidebarCardMetrics";
 
 type Groups = ReturnType<typeof groupSidebarRuns>["groups"];
 const WINDOW_THRESHOLD = 100;
@@ -15,7 +16,7 @@ export function useSidebarRunWindow(
   listRef: RefObject<HTMLDivElement | null>, groups: Groups, count: number, cardKeys: Readonly<Record<string, string>>,
 ) {
   const enabled = count >= WINDOW_THRESHOLD;
-  const [pitch, setPitch] = useState(38);
+  const pitch = CARD_HEIGHT + CARD_GAP;
   const [viewport, setViewport] = useState({ top: 0, bottom: 900 });
   const [dragging, setDragging] = useState<number | null>(null);
   const [focused, setFocused] = useState<string | null>(null);
@@ -29,12 +30,6 @@ export function useSidebarRunWindow(
       const bottom = Math.ceil((list.scrollTop + list.clientHeight) / batch) * batch + OVERSCAN * pitch;
       setViewport(old => old.top === top && old.bottom === bottom ? old : { top, bottom });
     };
-    const resize = () => {
-      const style = getComputedStyle(list);
-      const step = parseFloat(style.getPropertyValue("--run-card-height")) + parseFloat(style.getPropertyValue("--run-card-gap"));
-      if (step > 0) setPitch(step);
-      sync();
-    };
     const focus = () => {
       const id = document.activeElement?.closest<HTMLElement>(".run-item")?.dataset.runId;
       setFocused(id ? cardKeys[id] ?? id : null);
@@ -45,12 +40,12 @@ export function useSidebarRunWindow(
       if (event.relatedTarget instanceof Node && list.contains(event.relatedTarget)) return;
       setFocused(null);
     };
-    const observer = new ResizeObserver(resize);
+    const observer = new ResizeObserver(sync);
     observer.observe(list);
     list.addEventListener("scroll", sync, { passive: true });
     list.addEventListener("focusin", focus);
     list.addEventListener("focusout", blur);
-    resize();
+    sync();
     focus();
     return () => {
       observer.disconnect();
@@ -62,11 +57,11 @@ export function useSidebarRunWindow(
 
   const layout = useMemo(() => {
     if (!enabled) return null;
-    // .run-group-heading: 16px line, 2px bottom, 6px between groups.
+    // .run-group-heading: 16px line plus 2px below the heading.
     let y = 0;
     const tops = new Map<string, number>();
     const starts = groups.map((group, i) => {
-      if (hasRunHeading(group, groups.length)) y += i ? 24 : 18;
+      if (hasRunHeading(group, groups.length)) y += 18 + (i ? GROUP_MARGIN : 0);
       const start = y;
       // Keep the focused row pinned when its provisional ID becomes durable.
       for (const id of group.ids) { tops.set(cardKeys[id] ?? id, y); y += pitch; }

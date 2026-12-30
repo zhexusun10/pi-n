@@ -187,7 +187,13 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
         }
         // Keep the original bubble for reconciliation. Only a proven
         // rejection can restore the draft or report a send failure.
-        if (delivery.outcome === "unknown") return true;
+        if (delivery.outcome === "unknown") {
+          // Unlike a live steer, a passive follow-up looks like a normal user turn.
+          if (kind === "intervene" && isCurrent()) {
+            setError(t("无法确认消息是否已发送。请先刷新对话，避免重复发送。"));
+          }
+          return true;
+        }
         const { receipt, sent: accepted, recovered } = delivery;
         // A read-back can prove the exact intervention even when the write
         // reply was lost. Only a retained new turn can release the original

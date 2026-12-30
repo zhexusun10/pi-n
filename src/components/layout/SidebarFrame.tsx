@@ -1,6 +1,7 @@
 import { useCallback, useId, useLayoutEffect, useRef, useState, type CSSProperties, type DOMAttributes, type KeyboardEventHandler, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { PanelLeft } from "lucide-react";
+import { CARD_GAP, CARD_HEIGHT, GROUP_MARGIN } from "./sidebarCardMetrics";
 import { isRemoteWorkbench } from "../../services/desktopPlatform";
 import { t } from "../../i18n";
 import { readStorageString, STORAGE_KEYS, writeStorageString } from "../../services/appStorage";
@@ -137,6 +138,9 @@ export function SidebarFrame({ collapse, onToggle, onKeyDown, children }: Props)
       data-collapse={collapse}
       aria-label={t("侧边栏")}
       style={{
+        "--sidebar-card-height": `${CARD_HEIGHT}px`,
+        "--sidebar-card-gap": `${CARD_GAP}px`,
+        "--run-group-margin": `${GROUP_MARGIN}px`,
         "--sidebar-preferred-width": width === null ? undefined : `${Math.max(MIN_WIDTH, width)}px`,
         // Below the minimum, slide the full content out. Keep the animated
         // fraction in sync so releasing at zero cannot reopen the sidebar.

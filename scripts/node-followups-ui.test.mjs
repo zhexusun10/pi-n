@@ -642,7 +642,7 @@ test(`an image edit cannot resume a later pause observed during conversion (init
   assert.deepEqual(errors, []);
 });
 
-for (const outcome of ["accepted", "queued", "replaced"]) test(
+for (const outcome of ["accepted", "queued", "replaced", "unconfirmed"]) test(
   `a lost Direct intervention reply resumes only a confirmed new turn (${outcome})`, async t => {
     const { current, page, open, composer, draft, event, controls, errors } = await stopFixture(t, { direct: true });
     const [writer] = current.executions;
@@ -662,6 +662,15 @@ for (const outcome of ["accepted", "queued", "replaced"]) test(
     await waitFor(() => controls.length === 1);
     const [{ route, body }] = controls;
     assert.equal(body.action, "intervene");
+    if (outcome === "unconfirmed") {
+      await route.abort("connectionreset");
+      await page.getByRole("alert").filter({ hasText: "Could not confirm whether the message was sent" }).waitFor();
+      await draft("");
+      assert.equal(await page.locator(".chat-message-row.user", { hasText: body.instruction }).count(), 1);
+      assert.equal(controls.length, 1, "uncertainty cannot authorize a resend or resume");
+      assert.deepEqual(errors, []);
+      return;
+    }
     const input = { instruction: body.instruction, request_id: body.requestId };
     const sent = outcome === "queued" ? event("node_messaged", { ...input, queued: true, node: "task" })
       : event("invalidated", { ...input, nodes: ["task"], target: "task", human: true });

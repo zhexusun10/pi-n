@@ -346,8 +346,12 @@
     margin-bottom var(--sidebar-width-duration) var(--sidebar-anim-ease);
 }
 
+.projects-list-disclosure.is-folded + .runs-label {
+  margin-top: 4px;
+}
+
 .runs-list {
-  --run-card-height: 35px;
+  --run-card-height: var(--sidebar-card-height);
   --run-card-gap: var(--sidebar-card-gap);
   display: flex;
   flex-direction: column;
@@ -454,7 +458,7 @@
   align-items: center;
   /* Keep the actions aligned with Add, independent of the scrollbar gutter. */
   width: min(var(--sidebar-content-width, 230px), 100%);
-  margin: 6px 0 var(--sidebar-heading-card-gap);
+  margin: var(--run-group-margin) 0 var(--sidebar-heading-card-gap);
   padding-inline: var(--sidebar-heading-inset) var(--sidebar-action-inset);
   font-size: 11px;
   line-height: 16px;

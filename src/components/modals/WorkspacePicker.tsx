@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useIsPresent, usePresenceData, useReducedMotion } from "motion/react";
 import { ArrowRight, ArrowUp, ChevronRight, Folder, House, Loader2, Pencil, X } from "lucide-react";
 import { t } from "../../i18n";
@@ -6,8 +6,6 @@ import { useStableCallback } from "../../hooks/useStableCallback";
 import type { FolderPage } from "../../services/apiContract.generated";
 import { repositoryApi } from "../../services/backend/repositories";
 import type { WorkspaceDirectory } from "../../types";
-import { ConfirmSurface } from "./ConfirmSurface";
-import "./workspace-picker.css";
 
 interface Props {
   onSelect: (directory: WorkspaceDirectory) => void;
@@ -50,7 +48,6 @@ function FolderList({ visit, onEnter, onMore }: {
 }
 
 export default function WorkspacePicker({ onSelect, onClose }: Props) {
-  const titleId = useId();
   const present = useIsPresent();
   const request = useRef<AbortController | null>(null);
   const [visit, setVisit] = useState<FolderVisit>();
@@ -139,8 +136,7 @@ export default function WorkspacePicker({ onSelect, onClose }: Props) {
     });
   };
 
-  return <ConfirmSurface role="dialog" titleId={titleId} className="workspace-picker" onClose={close}>
-    <header className="confirm-texts"><h4 id={titleId}>{t("添加工作区")}</h4></header>
+  return <>
     {editing ? (
       <form className="folder-toolbar" onSubmit={event => {
         event.preventDefault();
@@ -177,5 +173,5 @@ export default function WorkspacePicker({ onSelect, onClose }: Props) {
       <button type="button" className="cancel-btn" onClick={close}>{t("取消")}</button>
       <button type="button" className="primary-btn" disabled={busy || !page || editing} onClick={add}>{t("添加")}</button>
     </div>
-  </ConfirmSurface>;
+  </>;
 }

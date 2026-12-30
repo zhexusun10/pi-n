@@ -422,12 +422,22 @@ async function setupContext({
   return { context, page, requests, pageErrors, epochFor };
 }
 
-const sectionGaps = page => page.locator(".sidebar").evaluate(sidebar => {
-  const rect = selector => sidebar.querySelector(selector).getBoundingClientRect();
-  return [rect(".brand-mark").top - sidebar.getBoundingClientRect().top,
-    rect(".projects-label").top - rect(".brand-mark").bottom,
-    rect(".runs-label").top - rect(".projects-list").bottom];
-});
+async function sectionGaps(page) {
+  const { size, gaps, textGap } = await page.locator(".sidebar").evaluate(sidebar => {
+    const rect = selector => sidebar.querySelector(selector).getBoundingClientRect();
+    const logo = rect(".brand-mark");
+    return {
+      size: [logo.width, logo.height],
+      textGap: rect(".projects-label .sidebar-section-title").top - logo.bottom,
+      gaps: [logo.top - sidebar.getBoundingClientRect().top,
+        rect(".projects-label").top - logo.bottom,
+        rect(".runs-label").top - rect(".projects-list").bottom],
+    };
+  });
+  assert.deepEqual(size, [23, 19], "all clients use the same sidebar logo size");
+  assert.equal(textGap, 19, "the Workspace text starts 19px below the logo");
+  return gaps;
+}
 
 async function waitForRequestCommands(requests, names, timeout = 5000) {
   const deadline = Date.now() + timeout;
@@ -500,7 +510,7 @@ test("browser mode keeps relative /api URLs, SSE path, localStorage settings, an
     assert.equal(await page.locator(".app-shell.is-tauri-macos").count(), 0);
     assert.equal(await page.locator(".app-shell.is-tauri-windows").count(), 0);
     assert.equal(await page.locator(".desktop-titlebar").count(), 0);
-    assert.deepEqual(await sectionGaps(page), [24, 13, 8]);
+    assert.deepEqual(await sectionGaps(page), [19, 11, 8]);
     assert.equal(
       await page.evaluate(() => getComputedStyle(document.documentElement).getPropertyValue("--desktop-titlebar-inset").trim()),
       "0px",
@@ -1205,16 +1215,20 @@ test("macOS sidebar clears traffic lights and preserves typing focus and full wi
       return y + height / 2;
     });
     await input.fill("Keep this draft");
+    const leftEdges = await page.locator(".sidebar .brand-mark, .sidebar .sidebar-section-title")
+      .evaluateAll(items => items.map(item => item.getBoundingClientRect().left));
+    assert.deepEqual(leftEdges, [19, 19, 19], "logo and titles align with the native red light's left edge");
+    const logo = page.locator(".sidebar .brand-mark");
     const workspaceCenter = await centerY(page.locator(".sidebar .projects-label"));
-    const midpoint = (17 + workspaceCenter) / 2;
-    assert.equal(await centerY(page.locator(".sidebar .brand-mark")), midpoint, "logo sits halfway between the traffic lights and Workspace");
+    const midpoint = (19 + workspaceCenter) / 2;
+    assert.equal(await centerY(logo), midpoint, "logo sits halfway between the traffic lights and Workspace");
     assert.equal(await resizer.getAttribute("aria-keyshortcuts"), null);
     await page.keyboard.press("Control+Meta+s");
     assert.equal(await resizer.isVisible(), true, "the old keyboard shortcut no longer toggles the sidebar");
     await resizer.dragTo(page.locator(".app-shell"), { targetPosition: { x: 0, y: 200 } });
     await expand.waitFor();
     assert.equal(await sidebarWidth(), 0);
-    assert.equal(await bar.evaluate(el => getComputedStyle(el, "::before").width), "82px", "only the traffic lights retain their backing");
+    assert.equal(await bar.evaluate(el => getComputedStyle(el, "::before").width), "89px", "only the traffic lights retain their backing");
     assert.equal((await page.locator(".landing-page-grid").boundingBox()).x, 0);
     assert.equal(await input.evaluate(el => el === document.activeElement), true);
     await page.evaluate(() => window.__TEST_WINDOW__.setFullscreen(true));
@@ -1289,7 +1303,7 @@ test("macOS Tauri renders a transparent overlay titlebar over full-bleed backgro
     await titlebar.waitFor({ state: "visible" });
     await mac.page.locator(".desktop-titlebar-drag-region.macos-titlebar-drag-region[data-tauri-drag-region]").waitFor({ state: "visible" });
     assert.equal(await mac.page.locator(".desktop-window-controls").count(), 0);
-    assert.deepEqual(await sectionGaps(mac.page), [46, 13, 8]);
+    assert.deepEqual(await sectionGaps(mac.page), [46, 11, 8]);
 
     const macLayout = await mac.page.evaluate(() => {
       const bar = document.querySelector(".desktop-titlebar");
@@ -1376,7 +1390,7 @@ test("macOS Tauri renders a transparent overlay titlebar over full-bleed backgro
     // Entering macOS fullscreen collapses the titlebar and resets the inset to 0px.
     await mac.page.evaluate(() => window.__TEST_WINDOW__.setFullscreen(true));
     await titlebar.waitFor({ state: "hidden" });
-    assert.deepEqual(await sectionGaps(mac.page), [24, 20, 8]);
+    assert.deepEqual(await sectionGaps(mac.page), [24, 11, 8]);
     const fullscreenLayout = await mac.page.evaluate(() => {
       const sidebar = document.querySelector(".sidebar");
       const grid = document.querySelector(".landing-page-grid");
@@ -1474,7 +1488,7 @@ test("macOS Tauri renders a transparent overlay titlebar over full-bleed backgro
     await win.page.locator(".app-shell.is-tauri-windows").waitFor({ state: "visible" });
     const winTitlebar = win.page.locator(".desktop-titlebar.is-windows");
     await winTitlebar.waitFor({ state: "visible" });
-    assert.deepEqual(await sectionGaps(win.page), [24, 13, 8]);
+    assert.deepEqual(await sectionGaps(win.page), [19, 11, 8]);
     await win.page.locator(".desktop-titlebar-drag-region[data-tauri-drag-region]").waitFor({ state: "visible" });
     assert.equal(await win.page.locator(".app-shell.is-tauri-macos").count(), 0);
     assert.equal(await win.page.locator(".sidebar-resizer").getAttribute("aria-keyshortcuts"), null);
@@ -1536,6 +1550,7 @@ test("macOS Tauri renders a transparent overlay titlebar over full-bleed backgro
     assert.equal(await workbenchBorder(), "solid", "only the workbench draws a divider below the solid titlebar");
     await win.page.evaluate(() => window.__TEST_WINDOW__.setFullscreen(true));
     await winTitlebar.waitFor({ state: "hidden" });
+    assert.deepEqual(await sectionGaps(win.page), [19, 11, 8], "without a titlebar the logo uses the web inset");
     assert.equal(await workbenchBorder(), "none", "the divider disappears with the titlebar");
     assert.equal(await win.page.evaluate(() => window.__TEST_WINDOW__.state.shownShells.length), 1, "window state changes must not reveal the window again");
     assert.deepEqual(win.pageErrors, []);
@@ -1564,6 +1579,9 @@ test("Windows Mica titlebar exposes the native backdrop and keeps the canvas opa
     const canvas = page.locator(".app-shell");
     await bar.waitFor();
     await page.locator("html[data-windows-theme-ready]").waitFor();
+    const micaBottom = await bar.evaluate(el => el.getBoundingClientRect().bottom);
+    const logoTop = await page.locator(".sidebar .brand-mark").evaluate(el => el.getBoundingClientRect().top);
+    assert.equal(logoTop - micaBottom, 19, "the logo inset starts at the bottom edge of Mica");
     const themes = () => page.evaluate(() => window.__TEST_WINDOW__.state.themes);
     assert.deepEqual(await themes(), [null], "the window starts in native system mode");
     for (const layer of ["html", "body", "#root", ".app-background-root"]) {

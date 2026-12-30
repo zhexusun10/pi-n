@@ -11,7 +11,6 @@ export const LazyConfirmModal = lazyDialog("ConfirmModal",
   { cancel: ({ config, onClose }) => { config?.onCancel?.(); onClose(); } },
 );
 
-export const LazyWorkspacePicker = lazyDialog("WorkspacePicker", () => import("./WorkspacePicker"));
 export const LazyNewSectionDialog = lazyDialog("NewSectionDialog", () => import("./NewSectionDialog"));
 
 const ImagePreview = lazyDialog("ImagePreviewModal", () => import("./ImagePreviewModal"));

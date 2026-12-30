@@ -2,9 +2,10 @@ import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { motion, useIsPresent, useReducedMotion } from "motion/react";
 import { useDialogFocus } from "../../hooks/useDialogFocus";
-import { dialogVeilMotion } from "./dialogMotion";
+import { dialogVeilMotion, largeDialogMotion } from "./dialogMotion";
 
-export function ConfirmSurface({ children, className, titleId, descriptionId, onClose, initialFocus = null, role = "alertdialog" }: {
+export function ConfirmSurface({ children, className, titleId, descriptionId, onClose, initialFocus = null, role = "alertdialog", large = false }: {
+  large?: boolean;
   children: ReactNode;
   className?: string;
   titleId: string;
@@ -17,6 +18,12 @@ export function ConfirmSurface({ children, className, titleId, descriptionId, on
   const isPresent = useIsPresent();
   const dialogRef = useDialogFocus<HTMLDivElement>({ open: true, onClose, initialFocus });
   const veilMotion = dialogVeilMotion(reduceMotion);
+  const surfaceMotion = large ? largeDialogMotion(reduceMotion) : {
+    initial: { opacity: 0, scale: reduceMotion ? 1 : 0.96, y: reduceMotion ? 0 : 8 },
+    animate: { opacity: 1, scale: 1, y: 0 },
+    exit: { opacity: 0, scale: reduceMotion ? 1 : 0.97, y: reduceMotion ? 0 : 6 },
+    transition: { duration: reduceMotion ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] as const },
+  };
 
   const content = (
     <div
@@ -36,10 +43,7 @@ export function ConfirmSurface({ children, className, titleId, descriptionId, on
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={descriptionId}
-        initial={{ opacity: 0, scale: reduceMotion ? 1 : 0.96, y: reduceMotion ? 0 : 8 }}
-        animate={{ opacity: 1, scale: 1, y: 0 }}
-        exit={{ opacity: 0, scale: reduceMotion ? 1 : 0.97, y: reduceMotion ? 0 : 6 }}
-        transition={{ duration: reduceMotion ? 0 : 0.18, ease: [0.16, 1, 0.3, 1] }}
+        {...surfaceMotion}
         onClick={(e) => e.stopPropagation()}
       >
         {children}

@@ -8,6 +8,7 @@ import { readStorageString, STORAGE_KEYS, storedPinColor, writeStorageString } f
 import { toggleDarkMode, useCompileModeHidden, useDarkMode, useThemePreference } from "../../services/displayPreferences";
 import { AddWorkspaceButton } from "./AddWorkspaceButton";
 import { SidebarFrame, type SidebarCollapse } from "./SidebarFrame";
+import { CARD_GAP } from "./sidebarCardMetrics";
 import { ProviderUsageRings } from "./ProviderUsageRings";
 import type { RunIndicator } from "../../services/runIndicators";
 import { groupSidebarRuns } from "../../features/conversation/sidebarGroups";
@@ -80,10 +81,6 @@ const RUN_LIST_VIEW_VARIANTS = {
   workspaceEnter: { opacity: 0.55 },
 };
 
-// `.projects-list` separates its cards with a flex `gap`; `.runs-list` spaces
-// them with a card margin instead.
-const PROJECT_LIST_GAP = 3;
-
 // AnimatePresence keeps an exiting card in the flow until its exit finishes, so
 // the exit also closes the card's own box: height, padding, border and spacing
 // shrink. Without that, the cards below hold their place for the whole exit and
@@ -117,7 +114,8 @@ function cardExit(listGap: number) {
   };
 }
 
-const PROJECT_CARD_EXIT = cardExit(PROJECT_LIST_GAP);
+// Workspace cards use flex gap; conversation cards collapse their own margin.
+const PROJECT_CARD_EXIT = cardExit(CARD_GAP);
 const RUN_CARD_EXIT = cardExit(0);
 
 type CardEntranceMode = "none" | "expand" | "placeholder" | "fade" | "fade-delayed" | "stagger";
@@ -347,7 +345,7 @@ const WorkspaceItem: React.FC<{
   children,
 }) => {
   const ref = React.useRef<HTMLButtonElement | null>(null);
-  useCardEntrance(ref, entranceMode, index, reduceMotion, PROJECT_LIST_GAP, placeholderHeight);
+  useCardEntrance(ref, entranceMode, index, reduceMotion, CARD_GAP, placeholderHeight);
   const isPresent = useIsPresent();
   const { preview, trigger } = useSidebarPreview(previewEnabled && isPresent, onPointerDown);
   return (
@@ -365,7 +363,7 @@ const WorkspaceItem: React.FC<{
         {...trigger}
         onContextMenu={onContextMenu}
         onKeyDown={onContextMenu}
-        {...cardMotion(reduceMotion, PROJECT_LIST_GAP)}
+        {...cardMotion(reduceMotion, CARD_GAP)}
       >
         {children}
       </motion.button>
@@ -1295,7 +1293,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       }}>
       <div className="sidebar-brand-row">
         <div className="brand" aria-label="Pi^n">
-          <PiBrandMark width={22} height={18} />
+          <PiBrandMark width={23} height={19} />
         </div>
       </div>
 

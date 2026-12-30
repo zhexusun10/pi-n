@@ -181,7 +181,7 @@ async function framePng({ source, radius, titleHeight, outline, trafficLights, m
     ctx.strokeStyle = 'rgba(0, 0, 0, 0.15)';
     ['#ff5f57', '#ffbd2e', '#28c840'].forEach((color, i) => {
       ctx.beginPath();
-      ctx.arc(19 + i * 22, 17, 7, 0, Math.PI * 2);
+      ctx.arc(26 + i * 22, 19, 7, 0, Math.PI * 2);
       ctx.fillStyle = color;
       ctx.fill();
       ctx.stroke();

@@ -9,10 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- On phones using Radius, tapping outside the sidebar closes it without activating the workbench underneath.
+- Refreshed the English and Chinese README screenshots for macOS, Windows and Radius in both themes to show the updated sidebar. The token comparison now shows the previously published Piⁿ readings in the current UI.
+- Sidebar cards now have 2px between them within a group and 8px before the next group heading. Collapsing Workspaces leaves 4px before the Conversation header.
+- The sidebar logo is now 23×19px with an 11px gap before the Workspace header on all clients. On Windows and the web, the logo is centered between the top of the sidebar and the Workspace text, with 19px on either side.
+- On macOS, the window controls now sit 2px lower and align with the left edge of the sidebar logo and titles.
+- On phones using Radius, the sidebar slides over the workbench without resizing it. Tapping outside closes it without activating the workbench underneath.
+- The Radius **Add workspace** dialog fades and lifts into place immediately, even while the folder browser is still loading.
 
 ### Fixed
 
+- If a follow-up loses its reply and the conversation history cannot confirm delivery, the composer now warns you to refresh before sending again.
 - Opening and closing File changes in a single-pane workbench now keeps the conversation at its original size and scroll position.
 - Fixed brief blank flashes when tapping the down arrow to jump to the latest message in long conversations, especially on phones using Radius.
 

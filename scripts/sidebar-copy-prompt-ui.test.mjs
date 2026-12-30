@@ -1424,7 +1424,7 @@ test("sidebar titles truncate on one line while composer CJK prose wraps cleanly
   });
   try {
     const pitch = await page.locator(".runs-list .run-item").evaluateAll(([first, second]) => second.offsetTop - first.offsetTop);
-    assert.equal(pitch, 38, "35px conversation cards have a 3px gap");
+    assert.equal(pitch, 37, "35px conversation cards have a 2px gap");
     for (const title of [prose, url]) {
       const label = page.getByRole("button", { name: title, exact: true }).locator(".run-title-text");
       const layout = await label.evaluate(element => {
@@ -2062,19 +2062,26 @@ test("the Workspace chevron animates only the workspace list", { timeout: 30_000
       return [initial, el.getBoundingClientRect().height];
     });
     await workspace.waitFor();
+    const headingGap = () => page.locator(".runs-label").evaluate(async heading => {
+      await Promise.all(heading.getAnimations().map(animation => animation.finished));
+      return heading.getBoundingClientRect().top - heading.previousElementSibling.getBoundingClientRect().bottom;
+    });
     const openHeight = (await track.boundingBox()).height;
+    assert.equal(await headingGap(), 8);
     await collapse.press("Enter");
     assert.equal(await expand.getAttribute("aria-expanded"), "false");
     assert.equal(await archive.count(), 0);
     const [closing, closed] = await sampleHeight();
     assert.ok(closing > 0 && closed === 0, "the list animates down to zero height");
     await workspace.waitFor({ state: "hidden" });
+    assert.equal(await headingGap(), 4);
     assert.equal(await conversation.isVisible(), true);
     await expand.press("Space");
     const [opening, opened] = await sampleHeight();
     assert.ok(opening < openHeight && Math.abs(opened - openHeight) < 1, "the list animates back to its original height");
     assert.equal(await collapse.getAttribute("aria-expanded"), "true");
     assert.equal(await workspace.getAttribute("aria-current"), "true");
+    assert.equal(await headingGap(), 8);
 
     await archive.click();
     await page.getByText("No archived workspaces", { exact: true }).waitFor();
@@ -2773,7 +2780,7 @@ test("adding workspace and conversation cards opens space smoothly without opaci
   try {
     await context.addInitScript(() => {
       localStorage.setItem("pi_n_language_v1", "en");
-      localStorage.setItem("pi_n_projects", JSON.stringify([]));
+      if (!localStorage.getItem("pi_n_projects")) localStorage.setItem("pi_n_projects", "[]");
     });
     await routeFixtureApi(context, async route => {
       const command = new URL(route.request().url()).pathname.slice(5);
@@ -2790,7 +2797,8 @@ test("adding workspace and conversation cards opens space smoothly without opaci
         return;
       }
       const defaults = {
-        bootstrap: { config: { ...config, repository: "" }, snapshot: empty, runs: [], conversations: [
+        // Bootstrap discovers workspace owners, so seed history only after both additions.
+        bootstrap: { config: { ...config, repository: "" }, snapshot: empty, runs: [], conversations: pickCount < 2 ? [] : [
           { runId: "conv-1", repository: "/mock/ws-2", title: "Existing one", phase: "completed", planType: "serial" },
           { runId: "conv-2", repository: "/mock/ws-2", title: "Existing two", phase: "completed", planType: "serial" },
         ], dataPath: "/mock", repositoryInfo: null },
@@ -2874,6 +2882,7 @@ test("adding workspace and conversation cards opens space smoothly without opaci
     assert.ok(wsFramesWithBoth.every(frame => !frame.scrollable));
 
     // 3. A long title opens smoothly and settles at the same height as short titles.
+    await page.reload({ waitUntil: "domcontentloaded" });
     await page.locator('.run-item[data-run-id="conv-1"]').waitFor();
     const conv1BeforeTop = await page.locator('.run-item[data-run-id="conv-1"]').evaluate(el => el.getBoundingClientRect().top);
     await page.locator(".landing-screen textarea").fill("A long conversation title that exceeds the available sidebar width");
@@ -3434,8 +3443,8 @@ test("pinning the top running conversation keeps its title steady and remembers 
         };
       });
     });
-    // The next group follows the 3px card gap and its own 6px top margin.
-    assert.deepEqual(headingOffsets, [{ left: 0, above: 8 }, { left: 0, above: 9 }]);
+    // Each group title starts 8px below the section title or the preceding card.
+    assert.deepEqual(headingOffsets, [{ left: 0, above: 8 }, { left: 0, above: 8 }]);
 
     await first.click({ button: "right" });
     await page.getByRole("menuitem", { name: "Unpin conversation", exact: true }).click();

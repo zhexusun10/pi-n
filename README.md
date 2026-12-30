@@ -65,7 +65,7 @@ Same Pi<sup>n</sup> repo, same GPT-6 Luna model (`max`), same `Hi` in a fresh se
   </tbody>
 </table>
 
-<sub>The Pi<sup>n</sup> screenshot shows the previously published readings, not a new measurement.</sub>
+<sub>The Pi<sup>n</sup> screenshot uses the current UI to display the previously published readings. We did not rerun the measurement.</sub>
 
 </details>
 

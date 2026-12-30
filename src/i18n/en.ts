@@ -189,6 +189,7 @@ export const en: Record<string, string> = {
   "提交失败": "Submission failed",
   "无法打开对话，请刷新对话列表。": "Couldn’t open the conversation. Refresh the conversation list.",
   "请刷新对话以查看最新内容。": "Refresh the conversation to see the latest messages.",
+  "无法确认消息是否已发送。请先刷新对话，避免重复发送。": "Could not confirm whether the message was sent. Refresh the conversation before sending it again.",
   "Planner 未接收这条消息，请检查后重试。": "The Planner did not accept this message. Check it and try again.",
   "正在生成调用…": "Preparing call…",
   "等待执行…": "Waiting to run…",

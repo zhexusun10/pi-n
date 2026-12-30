@@ -65,7 +65,7 @@
   </tbody>
 </table>
 
-<sub>Pi<sup>n</sup> 截图展示的是此前公布的读数，未重新测量。</sub>
+<sub>Pi<sup>n</sup> 截图使用当前界面展示此前公布的读数，未重新测量。</sub>
 
 </details>
 

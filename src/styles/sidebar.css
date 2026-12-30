@@ -30,18 +30,16 @@
   --sidebar-width: min(var(--sidebar-max-width), var(--sidebar-preferred-width, var(--sidebar-default-width)));
   --sidebar-card-radius: var(--radius-compact);
   --sidebar-heading-inset: 9px;
-  --sidebar-label-inset: 19px;
   --sidebar-padding-left: calc(var(--sidebar-label-inset) - var(--sidebar-heading-inset));
   /* The 17px Add icon extends 2.5px beyond the centered 12px status slot. */
   --sidebar-padding-right: calc(var(--sidebar-padding-left) + 2px);
   --sidebar-footer-inset: 6px;
   /* Center the 26px Add button over the card's 12px status slot. */
   --sidebar-action-inset: calc(var(--sidebar-heading-inset) - 7px);
-  /* The 18px mark is centered in a 26px row. */
-  --sidebar-brand-inset: 4px;
-  --sidebar-brand-gap: 13px;
-  --sidebar-workspace-gap: calc(var(--sidebar-brand-gap) - var(--sidebar-brand-inset));
-  --sidebar-card-gap: 3px;
+  /* Match the left inset and the 11px gap + 8px above the Workspace text.
+     On Windows the sidebar starts at the bottom edge of the Mica strip. */
+  --sidebar-brand-top: var(--sidebar-label-inset);
+  --sidebar-brand-gap: 11px;
   --sidebar-heading-card-gap: 2px;
   --sidebar-content-width: calc(var(--sidebar-width) - var(--sidebar-padding-left) - var(--sidebar-padding-right));
   /* Keep 4px clear between the scrollbar track and the sidebar edge. */
@@ -88,7 +86,7 @@
   position: absolute;
   inset: 0 0 0 auto;
   width: var(--sidebar-width);
-  padding: calc(var(--workbench-titlebar-inset, 0px) + var(--shell-content-top) - var(--sidebar-brand-inset))
+  padding: var(--sidebar-brand-top)
     var(--sidebar-padding-right) var(--sidebar-footer-inset) var(--sidebar-padding-left);
   display: flex;
   flex-direction: column;
@@ -110,8 +108,8 @@
   }
 }
 
-.app-background-root:not(.has-desktop-titlebar) .app-shell.is-tauri-macos .sidebar {
-  --sidebar-brand-gap: 20px;
+.app-shell.is-tauri-macos .sidebar {
+  --sidebar-brand-top: calc(var(--workbench-titlebar-inset, 0px) + var(--shell-content-top));
 }
 
 /* ---------- Content sizing ---------- */
@@ -174,7 +172,7 @@
 }
 
 .sidebar-brand-row {
-  margin-bottom: var(--sidebar-workspace-gap);
+  margin-bottom: var(--sidebar-brand-gap);
   padding: 0 var(--sidebar-heading-inset);
 }
 
@@ -243,8 +241,21 @@
 
 /* The slot is in viewport coordinates, outside the clipped workbench. */
 @media (max-width: 720px) {
+  /* Slide the whole drawer on its own layer. Animating the grid column
+     would resize Home and its composer on every frame on a phone. */
+  :root[data-radius-shell] .sidebar {
+    position: absolute;
+    grid-area: auto;
+    inset: 0 auto 0 0;
+    width: var(--sidebar-width);
+    transform: translateX(calc((var(--sidebar-open, 1) - 1) * 100%));
+    --sidebar-slide-duration: 300ms;
+    transition-property: transform;
+    transition-timing-function: cubic-bezier(0.24, 0.72, 0.28, 1);
+  }
+
   :root[data-radius-shell] .sidebar-brand-row { display: none; }
-  :root[data-radius-shell] .sidebar-content { padding-top: var(--sidebar-workspace-gap); }
+  :root[data-radius-shell] .sidebar-content { padding-top: 9px; }
 
   /* Catch outside taps above the workbench but below the drawer and its resize handle. */
   .radius-sidebar-dismiss {
@@ -362,7 +373,6 @@
 .brand {
   display: flex;
   align-items: center;
-  height: 26px;
   line-height: 1;
   color: var(--text-primary);
   padding: 0;
@@ -523,7 +533,7 @@
 .projects-list {
   /* Keep the viewport aligned to whole cards, including the gaps between them.
      Reserve room for the conversation and pinned footer in short windows. */
-  --workspace-card-height: 35px;
+  --workspace-card-height: var(--sidebar-card-height);
   --workspace-card-gap: var(--sidebar-card-gap);
   --workspace-card-step: calc(var(--workspace-card-height) + var(--workspace-card-gap));
   --workspace-viewport: 100vh;

@@ -144,7 +144,7 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
       assert.equal(workspace.scrollable, true, "additional workspaces remain scrollable");
       if (height === 800) {
         assert.equal(workspace.visible, 4, "four workspaces fit at desktop height");
-        assert.equal(workspace.height, 149, "four 35px cards with three 3px gaps");
+        assert.equal(workspace.height, 146, "four 35px cards with three 2px gaps");
         const exactFit = await page.locator(".projects-list").evaluate(list => {
           const extra = [...list.querySelectorAll(".project-workspace-item")].slice(4);
           extra.forEach(card => { card.style.display = "none"; });
@@ -168,7 +168,7 @@ test(`desktop workbench adapts to available width and short windows (${reducedMo
       const top = selector => document.querySelector(selector).getBoundingClientRect().top;
       return [top(".sidebar .brand-mark"), top(".initial-query-scroll .chat-bubble-user")];
     });
-    assert.deepEqual(firstRow, [24, 24], "the logo and first message share a top edge in split view");
+    assert.deepEqual(firstRow, [19, 24], "the web logo inset is independent of the first message in split view");
     assert.deepEqual(await page.locator(".workbench").evaluate(element => {
       const style = getComputedStyle(element);
       return [style.borderWidth, style.borderRadius, style.boxShadow];

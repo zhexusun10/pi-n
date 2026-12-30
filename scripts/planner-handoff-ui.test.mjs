@@ -5,7 +5,7 @@ import { fixtureGraphView } from "./fixtures/graph-view.ts";
 import { expect } from "@playwright/test";
 import { fixtureSummaries, fixtureFileChanges } from "./fixtures/current-api.mjs";
 import test, { before, after } from "node:test";
-import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
+import { connectOrLaunchBrowser, openFixtureRun } from "./fixtures/ui-browser.mjs";
 import { createServer } from "vite";
 
 // The Planner's live SSE stream is not the conversation record: once a turn
@@ -156,8 +156,7 @@ async function openFollowUp({ repository, firstRead = "ready", receipt }) {
     // Workbench startup, the stream and receipt reads use one backend epoch.
     return route.fulfill({ json: { result } });
   });
-  await page.goto(origin, { waitUntil: "networkidle" });
-  await page.locator('[data-run-id="handoff-run"]').click();
+  await openFixtureRun(page, origin, "handoff-run");
   await page.locator(".pane-bottom-chat").first().waitFor();
   if (firstRead === "held") {
     await page.getByText("OLD TURN ANSWER", { exact: true }).waitFor();
@@ -323,8 +322,7 @@ test("empty failed Planner composer resumes its own turn without adding a user m
     return route.fulfill({ json: { result } });
   });
   try {
-    await page.goto(origin, { waitUntil: "networkidle" });
-    await page.locator(`[data-run-id="${failed.runId}"]`).click();
+    await openFixtureRun(page, origin, failed.runId);
     const input = page.locator(".pane-bottom-chat textarea");
     await input.waitFor();
     const before = await page.locator(".chat-bubble-user").count();
@@ -394,8 +392,7 @@ test("follow-up in a planning_failed compile conversation stays in the same Run 
     return route.fulfill({ json: { result } });
   });
   try {
-    await page.goto(origin, { waitUntil: "networkidle" });
-    await page.locator(`[data-run-id="${failed.runId}"]`).click();
+    await openFixtureRun(page, origin, failed.runId);
     const input = page.locator(".pane-bottom-chat textarea");
     await input.waitFor();
     await input.fill("Ignore macOS-15");
@@ -473,8 +470,7 @@ for (const followup of [false, true]) test(`post-task review output ${followup
     return route.fulfill({ json: { result } });
   });
   try {
-    await page.goto(origin, { waitUntil: "networkidle" });
-    await page.locator('[data-run-id="review-divider-run"]').click();
+    await openFixtureRun(page, origin, "review-divider-run");
     if (followup) {
       await page.getByText("FOLLOW UP ANSWER", { exact: true }).waitFor();
       assert.equal(controls.length, 0);
@@ -643,8 +639,7 @@ test("a steer whose durable window starts at that turn stays visible after the r
     return route.fulfill({ json: { result } });
   });
   try {
-    await page.goto(origin, { waitUntil: "networkidle" });
-    await page.locator('[data-run-id="steer-window-run"]').click();
+    await openFixtureRun(page, origin, "steer-window-run");
     const input = page.locator(".pane-bottom-chat textarea");
     await input.fill("FOLLOW-UP");
     await input.press("Enter");
@@ -722,9 +717,11 @@ for (const status of ["queued", "failed", "unconfirmed", "conflict", "foreign", 
     await sent;
     await page.getByRole("button", { name: "New conversation", exact: true }).click();
     await page.locator(".landing-screen textarea").fill("Keep this draft");
-    // Return before the response, so a different composer instance owns the same draft.
+    // Dispatch claims the submitted draft. A remounted composer must not offer
+    // it for a second send while the original receipt is still outstanding.
     await card.click();
-    await expect(input).toHaveValue(instruction);
+    await expect(input).toHaveValue("");
+    await expect(page.locator(".planner-steer-list .chat-bubble-user", { hasText: instruction })).toHaveCount(1);
     if (status === "conflict") await input.fill("Edited after reopening");
     const readBack = status === "foreign" || status === "unknown";
     const reply = page.waitForResponse(res => res.url().endsWith(readBack ? "/api/snapshot" : "/api/control"));
@@ -1036,8 +1033,7 @@ test("Planner shows generated tools immediately and moves a queued steer only wh
     return route.fulfill({ json: { result } });
   });
   try {
-    await page.goto(origin, { waitUntil: "networkidle" });
-    await page.locator('[data-run-id="steer-live-run"]').click();
+    await openFixtureRun(page, origin, "steer-live-run");
     const input = page.locator(".pane-bottom-chat textarea");
     await input.fill("FOLLOW UP"); await input.press("Enter");
     await page.getByText("Preparing call…", { exact: true }).waitFor();
@@ -1211,7 +1207,7 @@ test("first-turn Planner handoff fills behind the live stream so a progress-only
     return route.fulfill({ json: { result } });
   });
   try {
-    await page.goto(origin, { waitUntil: "networkidle" });
+    await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 30_000 });
     await page.evaluate(() => {
       window.promptVisibleDuringHandoff = 0;
       window.sawLiveOffscreen = false;

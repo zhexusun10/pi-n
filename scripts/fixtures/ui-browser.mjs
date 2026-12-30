@@ -1,5 +1,12 @@
 import { chromium } from "@playwright/test";
 
+// Live polling can keep the network busy. Wait for the selected fixture's
+// sidebar control to become actionable, not for all requests to stop.
+export async function openFixtureRun(page, origin, runId) {
+  await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 30_000 });
+  await page.locator(`[data-run-id="${runId}"]`).click();
+}
+
 export function browserLaunchOptions(extra = {}) {
   return {
     channel: process.env.PI_N_BROWSER_CHANNEL || (process.platform === "win32" ? "msedge" : "chromium"),

@@ -434,6 +434,41 @@ mod tests {
     }
 
     #[test]
+    fn ambient_watch_replacement_routes_only_to_the_matching_draft() {
+        let tree = Path::new("ambient-hooks");
+        let project = tree.join("project");
+        let mut routes = Routes::default();
+        for id in 0..50 {
+            routes
+                .manifests
+                .insert(project.join(id.to_string()), id.to_string());
+        }
+        for kind in [
+            EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::From)),
+            EventKind::Remove(notify::event::RemoveKind::Folder),
+            EventKind::Create(notify::event::CreateKind::Folder),
+        ] {
+            let inbox = Inbox::default();
+            routes.route(tree, &project.join("3"), kind, &inbox);
+            let work = inbox.batch.into_inner().unwrap();
+            assert!(!work.all);
+            assert_eq!(work.replaced, BTreeSet::from(["3".into()]));
+            assert_eq!(work.ids, work.replaced);
+        }
+    }
+
+    fn expect_delivery(inbox: &Inbox, description: &str, mut matches: impl FnMut(&Batch) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "watcher missed {description}");
+            if matches(&inbox.take(remaining)) {
+                return;
+            }
+        }
+    }
+
+    #[test]
     fn ambient_watch_tree_routes_replaced_directories_without_per_draft_watches() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
@@ -450,13 +485,20 @@ mod tests {
             watches.scripts(&id, [dir.join("scripts/main.js")]);
         }
         assert!(watches.available() && watches.external.is_empty() && watches.fallback.is_empty());
+        // Native batches can include unrelated setup mkdir events. Use a
+        // destination that never existed during setup to prove fresh delivery.
         let dir = project.join("3");
-        fs::rename(&dir, project.join("moved")).unwrap();
+        let moved = project.join("moved");
+        watches.manifest("moved", &moved);
+        fs::rename(&dir, &moved).unwrap();
         fs::create_dir(&dir).unwrap();
-        let work = inbox.take(Duration::from_secs(5));
-        assert_eq!(work.replaced, BTreeSet::from(["3".into()]));
+        let mut replaced = BTreeSet::new();
+        expect_delivery(&inbox, "directory replacement", |work| {
+            replaced.extend(work.replaced.iter().cloned());
+            replaced.contains("3") && replaced.contains("moved")
+        });
         fs::write(dir.join("hook.json"), "{}").unwrap();
-        assert!(inbox.take(Duration::from_secs(5)).manifests.contains("3"));
+        expect_delivery(&inbox, "new manifest", |work| work.manifests.contains("3"));
         watches.scripts("3", [root.join("absent/script.js")]);
         assert_eq!(watches.fallback, BTreeSet::from(["3".into()]));
     }

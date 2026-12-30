@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { root } from './ensure-deps.mjs';
+import { releaseScope } from './release-ci.mjs';
 import {
   assertTagMatchesVersion,
   desktopArtifactNames,
@@ -762,33 +763,72 @@ test('release artifact checks start without a Pi checkout or npm installation', 
   }
 });
 
-test('release retries only a first-attempt Apple Silicon runner acquisition failure', t => {
+test('only successful native checks for the exact main push can replace tag validation', async () => {
+  const sha = 'a'.repeat(40);
+  const success = { id: 17, head_sha: sha, head_branch: 'main', event: 'push', status: 'completed',
+    conclusion: 'success', run_attempt: 2 };
+  const marker = { name: 'Native release checks', conclusion: 'success' };
+  function check(run, jobs = [marker], requireMain = false) {
+    return releaseScope({ sha, requireMain, wait: async () => {}, api: path => {
+      if (path === 'runs/17') return success;
+      if (path === 'runs/17/attempts/2/jobs?per_page=100') return { jobs };
+      assert.equal(path, 'workflows/planner-source.yml/runs?branch=main&event=push&head_sha=' + sha + '&per_page=1');
+      return { workflow_runs: run ? [run] : [] };
+    } });
+  }
+  assert.equal(await check(success), 'reuse');
+  assert.equal(await check({ ...success, status: 'queued', conclusion: null }), 'reuse');
+  assert.equal(await check(success, [{ ...marker, conclusion: 'skipped' }]), 'full');
+  assert.equal(await check(success, []), 'full');
+  assert.equal(await check(null), 'full');
+  await assert.rejects(check(null, [], true), /No Planner/);
+  await assert.rejects(check({ ...success, status: 'in_progress' }, [], true), /not completed/);
+  for (const patch of [{ head_sha: 'b'.repeat(40) }, { head_branch: 'other' }, { event: 'schedule' },
+    { conclusion: 'cancelled' }, { conclusion: 'failure' }]) {
+    await assert.rejects(check({ ...success, ...patch }), /Unexpected|concluded/);
+  }
+});
+
+test('release retries only a single first-attempt runner failure, never a test or publication', t => {
   const release = readFileSync(join(root, '.github/workflows/release.yml'), 'utf8');
   const retry = readFileSync(join(root, '.github/workflows/retry-release.yml'), 'utf8');
   const [, name] = release.match(/verify-arm64:\s*name: ([^\r\n]+)/);
   assert.ok(release.includes("github.run_attempt == '2' && 'macos-15' || 'macos-26'"));
-  assert.match(retry, /workflow_run\.conclusion == 'failure'/); // not a manual cancellation
+  assert.match(retry, /workflow_run\.conclusion == 'failure'/);
   assert.match(retry, /workflow_run\.run_attempt == 1/);
   assert.doesNotMatch(retry, /actions\/checkout|contents: write|rerun-failed-jobs/);
-  assert.ok(retry.includes('actions/jobs/$job_id/rerun'));
-
-  // Exercise the workflow's actual filter where jq is available (Ubuntu CI).
-  if (spawnSync('jq', ['--version']).error?.code === 'ENOENT') return t.skip('jq not installed');
-  const [, filter] = retry.match(/jq -r '([^']+)'/);
-  const pending = { name, id: 42, run_attempt: 1, conclusion: 'cancelled', runner_id: 0, steps: [] };
-  function selected(overrides, other = 'success') {
-    const jobs = [{ conclusion: other }, { ...pending, ...overrides }, { conclusion: 'skipped' }];
-    return execFileSync('jq', ['-r', filter], {
-      input: JSON.stringify({ total_count: jobs.length, jobs }), encoding: 'utf8',
-    }).trim();
+  if (process.platform === 'win32' || spawnSync('jq', ['--version']).error?.code === 'ENOENT') {
+    return t.skip('requires bash and jq');
   }
-  assert.equal(selected({}), '42');
-  assert.equal(selected({ name: 'Build and verify macos-arm64' }), '');
-  assert.equal(selected({ conclusion: 'failure' }), '');
-  assert.equal(selected({ runner_id: 123 }), '');
-  assert.equal(selected({ steps: [{ conclusion: 'failure' }] }), '');
-  assert.equal(selected({ run_attempt: 2 }), '');
-  assert.equal(selected({}, 'failure'), '');
+  // Run the actual shell with a local stand-in for every GitHub API call.
+  const script = retry.split('run: |')[1].replace(/^          /gm, '');
+  const fake = `gh() {
+    case "$*" in
+      *'/jobs?per_page=100') echo "$JOBS" ;;
+      *'/check-runs/42/annotations') echo "$NOTICES" ;;
+      *) echo "$*" ;;
+    esac
+  }`;
+  const pending = { name, id: 42, run_attempt: 1, conclusion: 'cancelled', runner_id: 0, steps: [] };
+  const lost = { name: 'Build and verify macos-x64', conclusion: 'failure', runner_id: 123 };
+  const notices = [{ path: '.github', annotation_level: 'failure',
+    message: 'The hosted runner lost communication with the server. Details' }];
+  function request(overrides, annotations = [], other = 'success') {
+    const jobs = [{ conclusion: other }, { ...pending, ...overrides }, { conclusion: 'skipped' }];
+    return execFileSync('bash', ['-c', fake + '\n' + script], { encoding: 'utf8', env: {
+      PATH: process.env.PATH, GITHUB_REPOSITORY: 'owner/repo', RUN_ID: '17',
+      JOBS: JSON.stringify({ total_count: jobs.length, jobs }), NOTICES: JSON.stringify(annotations),
+    } }).trim();
+  }
+  const expected = 'api --method POST repos/owner/repo/actions/jobs/42/rerun';
+  assert.equal(request({}), expected);
+  assert.equal(request(lost, notices), expected);
+  assert.equal(request(lost), '');
+  assert.equal(request({ ...lost, steps: [{ conclusion: 'failure' }] }, notices), '');
+  assert.equal(request({ name: 'Create GitHub Release draft' }), '');
+  assert.equal(request({ runner_id: 123 }), '');
+  assert.equal(request({ run_attempt: 2 }), '');
+  assert.equal(request({}, [], 'failure'), '');
 });
 
 test('release workflow enforces least-privilege permissions, desktop + archive builds, safe secret handling, and published-release protection', () => {
@@ -835,7 +875,13 @@ test('release workflow enforces least-privilege permissions, desktop + archive b
     }
   }
 
-  // The single target matrix produces both archive and desktop artifacts.
+  // Both build jobs share the recipe; native ARM smoke waits only for its own build.
+  assert.match(workflow, /build-arm64:[\s\S]*?target: macos-arm64[\s\S]*?steps: \*build-steps/);
+  assert.match(workflow, /verify-arm64:\s*name:.*\r?\n\s*needs: build-arm64/);
+  const source = readFileSync(join(root, '.github/workflows/planner-source.yml'), 'utf8');
+  assert.equal(source.match(/npm run test:ui:gate/g)?.length, 1);
+  assert.match(source, /name: Native release checks\s+needs: \[plan, frontend, planner-source, linux-backend, windows-terminal, windows-recovery, macos-filesystem\]/);
+  assert.match(source, /node scripts\/release-ci\.mjs >> "\$GITHUB_OUTPUT"/);
   assert.match(workflow, /build-release:\s*\n\s*name:.*\r?\n\s*needs: preflight/);
   assert.match(workflow, /create-release:\s*\n\s*name:.*\r?\n\s*needs:\s*- preflight\s*- build-release\s*- verify-arm64\s*- verify-source/);
   assert.match(workflow, /verify-source:\s*\n\s*needs: preflight[\s\S]*?uses: \.\/\.github\/workflows\/planner-source\.yml/);
@@ -853,8 +899,7 @@ test('release workflow enforces least-privilege permissions, desktop + archive b
   assert.match(workflow, /gh release create "\$RELEASE_TAG" --verify-tag --draft/);
   assert.match(workflow, /gh release upload "\$RELEASE_TAG" release-assets\/\* --clobber/);
   assert.match(workflow, /Release tag moved during the build[\s\S]*gh release upload/);
-  assert.match(workflow, /Publish-Release: true[\s\S]*planner-source\.yml --branch main --event push[\s\S]*--commit "\$\(git rev-parse HEAD\)"/);
-  assert.match(workflow, /success\)[\s\S]*"\$remote_oid" == "\$RELEASE_TAG_OID"[\s\S]*--draft=false --latest/);
+  assert.match(workflow, /Publish-Release: true[\s\S]*node scripts\/release-ci\.mjs --require-main[\s\S]*"\$remote_oid" == "\$RELEASE_TAG_OID"[\s\S]*--draft=false --latest/);
 });
 
 test('consolidateReleaseAssets merges per-file checksums into SHA256SUMS.txt and prunes redundant .sig files', t => {

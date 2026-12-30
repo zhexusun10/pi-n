@@ -7,11 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- Running indicators for regular and pinned sidebar conversations pulse to a 10% smaller peak diameter.
-
-## [3.0.3] - 2026-12-30
+## [3.0.3] - 2026-12-31
 
 ### Added
 
@@ -19,7 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Refreshed macOS and Windows README screenshots to show the updated interface.
+- Refreshed the macOS, Windows and Radius screenshots in both README languages and themes.
+- Running indicators for regular and pinned sidebar conversations pulse to a 10% smaller peak diameter.
+- Releases reuse successful native checks for the exact main commit, verify Apple Silicon packages independently of other builds, and retry a single disconnected build runner once. Extended regression checks run nightly.
 - Softened the shadow on the active composer send button.
 - On macOS, the file changes, preview, and execution graph toolbars center their full-size controls between the window edge and the bottom border. The split divider fades smoothly through the 12px drag strip to the window edge.
 - The sidebar is 5% narrower by default. Labels and action icons now sit 16px from their respective edges. The macOS window controls align with the new left margin. On the web and Windows, the logo sits 1px lower to balance the space above and below it.

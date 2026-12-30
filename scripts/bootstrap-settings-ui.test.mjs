@@ -3483,6 +3483,8 @@ test("Direct recovery waits for pending navigation to select its owner", { timeo
     const first = page.locator('[data-run-id="direct"]');
     await first.click();
     await page.locator('[data-run-id="direct"][aria-current="true"]').waitFor();
+    // The sidebar selection can commit before the Direct workbench mounts.
+    await page.locator(".workspace-view-wrapper:not([inert]) .pane-bottom-chat textarea").waitFor();
     await page.locator('[data-run-id="fast"]').click();
     await until(() => loading);
     direct = admittedDirect(direct.runId, direct.originalGoal, 7, true);

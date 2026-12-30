@@ -48,7 +48,7 @@ const casePattern = titles => titles.map(title =>
 const gatePattern = casePattern(Object.values(browserGate).flat());
 
 // Exercise both roles, live services, cancellation and restart on every host.
-// Weekly, manual and release runs omit the filter entirely.
+// Nightly, manual and full tag checks omit the filter entirely.
 export const smokeAdmission = [
   'Prepared Home keeps startup UI',
   'Direct fences stale bindings',

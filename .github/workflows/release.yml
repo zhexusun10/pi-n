@@ -37,8 +37,8 @@ jobs:
             exit 1
           fi
 
-  # The main push can be path-filtered. Recheck the exact tag with the full
-  # matrix alongside packaging, without exposing signing secrets to tests.
+  # Reuse verified native main coverage for this commit or run the full
+  # source matrix. The called workflow never receives signing credentials.
   verify-source:
     needs: preflight
     permissions:
@@ -53,7 +53,7 @@ jobs:
     timeout-minutes: 60
     # Reuse the frontend, backend and common Cargo dependencies within each
     # target. Keep the archive smoke test ahead of importing signing material.
-    env:
+    env: &build-env
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     strategy:
       fail-fast: false
@@ -62,29 +62,27 @@ jobs:
           - os: ubuntu-22.04
             platform: linux
             target: linux-x64
+            rust_target: ''
             arch: x64
             artifact: pi-n-linux-x64.tar.gz
           - os: macos-26-intel
             platform: macos
-            target: macos-arm64
-            rust_target: aarch64-apple-darwin
-            arch: arm64
-            artifact: pi-n-macos-arm64.tar.gz
-          - os: macos-26-intel
-            platform: macos
             target: macos-x64
+            rust_target: ''
             arch: x64
             artifact: pi-n-macos-x64.tar.gz
           - os: windows-latest
             platform: windows
             target: windows-x64
+            rust_target: ''
             arch: x64
             artifact: pi-n-windows-x64.zip
-    steps:
+    steps: &build-steps
       - uses: actions/checkout@v5
         with:
           submodules: recursive
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
         with:
           toolchain: ${{ matrix.platform == 'windows' && 'stable-x86_64-pc-windows-msvc' || 'stable' }}
           targets: ${{ matrix.rust_target }}
@@ -315,9 +313,28 @@ jobs:
           path: desktop-check.json
           if-no-files-found: error
 
+  # Separate the dependency edge, not the build recipe. Apple Silicon
+  # can start as soon as its own artifacts and verification receipt exist.
+  build-arm64:
+    name: Build and verify ${{ matrix.target }}
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env: *build-env
+    strategy:
+      matrix:
+        include:
+          - os: macos-26-intel
+            platform: macos
+            target: macos-arm64
+            rust_target: aarch64-apple-darwin
+            arch: arm64
+            artifact: pi-n-macos-arm64.tar.gz
+    steps: *build-steps
+
   verify-arm64:
     name: Execute cross-built artifacts on Apple Silicon
-    needs: build-release
+    needs: build-arm64
     # Retry on a different Apple Silicon image if the primary queue is full.
     # Only the Intel cross-build needs the macOS 26 SDK.
     runs-on: ${{ github.run_attempt == '2' && 'macos-15' || 'macos-26' }}
@@ -486,21 +503,8 @@ jobs:
           [[ "$(git for-each-ref --format='%(contents:subject)' "$tag_ref")" == 'Publish-Release: true' ]] || exit 0
           test -s release-assets/latest.json || { echo 'Refusing to publish without a verified desktop updater manifest'; exit 1; }
 
-          # Packaging success is not a substitute for the main-branch test matrix.
-          planner_run=$(gh run list --workflow planner-source.yml --branch main --event push \
-            --commit "$(git rev-parse HEAD)" --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-          test -n "$planner_run" || { echo 'No Planner Source Contract run found for this commit on main'; exit 1; }
-          for attempt in {1..30}; do
-            result=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$planner_run" --jq '.conclusion // empty')
-            case "$result" in
-              success)
-                remote_oid=$(git ls-remote --refs --exit-code origin "refs/tags/$RELEASE_TAG" | cut -f1)
-                [[ "$remote_oid" == "$RELEASE_TAG_OID" ]] || { echo 'Release tag moved while waiting for CI'; exit 1; }
-                gh release edit "$RELEASE_TAG" --draft=false --latest
-                exit 0 ;;
-              '') sleep 10 ;;
-              *) echo "Planner Source Contract run $planner_run concluded $result; keeping the release as a draft"; exit 1 ;;
-            esac
-          done
-          echo "Planner Source Contract run $planner_run did not finish; keeping the release as a draft"
-          exit 1
+          # Check the current main result and tag again immediately before publication.
+          node scripts/release-ci.mjs --require-main
+          remote_oid=$(git ls-remote --refs --exit-code origin "refs/tags/$RELEASE_TAG" | cut -f1)
+          [[ "$remote_oid" == "$RELEASE_TAG_OID" ]] || { echo 'Release tag moved while waiting for CI'; exit 1; }
+          gh release edit "$RELEASE_TAG" --draft=false --latest

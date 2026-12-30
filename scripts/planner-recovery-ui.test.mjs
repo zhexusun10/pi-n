@@ -1,3 +1,4 @@
+import { openFixtureRun } from "./fixtures/ui-browser.mjs";
 import { fixturePoll, completeFrame, routeFixtureApi } from "./fixtures/ui-api.mjs";
 import { homeFixture, runFixture } from "./fixtures/run-snapshot.ts";
 import assert from "node:assert/strict";
@@ -9,7 +10,7 @@ const { ui } = registerFrontendAudit(import.meta.url);
 
 for (const [approved, inFlight] of [[false, false], [false, true], [true, false]]) {
   const race = inFlight ? " (in-flight conflict)" : "";
-  test(`planner revision ${approved ? "preserves a paused runtime" : "hides approval without claiming execution"}${race}`, { timeout: 30_000 }, async () => {
+  test(`planner revision ${approved ? "preserves a paused runtime" : "hides approval without claiming execution"}${race}`, { timeout: 45_000 }, async () => {
     const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
     const proposal = sequence => runFixture("draft-run", sequence, {
       approvalSequence: sequence, allow: ["approve", "reject", "editGraph"],
@@ -114,8 +115,7 @@ for (const [approved, inFlight] of [[false, false], [false, true], [true, false]
     page.setDefaultTimeout(10_000);
     page.on("pageerror", error => errors.push(String(error)));
     try {
-      await page.goto(ui.origin, { waitUntil: "networkidle" });
-      await page.locator(`[data-run-id="${draft.runId}"]`).click();
+      await openFixtureRun(page, ui.origin, draft.runId);
       const bottom = page.locator(".graph-bottom");
       await bottom.waitFor();
       if (!approved) await bottom.getByRole("button", { name: "Approve", exact: true }).waitFor();

@@ -8,32 +8,37 @@ on:
   workflow_dispatch:
   workflow_call:
   schedule:
-    - cron: '17 4 * * 2'
+    - cron: '17 4 * * *'
 
 permissions:
   contents: read
 
-# Keep weekly probes and manual runs separate from the main push that
-# release.yml checks before publishing. New pushes still supersede old pushes.
+# A tag can be waiting for this exact main SHA, even after another push.
 concurrency:
-  group: planner-source-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  group: planner-source-${{ github.event_name }}-${{ github.ref }}-${{ github.event_name == 'push' && github.sha || 'latest' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   plan:
     name: Select checks
     runs-on: ubuntu-22.04
-    timeout-minutes: 5
+    timeout-minutes: ${{ github.ref_type == 'tag' && 75 || 5 }}
     permissions:
       actions: read
       contents: read
     outputs:
-      scope: ${{ steps.changes.outputs.scope || 'full' }}
+      scope: ${{ steps.release.outputs.scope || steps.changes.outputs.scope || 'full' }}
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 2
-      # Manual, weekly and release-tag runs never use path shortcuts.
+      - id: release
+        name: Check native main coverage for the release commit
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/release-ci.mjs >> "$GITHUB_OUTPUT"
+      # Manual, nightly and fallback tag checks never use path shortcuts.
       - id: changes
         if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch')
         env:
@@ -44,10 +49,20 @@ jobs:
         if: steps.changes.outputs.scope == 'docs'
         run: node --test scripts/documentation-links.test.mjs
 
+  # Only a native push that passed every required job can authorize reuse.
+  release-ready:
+    name: Native release checks
+    needs: [plan, frontend, planner-source, linux-backend, windows-terminal, windows-recovery, macos-filesystem]
+    if: github.event_name == 'push' && github.ref_type == 'branch' && needs.plan.outputs.scope == 'native'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: echo "Native checks passed for $GITHUB_SHA"
+
   frontend:
     name: Frontend and repository contracts
     needs: plan
-    if: needs.plan.outputs.scope != 'docs'
+    if: needs.plan.outputs.scope != 'docs' && needs.plan.outputs.scope != 'reuse'
     runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
@@ -100,7 +115,7 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      # Explicit CI prerequisite only for weekly/manual baseline probes; the runtime never installs a project tool.
+      # Explicit CI prerequisite only for nightly/manual baseline probes; the runtime never installs a project tool.
       - uses: astral-sh/setup-uv@v6
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         with:
@@ -175,7 +190,7 @@ jobs:
         if: runner.os != 'Windows' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
         timeout-minutes: 12
         run: node scripts/cargo.mjs test --manifest-path backend/Cargo.toml --no-default-features --features fixture --lib --no-run
-      # Component cost evidence only on explicit/weekly runs; no release/publication
+      # Component cost evidence only on explicit/nightly runs; no release/publication
       # dependency and no timing threshold. Correctness stays in the Rust suites,
       # and missing uv fails the probe rather than falling back to a synthetic pass.
       - name: Measure offline project dependency snapshots (model-free, not sandbox acceptance)
@@ -185,7 +200,7 @@ jobs:
           PI_N_ENV_PROBE_REQUIRE_UV: '1'
           PI_N_ENV_PROBE_REPORT: ${{ runner.temp }}/environment-baseline.json
         run: node scripts/cargo.mjs test --manifest-path backend/Cargo.toml --no-default-features --features fixture --lib environment_project_baseline -- --ignored --nocapture --test-threads=1
-      # Cost comparison only on explicit/weekly runs; no release/publication
+      # Cost comparison only on explicit/nightly runs; no release/publication
       # dependency and no timing threshold. Correctness stays in the Rust suites.
       - name: Compare immutable dependency sealing costs (component probe)
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -295,11 +310,11 @@ jobs:
           PI_N_TEST_LIBTEST_IDLE_MINUTES: '5'
         run: node scripts/cargo.mjs test --manifest-path backend/Cargo.toml --no-default-features --features fixture --lib -- file_changes --test-threads=1
 
-  # Real-interpreter recovery stays serial on NTFS.
+  # A native main push must provide the recovery evidence used by Release.
   windows-recovery:
     name: Windows native runtime recovery
     needs: plan
-    if: needs.plan.outputs.scope == 'full'
+    if: needs.plan.outputs.scope == 'full' || (github.event_name == 'push' && needs.plan.outputs.scope == 'native')
     runs-on: windows-latest
     timeout-minutes: 30
     env:
@@ -340,7 +355,7 @@ jobs:
     if: needs.plan.outputs.scope == 'native' || needs.plan.outputs.scope == 'full'
     name: macOS filesystem / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 55
+    timeout-minutes: ${{ needs.plan.outputs.scope == 'full' && 75 || 55 }}
     strategy:
       fail-fast: false
       matrix:
@@ -361,10 +376,6 @@ jobs:
       # The real macOS browser acceptance below always needs Chromium.
       - name: Install Playwright Chromium
         run: node node_modules/@playwright/test/cli.js install chromium
-      - name: Verify browser edits, history, delayed actions and workspace refresh
-        if: needs.plan.outputs.scope == 'full'
-        timeout-minutes: 20
-        run: npm run test:ui:gate
       # Changing PKG_CONFIG_PATH between fixture invocations rebuilds libz
       # and libgit2, then relinks the entire test binary on Intel macOS.
       - uses: actions/setup-python@v6
@@ -374,6 +385,9 @@ jobs:
         timeout-minutes: 12
         run: npm run test:filesystem
       # Full runs cover the same fixtures through test:backend below.
+      - name: Verify native filesystem notification routing
+        if: needs.plan.outputs.scope != 'full'
+        run: node scripts/cargo.mjs test --manifest-path backend/Cargo.toml --locked --no-default-features --features fixture --lib ambient_watch_
       - name: Verify Compile node scheduling and write-back on macOS
         if: needs.plan.outputs.scope != 'full'
         env:
@@ -381,7 +395,7 @@ jobs:
         run: npm run test:compile-scheduling
       # Exercise both volume behaviors on the same host and test binary.
       - name: Verify the same regressions on case-sensitive APFS
-        if: needs.plan.outputs.scope == 'full'
+        if: needs.plan.outputs.scope == 'full' || github.event_name == 'push'
         timeout-minutes: 8
         run: |
           set -euo pipefail
@@ -458,8 +472,8 @@ jobs:
           path: ${{ runner.temp }}/macos-browser.log
           if-no-files-found: ignore
           retention-days: 7
-      # Reuse the fixture library built for both filesystem passes. Keep the
-      # browser checks ahead of the long suite so failures surface early.
+      # The platform-independent browser gate runs once on Linux. Keep the
+      # native browser and filesystem checks here, not a second mocked UI gate.
       - name: Verify Compile scheduling, snapshot inheritance, failed revisions and event replay
         if: needs.plan.outputs.scope == 'full'
         run: npm run test:backend

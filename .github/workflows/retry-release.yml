@@ -1,4 +1,4 @@
-name: Retry unassigned release runner
+name: Retry release runner failure
 
 on:
   workflow_run:
@@ -7,9 +7,10 @@ on:
 
 permissions:
   actions: write
+  checks: read
 
 jobs:
-  retry-arm64:
+  retry-runner:
     if: >-
       github.event.workflow_run.path == '.github/workflows/release.yml' &&
       github.event.workflow_run.event == 'push' &&
@@ -21,22 +22,31 @@ jobs:
     steps:
       # Never check out the triggering revision or consume its artifacts here.
       # A hosted runner acquisition timeout cancels the job but fails the run.
-      - name: Retry only an unassigned Apple Silicon job and its dependents
+      - name: Retry one unassigned or disconnected build or verification worker
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
           set -euo pipefail
           # Query the latest jobs so a manual retry supersedes this one.
-          job_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" | jq -r '
+          job=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs?per_page=100" | jq -c '
             select(.total_count == (.jobs | length))
             | [.jobs[] | select(.conclusion != "success" and .conclusion != "skipped")]
             | select(length == 1) | .[0]
-            | select(.name == "Execute cross-built artifacts on Apple Silicon"
-                     and .run_attempt == 1 and .conclusion == "cancelled"
-                     and .runner_id == 0 and .steps == [])
-            | .id
+            | select(.run_attempt == 1 and
+                (.name == "Execute cross-built artifacts on Apple Silicon" or
+                 (.name | startswith("Build and verify "))))
+            | select((.conclusion == "cancelled" and .runner_id == 0 and .steps == []) or
+                     (.conclusion == "failure" and .runner_id > 0 and
+                      all(.steps[]; .conclusion != "failure")))
+            | {id, conclusion}
           ')
-          if [[ -n "$job_id" ]]; then
-            gh api --method POST "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/rerun"
+          [[ -n "$job" ]] || exit 0
+          job_id=$(jq -r .id <<< "$job")
+          if [[ "$(jq -r .conclusion <<< "$job")" == failure ]]; then
+            annotations=$(gh api "repos/$GITHUB_REPOSITORY/check-runs/$job_id/annotations")
+            jq -e 'any(.[]; .path == ".github" and .annotation_level == "failure" and
+              (.message | startswith("The hosted runner lost communication with the server.")))' \
+              <<< "$annotations" >/dev/null || exit 0
           fi
+          gh api --method POST "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/rerun"

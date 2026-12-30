@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Releases reuse successful native checks for the exact main commit, verify Apple Silicon packages independently of other builds, and retry a single disconnected build runner once. Extended regression checks run nightly.
+
 ## [3.0.3] - 2026-12-30
 
 ### Added

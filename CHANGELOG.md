@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Running indicators for regular and pinned sidebar conversations pulse to a 10% smaller peak diameter.
+
 ## [3.0.3] - 2026-12-30
 
 ### Added

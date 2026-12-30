@@ -3417,12 +3417,15 @@ test("pinning the top running conversation keeps its title steady and remembers 
         color: style.backgroundColor,
         glow: style.boxShadow,
         animation: style.animation,
+        scales: el.getAnimations().find(a => a.animationName === style.animationName)
+          ?.effect.getKeyframes().map(frame => frame.transform),
       };
     };
     const regularPulse = await runningDot.evaluate(pulseStyle);
     await expect(page.locator(".run-group-toggle").first()).toHaveCSS("font-weight", "500");
     await expect(page.locator(".run-group-toggle").first()).toHaveCSS("color", "rgb(154, 154, 154)");
     assert.match(regularPulse.animation, /\bpulse-glow\b/);
+    assert.deepEqual(regularPulse.scales, ["scale(1)", "scale(1.17)", "scale(1)"]);
     const alignment = await page.evaluate(() => {
       const rect = selector => document.querySelector(selector).getBoundingClientRect();
       const center = selector => { const box = rect(selector); return box.left + box.width / 2; };
@@ -3470,6 +3473,7 @@ test("pinning the top running conversation keeps its title steady and remembers 
     await expect(blueDot).toHaveCSS("background-color", swatchColor);
     const pinPulse = await blueDot.evaluate(pulseStyle);
     assert.match(pinPulse.animation, /\bpin-pulse-glow\b/);
+    assert.deepEqual(pinPulse.scales, ["scale(0.8)", "scale(0.9)", "scale(0.8)"]);
     await expect(blueDot).toHaveCSS("scale", "0.9");
     assert.notEqual(pinPulse.glow, "none");
     const headingOffsets = await page.evaluate(() => {

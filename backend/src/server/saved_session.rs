@@ -93,7 +93,28 @@ impl<'a> Access<'a> {
             writer: Writer::capture(service, &runtime, session, node, purpose)?,
         };
         let gate = crate::process_control::session_access(session)?;
-        let _guard = gate.try_lock().map_err(|_| ApiError::conflict("Pi session is being bound"))?;
+        let busy = || ApiError::conflict("Pi session is being bound");
+        let (runtime, _guard) = match gate.try_lock() {
+            Ok(guard) => (runtime, guard),
+            #[cfg(not(feature = "fixture"))]
+            Err(std::sync::TryLockError::WouldBlock)
+                if purpose == Purpose::Edit && matches!(owner.writer, Writer::Node { serial: true, .. }) =>
+            {
+                // load_run may still be registering its speculative writer.
+                // Join only that spawn, never a foreground operation or RPC.
+                let cursor = runtime.state.event_cursor();
+                drop(runtime);
+                let spawn = crate::process_control::session_prewarm_spawn(session)?;
+                let spawning = spawn.lock()?;
+                let guard = gate.try_lock().map_err(|_| busy())?;
+                drop(spawning);
+                let runtime = service.runtime.lock()?;
+                owner.check(&runtime)?;
+                if runtime.state.event_cursor() != cursor { return Err(changed()); }
+                (runtime, guard)
+            }
+            Err(_) => return Err(busy()),
+        };
         work(&owner, runtime)
     }
 

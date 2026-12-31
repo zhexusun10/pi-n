@@ -741,6 +741,61 @@ fn editable_node() -> (tempfile::TempDir, Arc<Service>, String, Value, PathBuf, 
 
 #[cfg(not(feature = "fixture"))]
 #[test]
+fn direct_edit_joins_only_the_prewarm_spawn_and_revalidates_before_stop() {
+    use crate::process_control::{session_prewarm_spawn, with_session_prewarm_spawn};
+    use std::time::{Duration, Instant};
+
+    for change_writer in [false, true] {
+        let (_root, service, _run, body, path, prior) = editable_node();
+        let session = service.runtime.lock().unwrap().state.node_edit_writer("task").unwrap().session_id.clone();
+        let result = thread::scope(|scope| {
+            // Freeze prewarm between taking the session and registering the child.
+            let edit = with_session_prewarm_spawn(&session, || {
+                let spawn = session_prewarm_spawn(&session)?;
+                let owners = Arc::strong_count(&spawn);
+                let edit = scope.spawn(|| {
+                    let (_, mut guard) = admit(&service, "edit_node", &body);
+                    dispatch(&service, "edit_node", body.clone(), &mut guard)
+                });
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Arc::strong_count(&spawn) == owners {
+                    assert!(!edit.is_finished() && Instant::now() < deadline, "edit did not join the spawn");
+                    thread::yield_now();
+                }
+                let mut runtime = service.runtime.try_lock().expect("no Run lock during spawn");
+                if change_writer {
+                    let mut changed = runtime.state.clone();
+                    changed.nodes.get_mut("task").unwrap().revision += 1;
+                    runtime.replace_state(changed).unwrap();
+                }
+                Ok(edit)
+            }).unwrap();
+            edit.join().unwrap()
+        });
+        if change_writer {
+            assert_eq!(result.unwrap_err().code, ErrorCode::Conflict);
+            assert_eq!(fs::read_to_string(path).unwrap(), prior);
+        } else {
+            result.unwrap();
+            assert!(fs::read_to_string(path).unwrap().strip_prefix(&prior).unwrap().contains("pi-n-edit"));
+        }
+    }
+}
+
+#[test]
+fn direct_edit_still_rejects_a_busy_foreground_writer() {
+    let (_root, service, _run, body, path, prior) = editable_node();
+    let session = service.runtime.lock().unwrap().state.node_edit_writer("task").unwrap().session_id.clone();
+    let access = crate::process_control::session_access(&session).unwrap();
+    let _writer = access.lock().unwrap();
+    let (_, mut guard) = admit(&service, "edit_node", &body);
+    let error = dispatch(&service, "edit_node", body, &mut guard).unwrap_err();
+    assert_eq!(error.code, ErrorCode::Conflict);
+    assert_eq!(fs::read_to_string(path).unwrap(), prior);
+}
+
+#[cfg(not(feature = "fixture"))]
+#[test]
 fn a_stalled_history_edit_releases_runtime_and_rechecks_the_branch_before_commit() {
     use crate::engine::idle::tests::{park_for_edit, wait_for_pipe};
     let (root, service, run, body, path, prior) = editable_node();

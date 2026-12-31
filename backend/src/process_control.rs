@@ -236,6 +236,27 @@ pub(crate) fn session_access(session: &str) -> Result<Arc<Mutex<()>>, String> {
     SESSION_ACCESS.get(session.into())
 }
 
+/// Only the speculative spawn and registration, never SDK readiness or a
+/// foreground writer. Take this before trying session_access, so an edit
+/// can join a racing spawn without waiting for an unrelated session owner.
+#[cfg(not(feature = "fixture"))]
+pub(crate) fn session_prewarm_spawn(session: &str) -> Result<Arc<Mutex<()>>, String> {
+    static SPAWNS: KeyedGates<String> = KeyedGates::new();
+    SPAWNS.get(session.into())
+}
+
+#[cfg(not(feature = "fixture"))]
+pub(crate) fn with_session_prewarm_spawn<T>(
+    session: &str, spawn: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let spawning = session_prewarm_spawn(session)?;
+    let _spawn = spawning.lock().map_err(|error| error.to_string())?;
+    let access = session_access(session)?;
+    let _gate = access.try_lock().map_err(|_| "Session already in use")?;
+    check_session_prewarm_start(session)?;
+    spawn()
+}
+
 fn prune_registry(processes: &mut Vec<RegisteredProcess>) {
     processes.retain(|entry| {
         entry.worker.strong_count() > 0
@@ -290,7 +311,7 @@ pub(crate) fn reassign_to_service(tree: &ProcessTree, run: &str) -> Result<(), S
 }
 
 #[cfg(not(feature = "fixture"))]
-pub(crate) fn check_session_prewarm_start(session: &str) -> Result<(), String> {
+fn check_session_prewarm_start(session: &str) -> Result<(), String> {
     let boundaries = session_boundaries(BoundaryUse::Observe, |entry| {
         entry.session.as_ref().is_some_and(|(id, _)| id == session)
     })?;

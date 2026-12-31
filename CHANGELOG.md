@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Editing a Direct message immediately after reopening a conversation no longer fails if Pi is still starting its background session.
 - Clicking Updates in the Settings sidebar now keeps it in view when Integrations finishes loading above it.
 
 ## [3.0.4] - 2026-12-31

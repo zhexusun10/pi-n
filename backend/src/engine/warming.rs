@@ -315,28 +315,22 @@ fn prepare_warm_node(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let session = key.session_id.as_str();
-    let access = process_control::session_access(session)?;
     let process = ReadyProcess::start_with_spawn(
         ticket,
         super::prewarm::READINESS,
         serde_json::json!({"type":"get_state"}),
         None,
-        || {
-            let gate = access.lock().map_err(|error| error.to_string())?;
-            process_control::check_session_prewarm_start(session)?;
+        || process_control::with_session_prewarm_spawn(session, || {
             if ticket.cancelled()
                 || session_stamp(&key.session_dir, &key.session_id, &key.cwd, None)?.0 != initial_hash
             {
                 return Err("Node session changed before prewarm".into());
             }
             process_control::configure_command(&mut command);
-            let spawned =
-                process_control::with_owner(process_control::SESSION_PREWARM_OWNER, || {
-                    process_control::spawn_tracked(&mut command, Some(session))
-                });
-            drop(gate);
-            spawned
-        },
+            process_control::with_owner(process_control::SESSION_PREWARM_OWNER, || {
+                process_control::spawn_tracked(&mut command, Some(session))
+            })
+        }),
     )?;
     let hash = startup_session_hash(&key, initial_hash)?;
     if PREWARM_SHUTTING_DOWN.load(Ordering::SeqCst) || ticket.cancelled() {

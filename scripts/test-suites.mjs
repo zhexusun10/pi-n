@@ -58,6 +58,7 @@ export const smokeAdmission = [
   'A stalled resident cancellation',
   'Native image openings keep their exact input',
   'A restarted Direct Run cannot replay',
+  'Direct D1 image-only follow-ups can be edited after restart',
   'Direct D2 a lost response is recovered',
   'Compile admission checks the sole task',
 ];

@@ -695,9 +695,16 @@ for (const outcome of ["accepted", "queued", "replaced", "unconfirmed"]) test(
     assert.deepEqual(errors, []);
   });
 
-test("Direct opening edit waits for the first attempt to settle", async t => {
+for (const queued of [false, true]) test(queued
+  ? "Direct opening edit stays unavailable when the first attempt also claimed a queued message"
+  : "Direct opening edit waits for the first attempt to settle", async t => {
   const { current, page, open, event, errors } = await stopFixture(t, { direct: true });
   const [first] = current.executions;
+  if (queued) {
+    current.events.pop(); // Insert a passive message before the first Started.
+    const extra = event("node_messaged", { node: "task", instruction: "Additional constraint", queued: true });
+    event("started", { execution: { ...first }, message_sequences: [extra.sequence] });
+  }
   await watchAttempts(page, current);
   await open();
   const row = page.locator(".chat-message-row.user").first();
@@ -710,8 +717,14 @@ test("Direct opening edit waits for the first attempt to settle", async t => {
   event("finished", { execution_id: first.id, head: "" });
   const settled = event("settled").sequence;
   Object.assign(current, runFixture(current.runId, settled, { direct: "none", turnOutcome: completed(settled) }));
-  await edit.click();
-  assert.equal(await page.locator(".chat-bubble-edit-textarea").inputValue(), current.originalGoal);
+  if (queued) {
+    await page.getByRole("button", { name: "Send message", exact: true }).waitFor();
+    assert.equal(await page.locator(".chat-message-row.user").count(), 2);
+    assert.equal(await page.locator(".chat-message-row.user .chat-message-edit-btn").count(), 0);
+  } else {
+    await edit.click();
+    assert.equal(await page.locator(".chat-bubble-edit-textarea").inputValue(), current.originalGoal);
+  }
   assert.deepEqual(errors, []);
 });
 

@@ -77,8 +77,12 @@ function localUsers({ state, effectiveMessages }: ProjectionInput, branch: Conve
   });
 }
 
-export function canEditFollowUp(message: ChatMessage) {
-  return message.delivery !== "node_messaged" && (!!message.executionId || message.pendingSequence !== undefined);
+/** A queued batch shares one Pi input. Earlier bubbles reference its writer
+ * but only the final (queued) bubble owns the execution, so none can be
+ * edited separately. A lone unclaimed follow-up still has its own selector. */
+export function canEditFollowUp({ userMessage, executions }: ConversationTurnShape) {
+  if (!userMessage || userMessage.delivery === "node_messaged") return false;
+  return userMessage.pendingSequence !== undefined || executions.some(attempt => attempt.id === userMessage.executionId);
 }
 
 export function projectNodeMessages(input: ProjectionInput, node: string, merger: MergerTarget | false,

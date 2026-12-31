@@ -452,9 +452,10 @@ test("Direct edits a stopped Run's unclaimed follow-up by sequence, not the prev
     state: view, index: indexExecutionEvents(view), effectiveMessages,
   }, state.graph.nodes[0], view.executions);
   const edit = t.mock.method(conversationApi, "editNode", async (_input: Parameters<typeof conversationApi.editNode>[0]) => receipt);
-  const row = turns(before)[1].userMessage;
+  const pending = turns(before)[1];
+  const row = pending.userMessage;
   assert.equal(row.id, local.id);
-  assert.ok(canEditFollowUp(row));
+  assert.ok(canEditFollowUp(pending));
   const { actions, effects } = fixture({ state: before, sessionEntries: [message, local] });
   assert.equal(await actions.handleEditMessageSubmit(row, "new", bodyEdit()), true);
   assert.deepEqual(edit.mock.calls[0].arguments[0], {
@@ -480,12 +481,21 @@ test("Direct edits a stopped Run's unclaimed follow-up by sequence, not the prev
   assert.deepEqual(delayed.effects, ["run", "repository", "snapshot", "cancel"]);
   const batch = turns({ ...before, nodes: { task: { ...node, pendingMessages: [...node.pendingMessages,
     { sequence: 4, instruction: "later" }] } } });
-  assert.equal(canEditFollowUp(batch[1].userMessage), false);
+  assert.equal(canEditFollowUp(batch[1]), false);
   const claimed = turns({ ...receipt, ...directObserved(5), nodes: { task: { ...node, pendingMessages: [] } },
     executions: [first, executionFixture({ id: "next" })], events: [...receipt.events,
       { sequence: 5, timestamp: 4, type: "started", execution: { node: "task", id: "next" }, message_sequences: [4] }] });
   assert.equal(claimed[1].userMessage.pendingSequence, undefined);
   assert.equal(claimed[1].userMessage.executionId, "next");
+  assert.ok(canEditFollowUp(claimed[1]));
+
+  // The same follow-up plus a passive queue entry is a single Pi input.
+  const combined = turns({ ...receipt, ...directObserved(6), nodes: { task: { ...node, pendingMessages: [] } },
+    executions: [first, executionFixture({ id: "next" })], events: [...receipt.events,
+      { sequence: 5, timestamp: 4, type: "node_messaged", node: "task", instruction: "later", queued: true },
+      { sequence: 6, timestamp: 5, type: "started", execution: { node: "task", id: "next" }, message_sequences: [4, 5] }] });
+  assert.deepEqual(combined.slice(1).map(turn => [turn.userMessage.text, turn.userMessage.executionId, canEditFollowUp(turn)]),
+    [["new", "next", false], ["later", "next", false]]);
 });
 
 test("Direct same-text edits retain only the current file badges and target the replacement after reload", async t => {

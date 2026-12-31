@@ -297,7 +297,7 @@ export const NodeConversationView: React.FC<NodeConversationViewProps> = ({
                     editSession={editingMessage} editing={editingMessage?.message.id === turn.userMessage.id}
                     draft={editPrefillText ?? ""}
                     onDraftChange={onEditPrefillTextChange ?? (() => { })}
-                    onEdit={onEditMessageSubmit && onEditMessage && !completedMergerReadOnly && (selectedMerger || canEditFollowUp(turn.userMessage))
+                    onEdit={onEditMessageSubmit && onEditMessage && !completedMergerReadOnly && (selectedMerger || canEditFollowUp(turn))
                       ? () => { cancelTaskEdit(); onEditMessage(turn.userMessage!); }
                       : undefined}
                     onCancel={() => onCancelEditMessage?.()}

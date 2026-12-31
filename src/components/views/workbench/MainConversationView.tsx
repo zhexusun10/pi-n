@@ -257,7 +257,8 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
       ? firstEvent.timestamp : plannerTurnHistory[0]?.createdAt);
   const recovery = directRecovery(state);
   const missingHost = recovery?.action === "reinvoke" || recovery?.action === "new";
-  const canEditOpening = !inherited && !!editableOpeningExecution(serialExecutions);
+  // A first dispatch shared with queued messages belongs to the last bubble, not the opening alone.
+  const canEditOpening = !inherited && !!editableOpeningExecution(serialTurns[0]?.executions ?? []);
   const latestSerialTurn = serialTurns.at(-1);
   const latestFollowUp = latestSerialTurn && !latestSerialTurn.isInitial && latestSerialTurn.userMessage.delivery !== "steered"
     ? latestSerialTurn : undefined;
@@ -302,7 +303,7 @@ export const MainConversationView: React.FC<MainConversationViewProps> = ({
                         editSession={editingMessage} editing={editingMessage?.message.id === turn.userMessage.id}
                         draft={editPrefillText ?? ""}
                         onDraftChange={onEditPrefillTextChange ?? (() => { })}
-                        onEdit={onEditMessageSubmit && onEditMessage && (turn.isInitial ? canEditOpening : canEditFollowUp(turn.userMessage))
+                        onEdit={onEditMessageSubmit && onEditMessage && (turn.isInitial ? canEditOpening : canEditFollowUp(turn))
                           ? () => onEditMessage(turn.userMessage!) : undefined}
                         onCancel={() => onCancelEditMessage?.()}
                         onSend={(value, edit) => onEditMessageSubmit ? onEditMessageSubmit(turn.userMessage!, value, edit) : false}

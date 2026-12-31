@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Selected workspaces and conversations now share the same sidebar highlight in light mode, distinct from the hover shade.
 
+### Fixed
+
+- Direct no longer offers Edit on individual messages sent together as one input, including an opening with queued follow-ups.
+
 ## [3.0.3] - 2026-12-31
 
 ### Added

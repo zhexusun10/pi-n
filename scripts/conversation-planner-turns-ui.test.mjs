@@ -490,11 +490,18 @@ test("mounted Planner history retires unavailable and removed sources without re
     replacement: assistant("OLD_REPLACEMENT_REPLY"),
   };
   const reads = [];
-  const { context, page, errors } = await newPage(route => {
+  // Hold the serial EOF recheck across the edit so it cannot race the read baseline.
+  const recheckStarted = Promise.withResolvers();
+  const releaseRecheck = Promise.withResolvers();
+  const { context, page, errors } = await newPage(async route => {
     const { planningId, offset } = route.request().postDataJSON();
     if (!Object.hasOwn(outputs, planningId)) return route.fulfill({ json: { result: {} } });
     const bytes = Buffer.from(outputs[planningId]);
     reads.push(planningId);
+    if (planningId === "replacement" && offset === bytes.length) {
+      recheckStarted.resolve();
+      await releaseRecheck.promise;
+    }
     return route.fulfill({ json: { result: { planningId, role: "planner", content: bytes.subarray(offset).toString(),
       startOffset: offset, nextOffset: bytes.length, totalBytes: bytes.length, complete: true, running: false } } });
   });
@@ -518,6 +525,7 @@ test("mounted Planner history retires unavailable and removed sources without re
     await text("OLD_REPLY").waitFor();
     await text("OLD_PROMPT").waitFor();
     assert.equal(await text("Repeat").count(), 2, "the source-owned opening cannot also consume the next equal local prompt");
+    await recheckStarted.promise;
     const before = reads.length;
     await page.evaluate(state => window.audit.setBatchSnapshot(state), { ...snapshot, events: [...snapshot.events,
       { type: "planner_conversation_edited", sequence: 4, timestamp: 400, instruction: "replacement pending",
@@ -526,6 +534,7 @@ test("mounted Planner history retires unavailable and removed sources without re
           removed_planning_ids: ["replacement"], removed_input_sequences: [],
           prefix: { planning_id: "inline", request_id: "missing" } } }] });
     await text("OLD_REPLY").waitFor({ state: "detached" });
+    releaseRecheck.resolve();
     await page.locator('.planning-activity[aria-busy="false"]').waitFor();
     await text("VISIBLE_REPLY").waitFor();
     assert.equal(await text("OLD_REPLACEMENT_REPLY").count(), 0);
@@ -533,7 +542,10 @@ test("mounted Planner history retires unavailable and removed sources without re
     assert.equal(await text("Repeat").count(), 1, "only the unsaved prompt remains");
     assert.deepEqual(reads.slice(before).filter(id => id !== "first"), []);
     assert.deepEqual(errors, []);
-  } finally { await context.close(); }
+  } finally {
+    releaseRecheck.resolve();
+    await context.close();
+  }
 });
 
 test("actual App reopening Planner history does not move cached follow-ups past newer replies", { timeout: 45_000 }, async () => {

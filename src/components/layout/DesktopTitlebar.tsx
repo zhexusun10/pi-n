@@ -262,26 +262,24 @@ export function useDesktopTitlebar(): DesktopTitlebarState {
 
 /** Let a right-aligned pane use the bottom of the transparent drag strip.
  * Track the visible aperture, not the fixed-width canvas sliding inside it. */
-export function reserveRightToolbar(pane: HTMLDivElement | null) {
+export function reserveRightToolbar(pane: HTMLElement | null, layer: "pane" | "terminal" = "pane") {
   if (!pane || !isMacosTauriDesktop()) return;
-  const root = pane.closest(".app-background-root");
+  const root = pane.closest<HTMLElement>(".app-background-root");
   if (!root) return;
 
-  const dragRegion = () => root.querySelector<HTMLElement>(".macos-titlebar-drag-region");
+  const clip = `--${layer}-drag-clip`;
   const observer = new ResizeObserver(() => {
-    const drag = dragRegion();
-    if (!drag) return; // Fullscreen unmounts the titlebar.
     const { top, width } = pane.getBoundingClientRect();
     // At minimum pane width a window resize moves the divider without resizing the pane.
     const split = `calc(100% - ${width}px)`;
-    drag.style.clipPath = width > 0 && top < drag.getBoundingClientRect().bottom
+    root.style.setProperty(clip, width > 0
       ? `polygon(0 0, 100% 0, 100% ${top}px, ${split} ${top}px, ${split} 100%, 0 100%)`
-      : "";
+      : "");
   });
   observer.observe(pane);
   return () => {
     observer.disconnect();
-    dragRegion()?.style.removeProperty("clip-path");
+    root.style.removeProperty(clip);
   };
 }
 

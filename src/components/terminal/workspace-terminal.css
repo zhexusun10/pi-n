@@ -65,7 +65,7 @@
    justify-content: flex-end pins the bottom edge during expand animations. */
 .workspace-terminal-dock.is-maximized {
   position: absolute;
-  inset: var(--workbench-titlebar-inset, 0px) 0 0;
+  inset: 0;
   width: auto;
   height: auto;
   margin: 0;
@@ -126,9 +126,15 @@
   border-top: var(--border-width) solid var(--border-default);
 }
 
+/* When the sidebar collapses, keep the terminal buttons beside the native
+   lights. The difference between viewport and header width is the sidebar. */
+.has-desktop-titlebar .is-tauri-macos .workspace-terminal-dock.is-maximized {
+  --terminal-controls-inset: max(0px, calc(var(--macos-traffic-lights-width) - (100vw - 100%)));
+}
+
 .workspace-terminal-header {
   flex: 0 0 auto;
-  padding: 9px 14px !important;
+  padding: 9px 14px 9px calc(14px + var(--terminal-controls-inset, 0px)) !important;
   background: var(--bg-surface);
   border-bottom: var(--border-width) solid var(--border-default) !important;
   user-select: none;

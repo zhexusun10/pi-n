@@ -375,6 +375,8 @@ h3 {
 }
 
 .macos-titlebar-drag-region {
+  /* A maximized terminal covers any split toolbar underneath it. */
+  clip-path: var(--terminal-drag-clip, var(--pane-drag-clip, none));
   pointer-events: auto;
 }
 
@@ -436,6 +438,8 @@ h3 {
 
 .app-background-root {
   --sidebar-label-inset: 16px;
+  /* Three 14pt lights on a 22pt pitch, plus 12pt after the last one. */
+  --macos-traffic-lights-width: calc(var(--sidebar-label-inset) + 58px + 12px);
   width: 100%;
   height: 100%; /* #root fills the viewport even before WebKit supports dvh. */
   height: 100dvh;
@@ -494,8 +498,7 @@ h3 {
 .desktop-titlebar.is-macos::before {
   content: "";
   position: absolute;
-  /* Three 14pt lights on a 22pt pitch, plus 12pt after the last one. */
-  width: calc(var(--sidebar-label-inset) + 58px + 12px);
+  width: var(--macos-traffic-lights-width);
   height: 34px;
   background: var(--bg-canvas);
   border-bottom-right-radius: 12px;

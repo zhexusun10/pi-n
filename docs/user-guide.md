@@ -87,7 +87,7 @@ For `openai` and `openai-codex`, Pi^n uses at least 500,000 tokens for context u
 
 After editing `~/.pi/agent/models.json`, open **Settings → Model configuration → Manage visible models** (or run `/scoped-models`, or reload the UI) to refresh the provider/model catalog. Pi^n reads the latest local definitions for the catalog and for new execution runtimes. A model appears in role selectors only when its Provider is available; authenticate it in Settings if needed. Running sessions retain their current runtime.
 
-For OpenAI Codex OAuth, choose **Browser login (default)** in the sign-in panel below its Provider card, then click **Continue sign-in**. If your browser blocks the authorization page from opening, use the authorization link in that panel. Device-code login is also available. After successful authentication, the supported-provider list automatically collapses after a short confirmation period. Bound credentials start collapsed each time you reopen Settings.
+For OpenAI Codex OAuth on the host computer, choose **Browser login (default)** in the sign-in panel below its Provider card, then click **Continue sign-in**. If your browser blocks the authorization page from opening, use the authorization link in that panel. Device-code login is also available. After successful authentication, the supported-provider list automatically collapses after a short confirmation period. Bound credentials start collapsed each time you reopen Settings.
 
 Both quota switches are always available directly below **Composer buttons** in **Settings → UI**. They default to on. Each sidebar ring appears only after you sign in to its subscription provider. Neither uses an API key or makes a model call:
 
@@ -600,6 +600,8 @@ Native environment support is **experimental**. There is no user environment-mod
 On a phone, long-press a sidebar card for its menu. To add a workspace, tap **+** next to **Workspace**, browse from the host's home folder, then choose **Add**. Tap the path to jump to a folder directly.
 
 The link opens the browser workbench on the same backend, not a separate A2A conversation or Pi Roam server. Runs and files belong to the host. Both devices discover conversations and their workspaces from the same Run history. A new remote browser starts in the most recently updated project. The active selection, personal ordering and unsent drafts stay local to each device. Source builds serve the compiled frontend, not the Vite dev server: run `npm run build` after frontend or API changes.
+
+**Codex sign-in:** Over Radius, both **Switch account** on the Codex quota ring and sign-in in Provider settings use a device code. Pi^n tries to copy the code and open OpenAI’s authorization page. If your browser blocks either step, copy the code and open the link manually from the same panel. Reopen the ring if needed. Paste the code on OpenAI’s page and confirm the account.
 
 **Trust boundary:** Radius relays requests and responses. Only the connected account in the same organization is admitted, but that account can operate the entire workbench, including tools and the terminal. This is not read-only sharing. Do not share the account or forward the backend port.
 

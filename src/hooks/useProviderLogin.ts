@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../i18n";
-import { openExternalUrl, resolveExternalHttpUrl } from "../services/externalLink";
+import { isRemoteWorkbench } from "../services/desktopPlatform";
+import { copyTextToClipboard, openExternalUrl, resolveExternalHttpUrl } from "../services/externalLink";
 import { providerAuth, type LoginState } from "../services/providerAuth";
 
 type Method = "api_key" | "oauth";
@@ -22,7 +23,9 @@ function cancel(id?: string) {
 
 // The caller owns presentation; the attempt owns the backend job, browser launches
 // and polling, even when its prompt or authorization link isn't currently visible.
-export function useProviderLogin(setError: (message: string) => void, enabled = true) {
+export function useProviderLogin(setError: (message: string) => void, {
+  enabled = true, quickSwitch = false,
+}: { enabled?: boolean; quickSwitch?: boolean } = {}) {
   const active = useRef<Attempt | null>(null);
   const [login, setLogin] = useState<LoginState>();
   const [selectedMethod, setSelectedMethod] = useState<Method>("api_key");
@@ -44,7 +47,11 @@ export function useProviderLogin(setError: (message: string) => void, enabled = 
 
   function accept(attempt: Attempt, next: LoginState) {
     attempt.id = next.status === "pending" ? next.id : undefined;
-    setLogin(next);
+    // The host retains event history after a timeout. Don't offer expired
+    // codes or authorization links, but keep any informational messages.
+    setLogin(next.status === "pending" ? next : {
+      ...next, events: next.events.filter(event => event.type !== "device_code" && event.type !== "auth_url"),
+    });
   }
 
   async function start(provider: string, method: Method) {
@@ -92,8 +99,39 @@ export function useProviderLogin(setError: (message: string) => void, enabled = 
     }
   }
 
-  const urls = useMemo(() => selectedMethod === "oauth" && pending
-    ? login.events.map(authorizationUrl).filter(url => url !== null) : [], [login, selectedMethod, pending]);
+  // Codex's browser callback goes to localhost on the browsing device, not
+  // the Radius host. Local Settings still lets the user choose either method.
+  const codex = selectedMethod === "oauth" && login?.provider === "openai-codex";
+  const remoteCodex = codex && isRemoteWorkbench();
+  const autoMethod = remoteCodex ? "device_code" : codex && quickSwitch ? "browser" : undefined;
+  useEffect(() => {
+    if (!enabled || !pending || !autoMethod || login.prompt?.type !== "select") return;
+    if (login.prompt.options?.some(option => option.id === autoMethod)) {
+      void respond(autoMethod, reset);
+    } else {
+      reset();
+      setError(autoMethod === "device_code" ? t("无法使用设备码登录，请在主机上登录。") : t("无法使用浏览器登录，请在设置中重新授权。"));
+    }
+  }, [enabled, pending, autoMethod, login?.id, login?.prompt?.id]);
+
+  const device = remoteCodex && pending ? login.events.find(event => event.type === "device_code") : undefined;
+  const deviceCode = device?.userCode;
+  const deviceUrl = device && authorizationUrl(device);
+  useEffect(() => {
+    if (!enabled || !deviceCode || !deviceUrl || !document.hasFocus()) return;
+    // Polls recreate the event list. Only a new code or login starts another
+    // copy. Leave the manual actions available if the iframe lacks permission.
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    window.addEventListener("blur", abort, { once: true, signal: controller.signal });
+    void copyTextToClipboard(deviceCode, controller.signal).then(copied => {
+      if (copied && !controller.signal.aborted) void openExternalUrl(deviceUrl);
+    });
+    return abort;
+  }, [enabled, login?.id, deviceCode, deviceUrl]);
+
+  const urls = useMemo(() => selectedMethod === "oauth" && pending && !remoteCodex
+    ? login.events.map(authorizationUrl).filter(url => url !== null) : [], [login, selectedMethod, pending, remoteCodex]);
   useEffect(() => {
     const attempt = active.current;
     if (!enabled || !attempt) return;
@@ -137,33 +175,28 @@ export function useProviderLogin(setError: (message: string) => void, enabled = 
     };
   }, [enabled, login?.id, pending, setError]);
 
-  return { login, selectedMethod, pending, busy, start, respond, reset, authUrl: urls[0] };
+  // Don't flash a chooser that the user can't interact with while we answer it.
+  const visibleLogin = autoMethod && login?.prompt?.type === "select" ? { ...login, prompt: null } : login;
+  return { login: visibleLogin, selectedMethod, pending, busy, start, respond, reset, deviceCode, authUrl: deviceUrl ?? urls[0] };
 }
 
 export function useCodexAccountSwitch() {
   const [error, setError] = useState("");
-  const auth = useProviderLogin(setError);
+  const auth = useProviderLogin(setError, { quickSwitch: true });
   const { login } = auth;
   useEffect(() => {
     if (login?.status === "complete") {
       auth.reset();
       void providerAuth.catalog(true).catch(err => setError(String(err)));
-    } else if (login?.status === "pending" && login.prompt?.type === "select") {
-      // Only answer the Codex method chooser. The browser handles the callback.
-      if (login.prompt.options?.some(option => option.id === "browser")) {
-        void auth.respond("browser", auth.reset);
-      } else {
-        auth.reset();
-        setError(t("无法使用浏览器登录，请在设置中重新授权。"));
-      }
     }
-  }, [login?.id, login?.status, login?.prompt?.id]);
+  }, [login?.id, login?.status]);
 
   const switching = auth.busy || auth.pending;
   return {
     switching,
     toggle: switching ? auth.reset : () => void auth.start("openai-codex", "oauth"),
     url: auth.authUrl,
+    deviceCode: auth.deviceCode,
     error: error || login?.error,
   };
 }

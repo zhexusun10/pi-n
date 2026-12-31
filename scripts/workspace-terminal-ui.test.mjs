@@ -1009,12 +1009,8 @@ for (const platform of ["macos", "windows"]) {
       assert.equal(await page.locator(".prompt-box-terminal-dot").count(), 1,
         "minimized terminal retains active session dot on composer button");
 
-      // On macOS the workbench extends behind the transparent titlebar, but terminal controls stay below it.
-      const fullWorkbenchBox = await page.locator(".workbench").evaluate(el => {
-        const { x, y, width, height } = el.getBoundingClientRect();
-        const inset = parseFloat(getComputedStyle(el).paddingTop);
-        return { x, y: y + inset, width, height: height - inset };
-      });
+      // The terminal shares the transparent macOS titlebar rather than stacking below it.
+      const fullWorkbenchBox = await page.locator(".workbench").boundingBox();
 
       // Restore via composer terminal button -> still same single PTY session.
       await page.getByTestId("composer-terminal-toggle").click();
@@ -1024,7 +1020,9 @@ for (const platform of ["macos", "windows"]) {
         1,
       );
 
-      // Maximizing should fill the workbench content area.
+      const header = card.locator(".workspace-terminal-header");
+      const dockedHeaderHeight = (await header.boundingBox()).height;
+      // Maximizing should fill the entire workbench.
       await page.locator('[data-terminal-action="maximize"]').click();
       assert.equal(await dock.getAttribute("data-terminal-mode"), "maximized");
       assert.equal(await dividerStyle(), "none", "no divider in maximized mode");
@@ -1035,6 +1033,8 @@ for (const platform of ["macos", "windows"]) {
       assert.ok(Math.abs(maxCardBox.width - fullWorkbenchBox.width) <= 1, `max width (${maxCardBox.width}) matches workbench width (${fullWorkbenchBox.width})`);
       assert.ok(Math.abs(maxCardBox.height - fullWorkbenchBox.height) <= 1, `max height (${maxCardBox.height}) matches workbench height (${fullWorkbenchBox.height})`);
       assert.equal(await card.evaluate((el) => getComputedStyle(el).borderRadius), workbenchRadius);
+
+      assert.equal((await header.boundingBox()).height, dockedHeaderHeight, "maximizing keeps a single compact toolbar");
 
       // Click green button again -> restores docked height.
       await page.locator('[data-terminal-action="maximize"]').click();
@@ -1223,6 +1223,48 @@ test("terminal transitions keep the screen stable and fit the PTY only after set
   } finally { await context.close(); }
 });
 
+test("macOS maximized terminal shares the drag strip and clears native controls with the sidebar collapsed", async () => {
+  const { context, page } = await setupDesktopPage();
+  try {
+    await openComposerTerminal(page);
+    const maximize = page.locator('[data-terminal-action="maximize"]');
+    await maximize.click();
+    const header = page.locator(".workspace-terminal-header");
+    assert.equal(await header.getAttribute("data-tauri-drag-region"), "deep", "drag from the title, icons and gaps");
+    const isDragRegion = (x, y) => page.evaluate(([x, y]) =>
+      !!document.elementFromPoint(x, y)?.closest("[data-tauri-drag-region]"), [x, y]);
+    const add = page.locator(".workspace-terminal-add");
+    await add.click({ trial: true, position: { x: 12, y: 1 } });
+    for (const y of [2, 21, 40]) {
+      assert.equal(await isDragRegion(640, y), true, "the entire toolbar height is draggable");
+    }
+    assert.equal(await isDragRegion(640, 50), false, "terminal output stays selectable");
+    assert.equal(await isDragRegion(120, 24), true, "the sidebar keeps its full drag strip");
+
+    await page.setViewportSize({ width: 640, height: 840 });
+    await page.locator(".sidebar.is-collapsed").waitFor({ state: "attached" });
+    const close = page.locator('[data-terminal-action="close"]');
+    const nativeWidth = await page.locator(".desktop-titlebar").evaluate(el => parseFloat(getComputedStyle(el, "::before").width));
+    assert.ok((await close.boundingBox()).x >= nativeWidth, "terminal lights stay beside the native ones");
+    await close.click({ trial: true });
+
+    // Tauri handles native window zoom on the second press/release at document level.
+    await page.evaluate(() => {
+      window.nativeZoomEvents = [];
+      for (const type of ["mousedown", "mouseup"]) {
+        document.addEventListener(type, event => {
+          if (event.detail === 2) window.nativeZoomEvents.push(type);
+        });
+      }
+    });
+    await header.locator(".workspace-terminal-title-name").dblclick();
+    assert.deepEqual(await page.evaluate(() => window.nativeZoomEvents), [], "double-click only restores the terminal");
+    assert.equal(await page.getByTestId("workspace-terminal-dock").getAttribute("data-terminal-mode"), "open");
+    assert.equal(await header.getAttribute("data-tauri-drag-region"), null, "a docked terminal cannot move the window");
+    assert.equal(await isDragRegion(320, 24), true, "restoring releases the drag strip");
+  } finally { await context.close(); }
+});
+
 test("desktop terminal animates open, maximize, restore, minimize, and close with macOS traffic-light glyphs", async () => {
   const { context, page, pageErrors } = await setupDesktopPage({
     platform: "macos",
@@ -1262,16 +1304,19 @@ test("desktop terminal animates open, maximize, restore, minimize, and close wit
     const settledDivider = await page.screenshot({ clip: dividerClip });
     assert.ok(animatingDivider.equals(settledDivider), "the divider must not pop in after the terminal opens");
 
-    // Verify authentic macOS expand traffic-light icon (two solid triangles).
-    const expandPaths = await card.locator('[data-terminal-action="maximize"] [data-traffic-glyph="expand"] path').count();
-    assert.equal(expandPaths, 2, "expand button must render macOS two-triangle glyph");
+    // macOS places the triangles along the top-left to bottom-right diagonal.
+    const glyphDiagonal = glyph => card
+      .locator(`[data-terminal-action="maximize"] [data-traffic-glyph="${glyph}"] path`)
+      .evaluateAll(paths => paths.map(path =>
+        [3.5, 5, 7, 8.5].filter(n => path.isPointInFill(new DOMPoint(n, n)))
+      ));
+    assert.deepEqual(await glyphDiagonal("expand"), [[3.5, 5], [7, 8.5]], "expand reaches the outer corners");
 
     // 2. Maximize plays a live height animation on the card and switches glyph to restore.
     await card.locator('[data-terminal-action="maximize"]').click();
     const maxAnimCount = await card.evaluate((el) => el.getAnimations().length);
     assert.ok(maxAnimCount > 0, "maximizing terminal must run a live animation");
-    const restorePaths = await card.locator('[data-terminal-action="maximize"] [data-traffic-glyph="restore"] path').count();
-    assert.equal(restorePaths, 2, "maximized button must render macOS inward two-triangle glyph");
+    assert.deepEqual(await glyphDiagonal("restore"), [[5], [7]], "restore points toward the center");
     await page.waitForTimeout(360);
 
     // 3. Restore plays a live height animation back down to docked height.

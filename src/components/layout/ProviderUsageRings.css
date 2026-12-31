@@ -91,6 +91,16 @@
   user-select: text;
 }
 
+.provider-usage-code {
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+.provider-usage-code code {
+  -webkit-user-select: all;
+  user-select: all;
+}
+
 .provider-usage-actions button:hover {
   text-decoration: underline;
   text-underline-offset: 3px;

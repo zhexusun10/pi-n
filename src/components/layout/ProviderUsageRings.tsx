@@ -8,6 +8,7 @@ import type { ProviderUsage, UsageProvider, UsageWindow } from "../../../engine/
 import { providerAuth } from "../../services/providerAuth";
 import type { UsageSession } from "../../services/providerUsage";
 import type { RunIndicator } from "../../services/runIndicators";
+import { CopyButton } from "../ui/CopyButton";
 import "./ProviderUsageRings.css";
 
 type Props = { runIndicators: Record<string, RunIndicator> };
@@ -116,6 +117,7 @@ function UsageIndicator({ session, runIndicators, accountSwitch }: RingProps & {
   const triggerRef = useRef<HTMLSpanElement>(null);
   const actionsRef = useRef<HTMLDivElement>(null);
   const signInUrl = accountSwitch?.url;
+  const deviceCode = accountSwitch?.deviceCode;
   const [anchor, setAnchor] = useState<ReturnType<typeof flyoutPosition> | null>(null);
   const showDetails = (trigger: HTMLElement) => {
     session.hover();
@@ -200,14 +202,19 @@ function UsageIndicator({ session, runIndicators, accountSwitch }: RingProps & {
             {accountSwitch?.error && <div className="provider-usage-error" role="alert">
               {localizeError(accountSwitch.error)}
             </div>}
-            {(data?.email || accountSwitch) && <div ref={actionsRef} className="provider-usage-actions" onKeyDown={event => {
+            {(data?.email || accountSwitch) && <div ref={actionsRef} data-copy-scope="" className="provider-usage-actions" onKeyDown={event => {
               if (event.key !== "Tab" || !(event.target instanceof HTMLButtonElement)) return;
               const next = event.shiftKey ? event.target.previousElementSibling : event.target.nextElementSibling;
               // Resume the sidebar's tab order instead of the portal's at the end of body.
               if (next instanceof HTMLButtonElement || event.shiftKey) event.preventDefault();
               (next instanceof HTMLButtonElement ? next : triggerRef.current)?.focus();
             }}>
-              {data?.email && <span className="provider-usage-email">{data.email}</span>}
+              {deviceCode ? <>
+                <span className="provider-usage-code" role="status">
+                  {t("设备码：")} <code tabIndex={-1}>{deviceCode}</code>
+                </span>
+                <CopyButton label={t("复制设备码")} value={deviceCode} tabIndex={-1} />
+              </> : data?.email && <span className="provider-usage-email">{data.email}</span>}
               {accountSwitch && <button type="button" onClick={accountSwitch.toggle} tabIndex={-1}>
                 {accountSwitch.switching ? t("取消登录") : t("切换账号")}
               </button>}

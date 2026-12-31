@@ -9,11 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Codex sign-in and account switching over Radius now use a device code instead of redirecting to localhost on the remote device.
 - Selected workspaces and conversations now share the same sidebar highlight in light mode, distinct from the hover shade.
 
 ### Fixed
 
 - Direct no longer offers Edit on individual messages sent together as one input, including an opening with queued follow-ups.
+- The built-in terminal’s maximize and restore icons now follow the same diagonal as the macOS window controls. On macOS, the maximized terminal no longer leaves a gap above its toolbar. Drag anywhere on the toolbar except the buttons to move the window, or double-click to restore the terminal.
 
 ## [3.0.3] - 2026-12-31
 

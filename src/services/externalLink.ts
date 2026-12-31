@@ -7,9 +7,8 @@ function copyFallback(text: string): boolean {
   const active = typeof HTMLElement !== "undefined" && document.activeElement instanceof HTMLElement
     ? document.activeElement
     : null;
-  // Mount inside an active modal dialog so useDialogFocus's focusin containment
-  // does not pull focus away and clear the selection before execCommand("copy").
-  const container = active?.closest?.('[role="dialog"], [role="alertdialog"]') ?? document.body;
+  // Keep temporary focus inside the active dialog or dismiss-on-blur flyout.
+  const container = active?.closest?.('[role="dialog"], [role="alertdialog"], [data-copy-scope]') ?? document.body;
   if (!container) return false;
   const textarea = document.createElement("textarea");
   textarea.value = text;
@@ -29,15 +28,17 @@ function copyFallback(text: string): boolean {
   } catch {
     copied = false;
   } finally {
-    textarea.remove();
+    // Restore focus before removal so focusout never points outside the flyout.
     if (active?.isConnected) {
       try { active.focus({ preventScroll: true }); } catch {}
     }
+    textarea.remove();
   }
   return copied;
 }
 
-export async function copyTextToClipboard(text: string): Promise<boolean> {
+export async function copyTextToClipboard(text: string, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return false;
   try {
     if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text);
@@ -46,7 +47,8 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   } catch {
     // WebView2 and older desktop WebViews may not expose the async clipboard API.
   }
-  return copyFallback(text);
+  // A permission prompt can outlive the login that requested the copy.
+  return !signal?.aborted && copyFallback(text);
 }
 
 export function resolveExternalHttpUrl(rawHref: string, baseHref?: string): string | null {

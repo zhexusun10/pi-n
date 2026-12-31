@@ -447,6 +447,113 @@ test("Radius acknowledges repeated host greetings without rolling back layout an
   } finally { await context.close(); }
 });
 
+test("Radius uses Codex device codes for account switching and Settings, including blocked clipboard access", { timeout: 40_000 }, async () => {
+  const provider = { id: "openai-codex", name: "Codex", configured: true, authType: "oauth", methods: [{ id: "oauth", name: "OAuth" }] };
+  const verificationUri = "https://auth.openai.com/codex/device";
+  const event = { type: "device_code", userCode: "ABCD-1234", verificationUri };
+  const responses = [];
+  let login, complete = false, polls = 0;
+  const { context, frame, toggle, errors } = await radiusPhone(async (route, command, body) => {
+    if (command !== "provider_auth") return false;
+    let result;
+    switch (body.operation) {
+      case "catalog": result = { ...catalog, providers: [...catalog.providers, provider] }; break;
+      case "codex_usage": result = { email: complete ? "new@example.org" : "old@example.org", weekly: { remaining: complete ? 95 : 12 } }; break;
+      case "login":
+        login = { id: String(responses.length), provider: provider.id, status: "pending", events: [], error: null, prompt: null };
+        result = login;
+        // The provider host returns before either the chooser or the code is ready.
+        login = { ...login, prompt: { id: "method", type: "select", message: "Choose", options: [
+          { id: "browser", label: "Browser" }, { id: "device_code", label: "Device" },
+        ] } };
+        break;
+      case "respond":
+        responses.push(body.value);
+        result = { ...login, prompt: null };
+        login = { ...result, events: [event] };
+        break;
+      case "poll":
+        polls++;
+        result = complete ? { ...login, status: "complete" } : login;
+        break;
+      case "cancel": result = { ...login, status: "cancelled" }; break;
+      default: return false;
+    }
+    await route.fulfill({ json: { result } });
+    return true;
+  });
+  try {
+    await toggle.click();
+    const ring = frame.getByRole("img", { name: "Remaining Codex quota" });
+    const panel = frame.locator(".provider-usage-card");
+    await ring.evaluate(() => {
+      window.actions = [];
+      window.open = url => { window.actions.push(url); return null; };
+      Object.defineProperty(navigator, "clipboard", { value: {
+        writeText: async code => { window.actions.push(code); },
+      } });
+    });
+    await ring.click();
+    await panel.getByRole("button", { name: "Switch account" }).click();
+    await panel.getByText(event.userCode).waitFor();
+    await until(() => polls >= 3);
+    assert.deepEqual(responses, ["device_code"]);
+    assert.deepEqual(await ring.evaluate(() => window.actions), [event.userCode, verificationUri]);
+    // A cross-origin iframe may need the temporary textarea clipboard fallback.
+    await ring.evaluate(() => {
+      navigator.clipboard.writeText = async () => { throw new Error("blocked"); };
+      document.execCommand = command => {
+        if (command !== "copy") return false;
+        window.actions.push(document.activeElement.value);
+        return true;
+      };
+    });
+    await panel.getByRole("button", { name: "Copy device code" }).click();
+    await panel.getByText(event.userCode).click();
+    assert.ok(await panel.isVisible(), "selecting the code must not close the flyout");
+    assert.equal(await ring.evaluate(() => window.getSelection().toString()), event.userCode);
+    await panel.getByRole("button", { name: "Open the authorization page in your browser" }).click();
+    assert.deepEqual(await ring.evaluate(() => window.actions), [event.userCode, verificationUri, event.userCode, verificationUri]);
+    await ring.press("Escape");
+    await panel.waitFor({ state: "detached" });
+    complete = true;
+    await ring.locator('circle[stroke-dasharray="95 100"]').waitFor();
+    await ring.click();
+    await panel.getByText("new@example.org").waitFor();
+    assert.equal(await panel.getByText(event.userCode).count(), 0);
+
+    // A delayed clipboard denial must not retry a copy or open a tab after cancellation.
+    complete = false;
+    await ring.evaluate(() => {
+      window.actions = [];
+      navigator.clipboard.writeText = () => new Promise((_, reject) => { window.deny = reject; });
+    });
+    await panel.getByRole("button", { name: "Switch account" }).click();
+    await panel.getByText(event.userCode).waitFor();
+    await panel.getByRole("button", { name: "Cancel sign-in" }).click();
+    await ring.evaluate(() => window.deny(new Error("blocked")));
+    assert.deepEqual(await ring.evaluate(() => window.actions), []);
+    await ring.press("Escape");
+
+    await ring.evaluate(() => {
+      navigator.clipboard.writeText = async () => { throw new Error("blocked"); };
+      document.execCommand = () => false;
+    });
+    await frame.getByRole("button", { name: "Settings", exact: true }).click();
+    await frame.locator(".configured-card-header").click();
+    await frame.getByRole("button", { name: "Codex Re-authorize" }).click();
+    await frame.locator(".device-code-value").getByText(event.userCode).waitFor();
+    assert.deepEqual(responses, ["device_code", "device_code", "device_code"]);
+    assert.equal(await frame.locator(".provider-oauth-btn").getAttribute("href"), verificationUri);
+    assert.deepEqual(await ring.evaluate(() => window.actions), []);
+    login = { ...login, status: "cancelled", error: "Authentication cancelled or timed out." };
+    await frame.locator(".login-status-alert.error").waitFor();
+    assert.equal(await frame.locator(".device-code-value").count(), 0);
+    assert.equal(await frame.locator(".provider-oauth-btn").count(), 0);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("Radius phone dismisses the sidebar on an outside tap without activating the workbench", async () => {
   const { page, context, frame, toggle } = await radiusPhone();
   try {

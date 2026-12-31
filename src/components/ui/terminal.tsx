@@ -4,7 +4,7 @@ import { cn } from "@/lib/utils";
 export interface TerminalProps {
   children: React.ReactNode;
   className?: string;
-  headerClassName?: string;
+  headerProps?: React.HTMLAttributes<HTMLDivElement>;
   bodyClassName?: string;
   headerContent?: React.ReactNode;
   topSlot?: React.ReactNode;
@@ -23,7 +23,7 @@ export interface TerminalProps {
 export const Terminal = ({
   children,
   className,
-  headerClassName,
+  headerProps,
   bodyClassName,
   headerContent,
   topSlot,
@@ -51,9 +51,10 @@ export const Terminal = ({
     >
       {topSlot}
       <div
+        {...headerProps}
         className={cn(
           "border-border flex flex-col gap-y-2 border-b-[length:var(--border-width)] p-4",
-          headerClassName,
+          headerProps?.className,
         )}
       >
         <div className="flex flex-row items-center justify-between gap-x-3">
@@ -107,13 +108,13 @@ export const Terminal = ({
               >
                 {isMaximized ? (
                   <svg viewBox="0 0 12 12" aria-hidden="true" data-traffic-glyph="restore">
-                    <path d="M6.4 5.6H9.7L6.4 2.3Z" fill="currentColor" />
-                    <path d="M5.6 6.4H2.3L5.6 9.7Z" fill="currentColor" />
+                    <path d="M5.6 5.6H2.3L5.6 2.3Z" fill="currentColor" />
+                    <path d="M6.4 6.4H9.7L6.4 9.7Z" fill="currentColor" />
                   </svg>
                 ) : (
                   <svg viewBox="0 0 12 12" aria-hidden="true" data-traffic-glyph="expand">
-                    <path d="M3 4V9H8Z" fill="currentColor" />
-                    <path d="M9 8V3H4Z" fill="currentColor" />
+                    <path d="M3 8V3H8Z" fill="currentColor" />
+                    <path d="M9 4V9H4Z" fill="currentColor" />
                   </svg>
                 )}
               </button>

@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Plus, RotateCw, TerminalSquare } from "lucide-react";
+import { reserveRightToolbar } from "../layout/DesktopTitlebar";
+import { isMacosTauriDesktop } from "../../services/desktopPlatform";
 import { Terminal } from "../ui/terminal";
 import { TerminalSessionSidebar } from "./TerminalSessionSidebar";
 import { t } from "../../i18n";
@@ -12,6 +14,18 @@ const OPEN_DURATION_MS = 240;
 const CLOSE_DOCKED_DURATION_MS = 240;
 const CLOSE_MAXIMIZED_DURATION_MS = 200;
 const RESIZE_MODE_DURATION_MS = 240;
+
+// Tauri listens on document for both halves of a macOS double-click.
+// Keep that gesture local to the terminal instead of also zooming the window.
+function keepTerminalDoubleClick(event: React.MouseEvent) {
+  if (event.detail === 2) event.stopPropagation();
+}
+
+const windowDragProps = {
+  "data-tauri-drag-region": "deep", // Tauri excludes buttons and other interactive descendants.
+  onMouseDown: keepTerminalDoubleClick,
+  onMouseUp: keepTerminalDoubleClick,
+};
 
 interface WorkspaceTerminalHostProps {
   dock: WorkspaceTerminalDock;
@@ -284,6 +298,9 @@ const WorkspaceTerminalItem: React.FC<WorkspaceTerminalItemProps> = React.memo(
     const isInteractive = isActiveWorkspace && dock.mode !== "minimized" && !entry.closing;
     const isSplit = dock.tabs.some(tab => tab !== entry && tab.group === entry.group);
     useLayoutEffect(() => {
+      if (isMaximized && isVisible) return reserveRightToolbar(dockRef.current, "terminal");
+    }, [isMaximized, isVisible]);
+    useLayoutEffect(() => {
       const pane = selectedPanelRef.current;
       const viewport = pane?.parentElement;
       if (isInteractive && viewport && viewport.scrollWidth > viewport.clientWidth) {
@@ -345,7 +362,13 @@ const WorkspaceTerminalItem: React.FC<WorkspaceTerminalItemProps> = React.memo(
           rawBody
           data-testid={isActiveWorkspace ? "workspace-terminal-card" : undefined}
           className="workspace-terminal-card"
-          headerClassName="workspace-terminal-header"
+          headerProps={{
+            className: "workspace-terminal-header",
+            ...(isMaximized && isMacosTauriDesktop() && windowDragProps),
+            onDoubleClick: event => {
+              if (!(event.target as Element).closest("button")) handleMaximizeClick();
+            },
+          }}
           bodyClassName="workspace-terminal-body"
           onClose={handleCloseClick}
           onMinimize={handleMinimizeClick}
@@ -355,10 +378,7 @@ const WorkspaceTerminalItem: React.FC<WorkspaceTerminalItemProps> = React.memo(
           minimizeLabel={t("最小化终端")}
           maximizeLabel={dock.mode === "maximized" ? t("还原终端大小") : t("放大终端")}
           headerContent={
-            <div
-              className="workspace-terminal-header-meta"
-              onDoubleClick={event => { if (!(event.target as HTMLElement).closest("button")) handleMaximizeClick(); }}
-            >
+            <div className="workspace-terminal-header-meta">
               <div className="workspace-terminal-title-group" title={entry.workspacePath}>
                 <TerminalSquare size={13} className="workspace-terminal-title-icon" aria-hidden="true" />
                 <span className="workspace-terminal-title-name">{folderName}</span>

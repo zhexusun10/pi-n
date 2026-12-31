@@ -98,7 +98,7 @@ export function ProviderSettings({ onCatalogChange, onBusyChange, oauthRef }: {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [catalogBusy, setCatalogBusy] = useState(() => !providerAuth.getCachedCatalog());
   const [error, setError] = useState("");
-  const auth = useProviderLogin(setError, settingsPresent);
+  const auth = useProviderLogin(setError, { enabled: settingsPresent });
   const { login, selectedMethod, pending } = auth;
   const busy = catalogBusy || auth.busy;
   const [actionSuccess, setActionSuccess] = useState("");

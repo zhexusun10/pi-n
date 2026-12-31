@@ -278,19 +278,34 @@ test("Settings sidebar follows scrolling without rewriting form controls", async
   } finally { await context.close(); }
 });
 
-test("Settings sidebar keeps the selected section until manual scrolling resumes", async () => {
-  const { context, page } = await app(async () => false);
+for (const motion of ["reduce", "no-preference"]) test(
+  `Settings sidebar keeps Updates in view while Integrations loads (motion: ${motion})`, async () => {
+  const integrations = Promise.withResolvers();
+  const { context, page } = await app(async (route, command, body) => {
+    if (command !== "provider_auth" || body.operation !== "a2a_settings") return false;
+    await integrations.promise;
+    await route.fulfill({ json: { result: { ...a2aView, enabled: true } } });
+    return true;
+  }, undefined, undefined, false, motion, {}, { mockClock: false });
   try {
     await openSettings(page);
     const active = page.locator('.settings-nav [aria-current="location"]');
     await page.locator('.settings-nav').getByRole('button', { name: 'Updates' }).click();
     const pane = page.locator('.settings-sections');
-    await pane.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))));
+    const updateTop = () => pane.evaluate(el => el.querySelector('#update-settings-title').getBoundingClientRect().top
+      - el.getBoundingClientRect().top);
+    // Updates and Storage fit together at the bottom in this viewport.
+    await until(() => pane.evaluate(el => el.scrollHeight - el.clientHeight === el.scrollTop));
+    const before = await updateTop();
+    assert.ok(before >= 0 && before < await pane.evaluate(el => el.clientHeight));
+    integrations.resolve();
+    await until(() => page.locator('.a2a-settings .settings-reveal').evaluate(el => getComputedStyle(el).opacity === "1"));
+    await until(async () => Math.abs(await updateTop() - before) <= 1);
     assert.equal(await active.innerText(), 'Updates');
     await pane.hover();
     await page.mouse.wheel(0, -10000);
     await until(async () => await active.innerText() === 'Provider');
-  } finally { await context.close(); }
+  } finally { integrations.resolve(); await context.close(); }
 });
 
 test("Storage measures usage on demand and refreshes without changing settings", async () => {

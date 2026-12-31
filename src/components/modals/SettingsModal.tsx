@@ -119,15 +119,46 @@ function SettingsNav({ sectionsRef, saving, focusUpdate }: {
   const navRef = useRef<HTMLElement>(null);
   const indicatorRef = useRef<HTMLSpanElement>(null);
   const activeButtonRef = useRef<HTMLButtonElement>(null);
-  const selectionPinned = useRef(false);
+  const pinnedSection = useRef<ResizeObserver | null>(null);
   const initialSection = focusUpdate ? "update-settings-title" : "provider-settings-title";
   const [activeSection, setActiveSection] = useState<SettingsSectionId>(initialSection);
 
+  const releaseSelection = useCallback(() => {
+    pinnedSection.current?.disconnect();
+    pinnedSection.current = null;
+  }, []);
+
+  const pinSection = useCallback((sectionId: SettingsSectionId, behavior: ScrollBehavior) => {
+    const scroller = sectionsRef.current;
+    const target = scroller?.querySelector<HTMLElement>(`:scope > section[aria-labelledby="${sectionId}"]`);
+    if (!scroller || !target) return;
+    releaseSelection();
+
+    // Earlier sections (notably Integrations) can expand as they enter view.
+    // Only retarget when the destination changes, so the observer's initial
+    // notification doesn't interrupt a smooth scroll.
+    const destination = () => Math.min(scroller.scrollHeight - scroller.clientHeight,
+      target.offsetTop - parseFloat(getComputedStyle(scroller).paddingTop));
+    let top = destination();
+    const observer = new ResizeObserver(() => {
+      const next = destination();
+      if (next === top) return;
+      top = next;
+      scroller.scrollTo({ top, behavior: "instant" });
+    });
+    observer.observe(scroller);
+    for (const section of scroller.children) observer.observe(section);
+    pinnedSection.current = observer;
+    setActiveSection(sectionId);
+    scroller.scrollTo({ top, behavior });
+  }, [sectionsRef, releaseSelection]);
+
   useEffect(() => {
     if (!isPresent) return;
-    selectionPinned.current = false;
-    setActiveSection(initialSection);
-  }, [isPresent, initialSection]);
+    if (initialSection === "update-settings-title") pinSection(initialSection, "instant");
+    else setActiveSection(initialSection);
+    return releaseSelection;
+  }, [isPresent, initialSection, pinSection, releaseSelection]);
 
   useEffect(() => {
     const scroller = sectionsRef.current;
@@ -135,7 +166,7 @@ function SettingsNav({ sectionsRef, saving, focusUpdate }: {
     let rafId = 0;
     const syncActiveSection = () => {
       rafId = 0;
-      if (selectionPinned.current) return;
+      if (pinnedSection.current) return;
       const sections = scroller.querySelectorAll<HTMLElement>(":scope > section[aria-labelledby]");
       if (!sections.length) return;
       let current = sections[0];
@@ -152,9 +183,8 @@ function SettingsNav({ sectionsRef, saving, focusUpdate }: {
       setActiveSection(current.getAttribute("aria-labelledby") as SettingsSectionId);
     };
     const onScroll = () => {
-      if (!selectionPinned.current && !rafId) rafId = requestAnimationFrame(syncActiveSection);
+      if (!pinnedSection.current && !rafId) rafId = requestAnimationFrame(syncActiveSection);
     };
-    const releaseSelection = () => { selectionPinned.current = false; };
     const interactions = ["wheel", "pointerdown", "touchstart", "keydown"] as const;
     scroller.addEventListener("scroll", onScroll, { passive: true });
     for (const event of interactions) scroller.addEventListener(event, releaseSelection, { passive: true });
@@ -163,7 +193,7 @@ function SettingsNav({ sectionsRef, saving, focusUpdate }: {
       for (const event of interactions) scroller.removeEventListener(event, releaseSelection);
       if (rafId) cancelAnimationFrame(rafId);
     };
-  }, [sectionsRef]);
+  }, [sectionsRef, releaseSelection]);
 
   const positionIndicator = useCallback((immediate: boolean) => {
     const pill = indicatorRef.current;
@@ -189,19 +219,7 @@ function SettingsNav({ sectionsRef, saving, focusUpdate }: {
   }, [positionIndicator]);
 
   const jumpToSection = (sectionId: SettingsSectionId, button: HTMLButtonElement) => {
-    const scroller = sectionsRef.current;
-    if (!scroller) return;
-    const target = scroller.querySelector<HTMLElement>(`:scope > section[aria-labelledby="${sectionId}"]`);
-    if (!target) return;
-    const scrollerRect = scroller.getBoundingClientRect();
-    const targetRect = target.getBoundingClientRect();
-    const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
-    const nextTop = Math.min(maxScroll, Math.max(0, scroller.scrollTop + (targetRect.top - scrollerRect.top) - 18));
-    // Short sections can share the bottom scroll position. Keep the explicit
-    // choice until the user takes over the content pane.
-    selectionPinned.current = true;
-    setActiveSection(sectionId);
-    scroller.scrollTo({ top: nextTop, behavior: reduceMotion ? "instant" : "smooth" });
+    pinSection(sectionId, reduceMotion ? "instant" : "smooth");
     const nav = navRef.current;
     if (nav && (nav.scrollWidth > nav.clientWidth || nav.scrollHeight > nav.clientHeight)) {
       button.scrollIntoView({ block: "nearest", inline: "nearest" });
@@ -1504,7 +1522,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
                 ? () => oauthRef.current?.("radius") : undefined,
             }} />
 
-            <UpdateSettings disabled={saving} focusUpdate={focusUpdate} />
+            <UpdateSettings disabled={saving} />
 
             <StorageSettings key={dataPath} dataPath={dataPath} scrollRoot={sectionsRef} />
             </div>

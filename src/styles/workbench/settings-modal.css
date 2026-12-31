@@ -441,6 +441,8 @@
 }
 
 .settings-modal-content .settings-sections {
+  /* Keep section offsetTop relative to the pane, independent of dialog scale. */
+  position: relative;
   padding: 18px 28px 32px;
   overflow-y: auto;
   overflow-x: hidden;

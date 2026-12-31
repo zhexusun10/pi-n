@@ -136,24 +136,12 @@ function DownloadProgress({ progress, cancelling }: { progress: UpdaterProgress;
 export interface UpdateSettingsProps {
   disabled?: boolean;
   controller?: AppUpdaterController;
-  focusUpdate?: boolean;
 }
 
 export const UpdateSettings: React.FC<UpdateSettingsProps> = ({
   disabled = false,
   controller,
-  focusUpdate = false,
 }) => {
-  const updateSectionRef = React.useRef<HTMLElement>(null);
-
-  React.useEffect(() => {
-    if (!focusUpdate) return;
-    const frame = requestAnimationFrame(() => {
-      updateSectionRef.current?.scrollIntoView({ block: "start", behavior: "auto" });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [focusUpdate]);
-
   const { snapshot, checkForUpdates, installAndRestart, cancelDownload, restartApp } = useAppUpdater({ controller });
   const { status, availableUpdate: update, error, progress } = snapshot;
   const checking = status === "checking";
@@ -166,7 +154,7 @@ export const UpdateSettings: React.FC<UpdateSettingsProps> = ({
   const upToDate = snapshot.lastCheckedAt !== null && !update && !error;
 
   return (
-    <section ref={updateSectionRef} className="settings-card update-settings" aria-labelledby="update-settings-title">
+    <section className="settings-card update-settings" aria-labelledby="update-settings-title">
       <div className="settings-card-title">
         <ArrowUpCircle size={16} aria-hidden="true" />
         <h4 id="update-settings-title">{t("应用更新")}</h4>

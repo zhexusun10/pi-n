@@ -52,7 +52,7 @@
   flex-wrap: wrap;
   gap: 4px 20px;
   margin-top: 6px;
-  font-size: var(--conversation-font-size);
+  font-size: var(--composer-font-size);
 }
 .prompt-command-options button {
   max-width: 100%;

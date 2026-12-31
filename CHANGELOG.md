@@ -7,8 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.4] - 2026-12-31
+
 ### Changed
 
+- Refreshed the macOS, Windows and Radius screenshots in both README languages and themes.
+- Matched reply line height to sent messages at 22px and reduced spacing between paragraphs and list items in replies.
+- Increased sidebar headings by 1px, made workspace and conversation card text slightly heavier, and improved contrast for tool summaries and other muted text and icons in both themes.
 - Codex sign-in and account switching over Radius now use a device code instead of redirecting to localhost on the remote device.
 - Selected workspaces and conversations now share the same sidebar highlight in light mode, distinct from the hover shade.
 
@@ -3242,7 +3247,8 @@ Baseline release. The changelog is restarted from the current codebase at v1.1.0
   - **Configurable**: Can be toggled on/off in Settings (`postTaskReview`, enabled by default).
   - **Loop engineering**: When combined with Auto Approve, creates a robust, closed-loop engineering cycle that autonomously plans, executes, verifies, and iterates until the Planner concludes.
 
-[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v3.0.3...HEAD
+[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v3.0.4...HEAD
+[3.0.4]: https://github.com/zhexusun10/pi-n/compare/v3.0.3...v3.0.4
 [3.0.3]: https://github.com/zhexusun10/pi-n/compare/v3.0.2...v3.0.3
 [3.0.2]: https://github.com/zhexusun10/pi-n/compare/v3.0.1...v3.0.2
 [3.0.1]: https://github.com/zhexusun10/pi-n/compare/v3.0.0...v3.0.1

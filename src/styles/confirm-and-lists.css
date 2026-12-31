@@ -459,7 +459,7 @@
   width: min(var(--sidebar-content-width, 230px), 100%);
   margin: var(--run-group-margin) 0 var(--sidebar-heading-card-gap);
   padding-inline: var(--sidebar-heading-inset) var(--sidebar-action-inset);
-  font-size: 11px;
+  font-size: 12px;
   line-height: 16px;
   font-weight: inherit;
   color: var(--text-tertiary);

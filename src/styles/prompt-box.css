@@ -2,7 +2,7 @@
 .prompt-box-container {
   --prompt-divider-gap: 8px;
   --prompt-editor-inset: 4px;
-  --prompt-line-height: var(--conversation-line-height);
+  --prompt-line-height: 22px;
   width: 100%;
   background: var(--bg-canvas);
   border: var(--border-width) solid var(--border-default);
@@ -32,7 +32,7 @@
 .prompt-box-container.compact {
   --prompt-divider-gap: 6px;
   --prompt-editor-inset: 2px;
-  --prompt-line-height: calc(1.45 * var(--conversation-font-size));
+  --prompt-line-height: calc(1.45 * var(--composer-font-size));
   max-width: 100%;
   border-radius: var(--radius-surface);
   padding: 5px 10px;
@@ -412,7 +412,7 @@
   background: transparent;
   color: var(--text-primary);
   font-family: inherit;
-  font-size: var(--conversation-font-size);
+  font-size: var(--composer-font-size);
   font-weight: var(--font-weight-medium);
   line-height: var(--prompt-line-height);
   resize: none;
@@ -967,7 +967,7 @@
 
   @media (pointer: coarse) {
     .prompt-box-container .prompt-box-textarea {
-      font-size: max(16px, var(--conversation-font-size));
+      font-size: max(16px, var(--composer-font-size));
     }
   }
 }

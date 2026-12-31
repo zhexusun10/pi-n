@@ -193,7 +193,7 @@ test("conversation multi-select exports Markdown or traces and confirms a batch 
     await card("a").click();
     await page.getByText("Selected: 1", { exact: true }).waitFor();
     assert.equal(await card("a").getAttribute("aria-pressed"), "true");
-    await expect(card("a").locator(".run-title-text")).toHaveCSS("font-weight", "400");
+    await expect(card("a").locator(".run-title-text")).toHaveCSS("font-weight", "450");
     assert.equal(await page.locator(".runs-list").evaluate(el => el.getBoundingClientRect().top), listTop);
     await button("Select all").click();
     assert.equal(await card("b").getAttribute("aria-pressed"), "true");
@@ -1683,7 +1683,7 @@ test("sidebar cards have 11px corners and sent bubbles match the conversation in
     await expect(page.locator(".sidebar-bottom-btn")).toHaveCSS("font-weight", "500");
     for (const heading of [".projects-label", ".runs-label"]) {
       const title = page.locator(`${heading} .sidebar-section-title`);
-      await expect(title).toHaveCSS("font-size", "13px");
+      await expect(title).toHaveCSS("font-size", "14px");
       await expect(title).toHaveCSS("font-weight", "500");
     }
     const headingGaps = await page.locator(".sidebar").evaluate(sidebar => {
@@ -1706,9 +1706,9 @@ test("sidebar cards have 11px corners and sent bubbles match the conversation in
     const add = await page.locator(".projects-label .sidebar-add-btn").boundingBox();
     const workspace = await page.locator(".project-workspace-item").first().boundingBox();
     assert.ok(add.y + add.height <= workspace.y, "Add does not overlap the first workspace");
-    await expect(page.locator(".project-workspace-item.active .proj-name-row strong")).toHaveCSS("font-weight", "400");
-    await expect(conversation.locator(".run-title-text")).toHaveCSS("font-weight", "400");
-    await expect(other.locator(".run-title-text")).toHaveCSS("font-weight", "400");
+    await expect(page.locator(".project-workspace-item.active .proj-name-row strong")).toHaveCSS("font-weight", "450");
+    await expect(conversation.locator(".run-title-text")).toHaveCSS("font-weight", "450");
+    await expect(other.locator(".run-title-text")).toHaveCSS("font-weight", "450");
     await expect(conversation.locator(".run-title-text")).toHaveCSS("color", "rgb(44, 44, 44)");
     await expect(other.locator(".run-title-text")).toHaveCSS("color", "rgb(44, 44, 44)");
     for (const [card, background] of [
@@ -3423,7 +3423,8 @@ test("pinning the top running conversation keeps its title steady and remembers 
     };
     const regularPulse = await runningDot.evaluate(pulseStyle);
     await expect(page.locator(".run-group-toggle").first()).toHaveCSS("font-weight", "500");
-    await expect(page.locator(".run-group-toggle").first()).toHaveCSS("color", "rgb(154, 154, 154)");
+    await expect(page.locator(".run-group-toggle").first()).toHaveCSS("font-size", "12px");
+    await expect(page.locator(".run-group-toggle").first()).toHaveCSS("color", "rgb(128, 128, 128)");
     assert.match(regularPulse.animation, /\bpulse-glow\b/);
     assert.deepEqual(regularPulse.scales, ["scale(1)", "scale(1.17)", "scale(1)"]);
     const alignment = await page.evaluate(() => {

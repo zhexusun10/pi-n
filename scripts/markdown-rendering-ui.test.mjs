@@ -936,7 +936,11 @@ test("agent prose shares the full conversation column with code and screenshots 
           widths: [...root.querySelectorAll(".markdown-blocks-host > :is(h2,h3,h5,h6,p:not(:has(img)),ul,ol,blockquote)")].map(el => el.offsetWidth),
           image: root.querySelector("img").parentElement.offsetWidth,
           block: [root.querySelector(".code-block-wrapper").offsetWidth, style("pre code").fontSize],
-          body: [style("p").fontSize, style("p").fontWeight, style("p").lineHeight, style("p").marginBottom, style("li").marginBottom],
+          body: [style("p").fontSize, style("p").fontWeight, style("p").lineHeight, style("p").marginBottom],
+          listRowSpacing: [...root.querySelectorAll("ul, ol")].map(list => {
+            const [first, second] = list.children;
+            return second.getBoundingClientRect().top - first.getBoundingClientRect().top;
+          }),
           headings: [style("h2").marginTop, style("h3").marginTop, style("h3").marginBottom, style("h5").fontSize, style("h6").fontWeight],
           label: root.querySelector("p strong").textContent,
           inline: [style("p code").fontSize, style("p code").fontWeight, style("p code").backgroundColor, code.parentElement.textContent, range.toString()],
@@ -946,7 +950,8 @@ test("agent prose shares the full conversation column with code and screenshots 
       assert.deepEqual(metrics.widths, Array(9).fill(800));
       assert.equal(metrics.image, 800);
       assert.deepEqual(metrics.block, [800, "13px"]);
-      assert.deepEqual(metrics.body, ["14px", "500", "24px", "12px", "8px"]);
+      assert.deepEqual(metrics.body, ["14px", "500", "22px", "10px"]);
+      assert.deepEqual(metrics.listRowSpacing, [24, 24]);
       assert.deepEqual(metrics.headings, ["0px", "20px", "8px", "14px", "600"]);
       assert.equal(metrics.label, "结论：");
       assert.deepEqual(metrics.inline, ["13px", "400", "rgb(242, 242, 242)", `查看 ${path}。`, path]);

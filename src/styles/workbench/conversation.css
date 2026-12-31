@@ -616,10 +616,12 @@ body:has([aria-modal="true"]) .chat-bubble-tools {
 
 /* All reply blocks use the same centered column as sent messages. */
 :is(.chat-bubble-assistant, .chat-message-assistant, .transcript-message-bubble) .markdown-content {
-  --markdown-block-gap: 12px;
+  --markdown-block-gap: 10px;
+  --markdown-list-item-gap: 2px;
   --markdown-heading-gap: 20px;
   --markdown-inline-code-size: var(--conversation-detail-size);
   font-size: var(--conversation-font-size);
+  line-height: var(--conversation-line-height);
   color: var(--text-primary);
 }
 

@@ -474,7 +474,7 @@
 }
 
 .markdown-content li {
-  margin-bottom: 8px;
+  margin-bottom: var(--markdown-list-item-gap, 8px);
 }
 
 .markdown-content li:last-child {

@@ -37,13 +37,14 @@
   --font-weight-medium: 500;
   --font-weight-semibold: 600;
   --conversation-font-size: 14px;
+  --composer-font-size: 14px;
   --conversation-line-height: 22px;
   --conversation-detail-size: 13px;
   /* 所有重点色共用同一套中性文字与图标色。 */
   --neutral-ink-rgb: 24 24 24;
   --text-primary: rgb(var(--neutral-ink-rgb));
   --text-secondary: #727272;
-  --text-tertiary: #9A9A9A;
+  --text-tertiary: #808080;
   --text-muted: var(--text-tertiary);
   --text-on-code: #E7E7E7;
   --text-inverse: #FFFFFF;
@@ -240,7 +241,7 @@
   --border-hover: #515157;
   --neutral-ink-rgb: 226 226 230;
   --text-secondary: #B6B6BE;
-  --text-tertiary: #9C9CA5;
+  --text-tertiary: #A8A8B0;
   --text-inverse: var(--bg-canvas);
   --text-on-code: #DADCE3;
   --inline-code-bg: #36363B;

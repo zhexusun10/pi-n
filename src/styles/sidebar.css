@@ -415,13 +415,13 @@
 .sidebar-section-title {
   overflow: hidden;
   text-overflow: ellipsis;
-  font-size: 13px;
+  font-size: 14px;
   line-height: 16px;
   padding-inline-end: 4px;
 }
 
 @container sidebar (max-width: 222px) {
-  .sidebar-section-title { font-size: 12px; letter-spacing: 0; }
+  .sidebar-section-title { font-size: 13px; letter-spacing: 0; }
 }
 
 .section-actions {
@@ -590,7 +590,7 @@
   user-select: none;
   --sidebar-title-color: var(--sidebar-text-inactive);
   font-size: 14px;
-  font-weight: var(--font-weight-regular);
+  font-weight: 450;
   /* Align card text with the headings, accounting for the drag border. */
   padding: 4px calc(var(--sidebar-heading-inset) - var(--border-width));
   height: var(--sidebar-card-height);

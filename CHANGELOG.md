@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Selected workspaces and conversations now share the same sidebar highlight in light mode, distinct from the hover shade.
+
 ## [3.0.3] - 2026-12-31
 
 ### Added

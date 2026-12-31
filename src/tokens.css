@@ -16,7 +16,6 @@
   --sidebar-text-primary: #242424;
   --sidebar-hover-bg: #F6F6F6;
   --sidebar-active-bg: #F2F2F2;
-  --sidebar-workspace-active-bg: var(--sidebar-hover-bg);
   --code-chip-rgb: var(--neutral-ink-rgb);
   --inline-code-bg: #F2F2F2;
   --code-block-bg: #0B0F17;
@@ -252,7 +251,6 @@
   --sidebar-text-active: #ECECEF;
   --sidebar-hover-bg: #29292D;
   --sidebar-active-bg: #323236;
-  --sidebar-workspace-active-bg: var(--sidebar-active-bg);
   --pi-ink: var(--text-primary);
   --pin-neutral: var(--text-secondary);
   --bg-overlay: rgb(6 7 10 / 60%);

@@ -1712,7 +1712,7 @@ test("sidebar cards have 11px corners and sent bubbles match the conversation in
     await expect(conversation.locator(".run-title-text")).toHaveCSS("color", "rgb(44, 44, 44)");
     await expect(other.locator(".run-title-text")).toHaveCSS("color", "rgb(44, 44, 44)");
     for (const [card, background] of [
-      [page.locator(".sidebar .project-workspace-item.active"), "rgb(246, 246, 246)"],
+      [page.locator(".sidebar .project-workspace-item.active"), "rgb(242, 242, 242)"],
       [conversation, "rgb(242, 242, 242)"],
       [other, "rgb(246, 246, 246)"],
     ]) {

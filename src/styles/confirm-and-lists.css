@@ -578,11 +578,7 @@
   outline-offset: -2px;
 }
 
-.project-workspace-item.active {
-  --sidebar-title-color: var(--sidebar-text-active);
-  background: var(--sidebar-workspace-active-bg);
-}
-
+.project-workspace-item.active,
 .run-item.chosen,
 .run-item[aria-pressed="true"] {
   --sidebar-title-color: var(--sidebar-text-active);

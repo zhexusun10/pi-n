@@ -2,7 +2,6 @@
 :root {
   --ink: #0b0b0c;
   --bg: #fcfcfc;
-  --side: white;
   --online: #427450;
   --bar: #fcfcfc, #fff;
   --control: linear-gradient(163deg, #f3f3f4, #ffffff 65%);
@@ -11,7 +10,6 @@
 :root.dark {
   --ink: #fcfcfe;
   --bg: #232326;
-  --side: #1c1c1e;
   --online: #86c59b;
   --bar: #202023, #171719;
   --control: linear-gradient(160deg, #404044, #2a2a2e);
@@ -209,18 +207,7 @@ body {
   margin-left: 8px;
 }
 
-.app { position: relative; height: 748px; }
-.list .top, .list .status {
-  background: linear-gradient(to right, var(--side) 266px, var(--bg) 266px);
-}
-
-.list .app:after {
-  content: '';
-  position: absolute;
-  inset: 0 0 0 266px;
-  box-shadow: inset 9px 0 14px -14px #0004;
-  background: #1519250c;
-}
+.app { height: 748px; }
 
 .bottom {
   height: 98px;

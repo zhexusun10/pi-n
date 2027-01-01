@@ -114,7 +114,7 @@ export function useConversationViewport(options: ConversationViewportOptions) {
 
   return {
     loadingExecutionIds: reveal.loadingExecutionIds, prepareSubmissionFollow: reader.prepareSubmissionFollow,
-    conversationPaneRef, captureInstantPaneAnchor, wasLivePlanning: live.current.active,
+    reader, conversationPaneRef, captureInstantPaneAnchor, wasLivePlanning: live.current.active,
     toggleCardsCollapsed: cards.toggleCardsCollapsed,
     conversation: {
       ...reveal.conversation, chatScrollRef: reader.scrollRef, handleChatScroll: reader.onScroll,

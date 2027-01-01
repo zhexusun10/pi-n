@@ -736,7 +736,7 @@ test("clicking a tool card leaves keyboard focus in the composer", { timeout: 30
     const header = card.locator(".tool-call-header");
     const input = page.locator(".pane-bottom-chat textarea");
     await card.waitFor();
-    assert.equal(await card.evaluate(element => getComputedStyle(element).borderRadius), "11px");
+    assert.equal(await card.evaluate(element => getComputedStyle(element).borderRadius), "8px");
     await input.fill("Unsaved draft");
     const before = await header.getAttribute("aria-expanded");
     await header.click();

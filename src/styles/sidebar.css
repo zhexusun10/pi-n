@@ -28,7 +28,6 @@
   font-weight: var(--font-weight-medium);
   --sidebar-max-width: min(100vw, var(--sidebar-default-width) * 1.2);
   --sidebar-width: min(var(--sidebar-max-width), var(--sidebar-preferred-width, var(--sidebar-default-width)));
-  --sidebar-card-radius: var(--radius-compact);
   --sidebar-heading-inset: 8px;
   --sidebar-padding-left: calc(var(--sidebar-label-inset) - var(--sidebar-heading-inset));
   /* The 17px Add icon extends 2.5px beyond the centered 12px status slot. */
@@ -600,7 +599,7 @@
   text-align: left;
   display: flex;
   align-items: center;
-  border-radius: var(--sidebar-card-radius);
+  border-radius: var(--radius-compact);
   border: var(--border-width) solid transparent;
   background: transparent;
   cursor: pointer;

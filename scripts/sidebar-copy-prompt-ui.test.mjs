@@ -1641,7 +1641,7 @@ test("dragging across the sidebar does not select its text", { timeout: 30_000 }
   } finally { await context.close(); }
 });
 
-test("sidebar cards have 11px corners and sent bubbles match the conversation input", { timeout: 30_000 }, async () => {
+test("sidebar cards match the workbench corners and sent bubbles match the conversation input", { timeout: 30_000 }, async () => {
   const { context, page } = await openApp(async () => false);
   try {
     const conversation = page.locator('.run-item[data-run-id="a"]');
@@ -1658,7 +1658,8 @@ test("sidebar cards have 11px corners and sent bubbles match the conversation in
     }
     assert.equal(await bubble.evaluate(el => el.offsetHeight), 46, "single-line messages retain the sidebar logo alignment");
     const main = page.locator(".app-shell > .main");
-    await expect(main).toHaveCSS("border-radius", "8px 0px 0px 8px");
+    const corner = await main.evaluate(el => getComputedStyle(el).borderTopLeftRadius);
+    await expect(main).toHaveCSS("border-radius", `${corner} 0px 0px ${corner}`);
     await expect(main).not.toHaveCSS("box-shadow", "none");
     const footerSpacing = await page.locator(".sidebar").evaluate(element => {
       const bounds = element.getBoundingClientRect();
@@ -1716,7 +1717,7 @@ test("sidebar cards have 11px corners and sent bubbles match the conversation in
       [conversation, "rgb(242, 242, 242)"],
       [other, "rgb(246, 246, 246)"],
     ]) {
-      assert.equal(await radius(card), "11px");
+      assert.equal(await radius(card), corner);
       const colors = await card.evaluate(async element => {
         await Promise.allSettled(element.getAnimations().map(animation => animation.finished));
         const style = getComputedStyle(element);

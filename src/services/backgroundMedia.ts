@@ -1,13 +1,13 @@
 import {
   currentCustomLandingBackground, setCustomLandingBackground, setLandingBackground,
-  type CustomBackgroundOptions, type CustomLandingBackground, type LandingBackground,
+  type CustomLandingBackground, type LandingBackground,
 } from "./displayPreferences";
 
-export type BackgroundDraft = CustomLandingBackground | (CustomBackgroundOptions & {
+export type BackgroundDraft = CustomLandingBackground | {
   kind: "video" | "image";
   name: string;
   blob: Blob;
-});
+};
 
 // Only the opaque key goes into preferences. Wait for transaction completion:
 // on quota errors a successful put request can still be rolled back.

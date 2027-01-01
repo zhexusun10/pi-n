@@ -268,8 +268,8 @@ h3 {
 }
 
 .app-shell {
-  /* Match the normal Windows 11 window corner (DWMWCP_ROUND). */
-  --window-radius: 8px;
+  /* Only the workbench seam becomes square when the sidebar folds. */
+  --window-radius: var(--radius-compact);
   /* Default top inset for the first message. */
   --shell-content-top: 24px;
   flex: 1;
@@ -491,7 +491,6 @@ h3 {
 }
 
 .app-shell.is-tauri-macos {
-  --window-radius: 11px;
   font-family: -apple-system, "PingFang SC", sans-serif;
 }
 

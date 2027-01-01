@@ -1,0 +1,66 @@
+.conversation-find {
+  position: absolute;
+  z-index: 14;
+  top: 10px;
+  right: 14px;
+  width: min(340px, calc(100% - 28px));
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 5px 6px 5px 12px;
+  border: var(--border-width) solid var(--border-default);
+  border-radius: var(--radius-compact);
+  background: var(--bg-canvas);
+  box-shadow: var(--shadow-modal);
+  color: var(--text-secondary);
+}
+
+.conversation-find input {
+  flex: 1;
+  min-width: 0;
+  padding: 0 5px;
+  font-size: 13px;
+  color: var(--text-primary);
+  background: transparent;
+  border: 0;
+  outline: none;
+}
+
+.conversation-find output {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+  margin-right: 4px;
+}
+
+.conversation-find button {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  color: inherit;
+  background: transparent;
+}
+
+.conversation-find button:enabled:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+
+.conversation-find button:disabled {
+  opacity: 0.4;
+}
+
+::highlight(conversation-find) {
+  background-color: #ffe166;
+  color: #252114;
+}
+
+::highlight(conversation-find-current) {
+  background-color: #ff963e;
+  color: #211608;
+}

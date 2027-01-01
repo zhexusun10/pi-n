@@ -12,6 +12,7 @@ import { CARD_GAP, CARD_HEIGHT } from "./sidebarCardMetrics";
 import { ProviderUsageRings } from "./ProviderUsageRings";
 import type { RunIndicator } from "../../services/runIndicators";
 import { groupSidebarRuns } from "../../features/conversation/sidebarGroups";
+import { useConversationShortcut } from "../../hooks/useConversationShortcut";
 import { useSidebarCardDrag } from "../../hooks/useSidebarCardDrag";
 import { normalizeWorkspacePath, workspaceKey } from "../../services/workspaceConversations";
 import { copyTextToClipboard } from "../../services/externalLink";
@@ -878,13 +879,14 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
     if (initialCollapse() === "auto") setCollapse("auto");
   };
 
-  const handleNewConversationClick = () => {
+  const startConversation = () => {
     closeDrawer();
     setRunContextMenu(null);
     setArchivedRunsWorkspace(null);
     setSelection(null);
     onNewConversation();
   };
+  useConversationShortcut("n", startConversation);
 
   React.useLayoutEffect(() => {
     const nextKeys = visibleProjectKeys;
@@ -1366,7 +1368,8 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             type="button"
             className="sidebar-add-btn icon-tiny-btn"
             aria-label={t("新建对话")}
-            onClick={handleNewConversationClick}
+            aria-keyshortcuts="Meta+N Control+N"
+            onClick={startConversation}
           >
             <Plus size={17} />
           </button>

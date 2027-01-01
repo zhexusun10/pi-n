@@ -8,6 +8,7 @@ const CODEX_USAGE_KEY = "pi_n_codex_usage_v1";
 const CLAUDE_USAGE_KEY = "pi_n_claude_usage_v1";
 const COMPOSER_BUTTONS_KEY = "pi_n_composer_buttons_v1";
 const STREAMING_BEHAVIOR_KEY = "pi_n_streaming_behavior_v1";
+const HOME_TEXT_HIDDEN_KEY = "pi_n_home_text_hidden_v1";
 export const LANDING_BACKGROUND_KEY = "pi_n_landing_background_v1";
 export const CUSTOM_LANDING_BACKGROUND_KEY = "pi_n_custom_landing_background_v1";
 export const ACCENT_COLOR_KEY = "pi_n_accent_color_v1";
@@ -28,8 +29,7 @@ export function backgroundWebUrl(value: string): string | null {
   }
 }
 
-export type CustomBackgroundOptions = { hideHomeText?: boolean };
-export type CustomLandingBackground = CustomBackgroundOptions & (
+export type CustomLandingBackground =
   | { kind: "web"; name: string; url: string }
   | { kind: "image" | "video"; name: string; mediaId: string }
   | {
@@ -42,8 +42,7 @@ export type CustomLandingBackground = CustomBackgroundOptions & (
       name: string;
       language: CustomCodeLanguage;
       code: string;
-    }
-);
+    };
 export type AccentColor = "black" | "blue" | "custom";
 
 type ReadableStorage = Pick<Storage, "getItem">;
@@ -378,9 +377,7 @@ export function readCustomLandingBackground(storage?: ReadableStorage): CustomLa
     const raw = readableStorage(storage)?.getItem(CUSTOM_LANDING_BACKGROUND_KEY);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
-    if (!isValidCustomLandingBackground(parsed)) return null;
-    if (typeof parsed.hideHomeText !== "boolean") delete parsed.hideHomeText;
-    return parsed;
+    return isValidCustomLandingBackground(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -457,8 +454,28 @@ export function useLandingBackground(): LandingBackground {
   return useSyncExternalStore(subscribeToBackground, currentLandingBackground, currentLandingBackground);
 }
 
-function homeTextHidden(): boolean {
-  return landingBackground === "custom" && customLandingBackground?.hideHomeText === true;
+export function readHomeTextHidden(storage?: ReadableStorage): boolean {
+  try {
+    return readableStorage(storage)?.getItem(HOME_TEXT_HIDDEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+let hideHomeText = readHomeTextHidden();
+
+export function homeTextHidden(): boolean {
+  return hideHomeText;
+}
+
+export function setHomeTextHidden(hidden: boolean, storage?: WritableStorage): void {
+  hideHomeText = hidden;
+  try {
+    writableStorage(storage)?.setItem(HOME_TEXT_HIDDEN_KEY, hidden ? "1" : "0");
+  } catch {
+    // Storage may be blocked; keep the choice for this session.
+  }
+  for (const listener of backgroundListeners) listener();
 }
 
 export function useHomeTextHidden(): boolean {

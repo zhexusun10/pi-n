@@ -310,7 +310,7 @@ test("reasoning notices, thinking, tools, compaction billing and errors share th
       assert.equal(await billing.count(), expanding ? 1 : 0);
       if (expanding) {
         const cards = page.locator(".thinking-card, .transcript-error-card");
-        assert.deepEqual(await cards.evaluateAll(elements => elements.map(el => getComputedStyle(el).borderRadius)), ["11px", "11px"]);
+        assert.deepEqual(await cards.evaluateAll(elements => elements.map(el => getComputedStyle(el).borderRadius)), ["8px", "8px"]);
       }
     }
   } finally {

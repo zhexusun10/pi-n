@@ -102,7 +102,7 @@ If Pi^n also has its own `models.json`, local Pi definitions win for the same pr
 
 ## Customize the home screen
 
-In **Settings → Desktop → Home background**, choose **Tri-color grid** (default), **Pixel field** (a fading pattern with the three logo colors), or drop a file on **+**. Clicking **+** opens the same file picker for every format. Drop another file on the preview to replace it, then **Save**. Cancel keeps your previous background. When **Custom** is selected, turn on **Hide Home text** to hide the headline and subtitle. The composer stays in place. Switching to a built-in background shows the text again.
+In **Settings → Desktop → Home background**, choose **Tri-color grid** (default), **Pixel field** (a fading pattern with the three logo colors), or drop a file on **+**. Clicking **+** opens the same file picker for every format. Drop another file on the preview to replace it, then **Save**. Cancel keeps your previous background. Turn on **Hide Home text** below the background choices to hide the headline and subtitle without moving the composer. This setting applies to all backgrounds.
 
 - Images (including animated GIF, WebP and APNG) and videos are kept in their original format, up to 100 MiB. Codec support depends on your browser or desktop WebView. Videos loop silently and pause when Home is inactive.
 - Import self-contained HTML, CSS, SVG, JavaScript Canvas or GLSL files, or choose **Paste code or URL**. Code is limited to 512 KiB. Scripts run in a sandbox without application access; external dependencies are blocked. Only use code you trust.
@@ -231,6 +231,8 @@ For Compile runs with **Auto Approve** off, inspect tasks and dependencies, then
 | Open a URL printed in the terminal | Use **Ctrl+click** (Windows/Linux) or **⌘+click** (macOS) on an HTTP(S) URL printed as text, or select the full URL and press **Ctrl+K** while the terminal has focus. The desktop app opens your system browser; the browser app opens a new tab. A loopback address such as `http://127.0.0.1:1420/` refers to the machine running the browser, not a remote terminal host. |
 | Hide or show workspace or conversation cards | Hover the **Workspace** or **Conversation** row to the left of **+** and click its chevron. Only the expand chevron remains beside the title while the list is collapsed. The selected workspace and conversation stay unchanged. |
 | Resize or hide the sidebar | Drag the sidebar’s right edge to resize it up to 20% wider than the default. Drag left until it snaps closed, then click the thin vertical bar to reopen it at your saved width. Pi^n remembers the width across restarts. Double-click the divider to restore the default. |
+| New conversation | Press **⌘N** (macOS) or **Ctrl+N** (Windows/Linux). The current run continues in the background. |
+| Find text in the current conversation | Press **⌘F** (macOS) or **Ctrl+F** (Windows/Linux). Use **Enter** / **Shift+Enter** to move between matches and **Esc** to close. In long conversations, use **Search earlier messages** to continue through older history. |
 | Search conversations in a workspace | Press **⌘G** (macOS) or **Ctrl+G** (Windows/Linux), or hover the expanded **Conversation** row and click the search icon to the right of Archive. |
 | Guide a running task | Send an instruction to that node's live conversation. |
 | Add input to a node that has not started or is waiting after feedback | Send a message to queue it. It accompanies the task/feedback turn when dependencies and scheduling allow; it does not start the node early or resume a paused Run. |

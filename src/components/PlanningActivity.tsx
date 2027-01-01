@@ -10,6 +10,7 @@ import { combineAbortSignals } from "../services/requestTimeout";
 import { isRuntimeEventsConnected, RUNTIME_EVENTS_OUTPUT_WATCHDOG_MS, subscribePlanningOutput, subscribeRuntimeEventsStatus } from "../services/runtimeEvents";
 import { transcriptRetry } from "../services/transcriptRetry";
 import { liveOutputDelay, startVisibilityPolling } from "../services/visibilityPolling";
+import { useConversationFindSource } from "../hooks/useConversationFindSource";
 import { useStableCallback } from "../hooks/useStableCallback";
 import { TranscriptCatchUp, useTranscriptCatchUp } from "../hooks/useTranscriptCatchUp";
 import { useTranscriptReader } from "../hooks/useTranscriptReader";
@@ -346,6 +347,12 @@ function PlanningHistory({ transcript, onReady, onOutputChange, onLoadingChange,
   }, [ready, previousPlanningId, loadingOlder, loadOlder]);
 
   const loadedBytes = [...segments.current.values()].reduce((sum, window) => sum + window.end - window.start, 0);
+  useConversationFindSource(sectionRef, !error && (!ready || hasOlder) ? {
+    kind: "history",
+    load: !ready || loadingOlder ? undefined : holdingOlder ? commitPendingOlder : () => {
+      void loadOlder(false, undefined, false, true);
+    },
+  } : null);
   const initialReady = useAutoTranscriptHistory(sectionRef, hasOlder, loadingOlder, error, output,
     preserveReading => { void loadOlder(preserveReading, undefined, false, false); }, ready, loadedBytes, holdingOlder,
     olderSource, commitPendingOlder);

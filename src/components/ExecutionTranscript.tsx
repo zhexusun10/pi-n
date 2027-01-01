@@ -22,6 +22,7 @@ import { observeElementResize } from "../services/sharedResizeObserver";
 import { utf8Bytes } from "../lib/BoundedLruCache";
 import { useTranscriptHydration } from "../hooks/useTranscriptHydration";
 import { TranscriptHistoryStatus } from "./TranscriptHistoryStatus";
+import { useConversationFindSource } from "../hooks/useConversationFindSource";
 import { useStableCallback } from "../hooks/useStableCallback";
 import { TranscriptCatchUp, useTranscriptCatchUp } from "../hooks/useTranscriptCatchUp";
 import { useTranscriptReader } from "../hooks/useTranscriptReader";
@@ -120,6 +121,7 @@ function ViewportExecutionHistory(props: Props) {
   const startedDeferredRef = useRef(Boolean(props.defer));
   const [activated, setActivated] = useState(!props.defer);
   const active = activated || !props.defer;
+  useConversationFindSource(ref, active ? null : { kind: "history", load: () => setActivated(true) });
   useEffect(() => {
     // Promotion to the newest record is permanent for this mount. A later
     // appended turn must not turn that already-visible reader back into a stub.
@@ -411,6 +413,12 @@ function ExecutionHistory({
     return () => abort.abort();
   }, [cardsTransition, settled, fullCacheKey, runId, execution.id, endOffset, lifetime, publish, upgradeLiveSummaryToFull]);
 
+  useConversationFindSource(wrapperRef, !error && (!ready || hasOlder) ? {
+    kind: "history",
+    load: !ready || loadingOlder ? undefined : holdingOlder ? commitPendingOlder : () => {
+      void loadOlder(false, true);
+    },
+  } : null);
   const initialReady = useAutoTranscriptHistory(wrapperRef, hasOlder, loadingOlder, error, window,
     preserveReading => { void loadOlder(preserveReading, false); }, ready, window ? window.end - window.start : 0, holdingOlder,
     undefined, commitPendingOlder);

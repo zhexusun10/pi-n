@@ -299,6 +299,47 @@ async function openSearchHarness({ failureGate, bootstrapGate, dataPath = bootst
   return { context, page, searchRequests, errors };
 }
 
+test("conversation shortcuts find message text, respect dialogs and start a new conversation without dropping drafts", async () => {
+  const { context, page, errors, searchRequests } = await openSearchHarness();
+  try {
+    const run = page.locator('.run-item[data-run-id="run-search-2"]');
+    const composer = page.locator(".pane-bottom-chat textarea");
+    const find = page.getByRole("textbox", { name: "Find in conversation" });
+    for (const modifier of ["Control", "Meta"]) {
+      await run.click();
+      await composer.fill("layout draft");
+      const message = page.locator(".initial-query-scroll.conversation-ready .chat-bubble-user").first();
+      const before = await message.boundingBox();
+      await composer.press(modifier + "+f");
+      await find.waitFor();
+      assert.deepEqual(await message.boundingBox(), before, "opening Find must not shift the transcript");
+      await find.fill("LAYOUT");
+      assert.equal(await page.locator(".conversation-find output").innerText(), "1/1");
+      assert.equal(await page.evaluate(() => [...CSS.highlights.get("conversation-find-current")][0].toString()), "layout");
+      await find.press(modifier + "+f");
+      assert.equal(await find.evaluate(el => el.selectionEnd - el.selectionStart), 6);
+      await find.press("Escape");
+      await find.waitFor({ state: "detached" });
+      assert.deepEqual(await message.boundingBox(), before, "closing Find must not shift the transcript");
+      assert.ok(await composer.evaluate(el => el === document.activeElement));
+      assert.equal(await page.evaluate(() => CSS.highlights.has("conversation-find")), false);
+      await composer.press(modifier + "+n");
+      await page.locator(".landing-screen textarea").waitFor();
+    }
+    assert.equal(searchRequests.length, 0);
+    await run.click();
+    assert.equal(await composer.inputValue(), "layout draft");
+    await page.locator(".runs-label .sidebar-section-title").hover();
+    await page.getByRole("button", { name: /Search workspace conversations/ }).click();
+    await page.locator(".workspace-search-input").waitFor();
+    await page.keyboard.press("Control+f");
+    await page.keyboard.press("Meta+n");
+    assert.equal(await find.count(), 0);
+    assert.ok(await composer.isVisible());
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("opening a search result during startup waits for the validated draft directory and full index", async () => {
   const gate = Promise.withResolvers();
   const { context, page, errors } = await openSearchHarness({ bootstrapGate: gate.promise, dataPath: "/new" });

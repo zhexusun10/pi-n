@@ -384,7 +384,7 @@
 
 .sidebar-skeleton-item {
   flex: 0 0 var(--run-card-height);
-  border-radius: var(--sidebar-card-radius);
+  border-radius: var(--radius-compact);
   border: var(--border-width) solid var(--border-subtle);
   background: var(--bg-surface-hover);
   box-sizing: border-box;
@@ -529,7 +529,7 @@
   box-sizing: border-box;
   text-align: left;
   margin-bottom: var(--run-card-gap);
-  border-radius: var(--sidebar-card-radius);
+  border-radius: var(--radius-compact);
   border: var(--border-width) solid transparent;
   background: transparent;
   color: var(--text-primary);
@@ -814,7 +814,7 @@
   gap: 8px;
   flex: 1;
   padding: 7px calc(var(--sidebar-heading-inset) - var(--border-width));
-  border-radius: var(--sidebar-card-radius);
+  border-radius: var(--radius-compact);
   border: var(--border-width) solid transparent;
   background: transparent;
   color: var(--text-secondary);

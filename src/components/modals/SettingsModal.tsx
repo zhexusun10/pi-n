@@ -41,7 +41,7 @@ import {
   autoExpandCotEnabled, setAutoExpandCot, useCompileModeHidden,
   currentUsageVisibility, setUsageVisibility,
   currentComposerButtons, setComposerButtons, currentStreamingBehavior, setStreamingBehavior,
-  currentLandingBackground, currentCustomLandingBackground,
+  currentLandingBackground, currentCustomLandingBackground, homeTextHidden, setHomeTextHidden,
   currentThemePreference, setThemePreference,
   currentAccentColor, setAccentColor,
   currentCustomAccentHex, setCustomAccentHex,
@@ -284,6 +284,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
   const [composerButtons, setComposerButtonsDraft] = useState(currentComposerButtons);
   const [streamingBehavior, setStreamingBehaviorDraft] = useState(currentStreamingBehavior);
   const [landingBackground, setLandingBackgroundDraft] = useState(() => currentLandingBackground());
+  const [hideHomeText, setHideHomeTextDraft] = useState(homeTextHidden);
   const [customBackground, setCustomBackgroundDraft] = useState<BackgroundDraft | null>(currentCustomLandingBackground);
   const [backgroundLoading, setBackgroundLoading] = useState(false);
   const [backgroundInputError, setBackgroundInputError] = useState<string | null>(null);
@@ -375,6 +376,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
       setComposerButtons(composerButtons);
       setStreamingBehavior(streamingBehavior);
       staged.commit();
+      setHomeTextHidden(hideHomeText);
       if (normalizedCustomAccentHex) setCustomAccentHex(normalizedCustomAccentHex);
       setCustomAccentSecondaryHex(customAccentSecondaryManual ? normalizedCustomSecondaryHex : null);
       setAccentColor(accentColor);
@@ -454,6 +456,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
       setComposerButtonsDraft(currentComposerButtons());
       setStreamingBehaviorDraft(currentStreamingBehavior());
       setLandingBackgroundDraft(currentLandingBackground());
+      setHideHomeTextDraft(homeTextHidden());
       setCustomBackgroundDraft(currentCustomLandingBackground());
       setBackgroundLoading(false);
       setBackgroundInputError(null);
@@ -1079,6 +1082,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
               <HomeBackgroundSettings key={backgroundSession} selected={landingBackground} setSelected={setLandingBackgroundDraft}
                 custom={customBackground} setCustom={setCustomBackgroundDraft} setLoading={setBackgroundLoading}
                 inputError={backgroundInputError} setInputError={setBackgroundInputError} saving={saving} />
+              <label className="settings-toggle-row settings-background-text-toggle">
+                <span><strong>{t("隐藏首页文字")}</strong></span>
+                <input type="checkbox" checked={hideHomeText} disabled={saving}
+                  onChange={event => setHideHomeTextDraft(event.target.checked)} />
+              </label>
             </section>
 
             <AcpIntegrationSettings disabled={saving} radius={{

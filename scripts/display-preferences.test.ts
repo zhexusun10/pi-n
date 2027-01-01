@@ -14,6 +14,7 @@ import {
   currentLandingBackground,
   currentCustomLandingBackground,
   readLandingBackground,
+  readHomeTextHidden,
   readCustomLandingBackground,
   setLandingBackground,
   setCustomLandingBackground,
@@ -76,14 +77,20 @@ test("home background defaults to the tri-color grid and handles unavailable or 
 
   assert.equal(readCustomLandingBackground({ getItem: () => null }), null);
   assert.equal(readCustomLandingBackground({ getItem: () => "{invalid" }), null);
-  const invalidOption = JSON.stringify({ ...JSON.parse(validCustomCode), hideHomeText: "yes" });
-  assert.deepEqual(readCustomLandingBackground({ getItem: () => invalidOption }), JSON.parse(validCustomCode));
   assert.equal(readCustomLandingBackground({ getItem: () => JSON.stringify({ kind: "image", name: "bad.png", dataUrl: "javascript:alert(1)" }) }), null);
   assert.equal(readCustomLandingBackground({ getItem: () => JSON.stringify({ kind: "code", name: "empty.css", language: "css", code: "   " }) }), null);
   assert.deepEqual(
     readCustomLandingBackground({ getItem: key => key === CUSTOM_LANDING_BACKGROUND_KEY ? validCustomCode : null }),
     { kind: "code", name: "bg.css", language: "css", code: "background: #fff;" },
   );
+});
+
+test("Home text is visible unless explicitly hidden", () => {
+  for (const value of [null, "0", "yes", "true"]) {
+    assert.equal(readHomeTextHidden({ getItem: () => value }), false);
+  }
+  assert.equal(readHomeTextHidden({ getItem: () => "1" }), true);
+  assert.equal(readHomeTextHidden({ getItem: () => { throw new Error("blocked"); } }), false);
 });
 
 test("home background and custom background persist locally and handle storage failures", () => {

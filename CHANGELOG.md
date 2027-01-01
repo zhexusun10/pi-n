@@ -9,13 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Press Cmd+F or Ctrl+F to find text in the current conversation and jump between highlighted matches. The search bar keeps the same rounded corners as sidebar cards even when the sidebar is hidden. Press Cmd+N or Ctrl+N to start a new conversation.
 - Added a static Pixel field Home background with colored squares sized to one cell of the sidebar logo and evenly shaded gray dots that thin toward the edges. The three colors are balanced, with any extra squares blue or coral.
-- Turn on **Hide Home text** for a custom background to hide the headline and subtitle without moving the composer.
+- Turn on **Hide Home text** for any Home background to hide the headline and subtitle without moving the composer.
 - Drop or choose a single file for Home backgrounds, including animated images, muted looping videos, HTTPS shortcuts and self-contained code. Desktop now runs HTML and Canvas backgrounds in an isolated frame.
 - Piⁿ reopens the conversation you were viewing when you quit. If you left on Home, it stays on Home.
 
 ### Changed
 
+- Compact controls and cards match the workbench in both desktop and web clients: 11px corners on macOS and 8px on Windows and Linux.
 - Softened the fade at the top of macOS conversations and extended it to 39px without changing the titlebar drag area.
 - New live activity summaries fade and slide up with the same timing as their text and icon updates.
 - Sidebar running dots now grow and fade in over 160ms, matching the unread dot’s exit.

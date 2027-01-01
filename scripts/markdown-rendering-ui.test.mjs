@@ -1007,7 +1007,7 @@ test("Markdown tables keep neutral headers, alignment, measurements and the read
       };
     });
     assert.ok(layout.localOverflow, "wide data must not widen the transcript");
-    assert.equal(layout.radius, "11px");
+    assert.equal(layout.radius, "8px");
     assert.deepEqual(layout.table, ["table", "13px", "tabular-nums"]);
     const alignment = ["left", "center", "right", "right", "right", "right", "left"];
     assert.deepEqual(layout.alignment, [alignment, alignment]);

@@ -22,7 +22,7 @@
   --thinking-code-bg: #F8FAFC;
 
   /* 边框、分割线与容器圆角 */
-  --radius-compact: 11px;
+  --radius-compact: 8px;
   --radius-surface: 16px;
   --radius-composer: 26px;
   --border-hairline: 0.5px;
@@ -156,9 +156,9 @@
   --selected-node-shadow: 0 0 0 var(--task-node-ring-width, 3px) var(--brand-subtle), 0 4px 12px rgb(var(--shadow-rgb) / 0.1);
 }
 
-/* Apply to the root so dialogs outside the desktop shell inherit the same corners. */
-:root:has(.app-shell.is-tauri-windows) {
-  --radius-compact: 8px;
+/* Use the client OS in both Web and desktop, including dialogs outside the shell. */
+:root:has(.app-shell[data-platform="macos"]) {
+  --radius-compact: 11px;
 }
 
 /* 中性色：灰色消息气泡，控件与呼吸灯随主题切换深浅 */

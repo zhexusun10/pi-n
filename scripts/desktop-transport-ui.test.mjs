@@ -787,11 +787,14 @@ test("Windows startup stops retrying persistent window IPC failures without unha
 for (const [name, platform, uaPlatform, radius] of [
   ["Windows", "Win32", "Windows", "8px"],
   ["macOS", "MacIntel", "macOS", "11px"],
-  ["browser", "Win32", "Windows", "11px"],
+  ["Linux", "Linux x86_64", "Linux", "8px"],
+  ["browser on macOS", "MacIntel", "macOS", "11px"],
+  ["browser on Windows", "Win32", "Windows", "8px"],
+  ["browser on Linux", "Linux x86_64", "Linux", "8px"],
 ]) {
-  test(`${name} keeps compact corners on cards and dialogs when the sidebar folds`, async () => {
+  test(`${name} keeps compact corners on cards, dialogs and conversation find when the sidebar folds`, async () => {
     const { context, page } = await setupContext({
-      tauriMode: name !== "browser",
+      tauriMode: !name.startsWith("browser"),
       platformOverride: { platform, uaPlatform, userAgent: `Mozilla/5.0 (${platform})` },
     });
     try {
@@ -804,9 +807,16 @@ for (const [name, platform, uaPlatform, radius] of [
       assert.equal(await modal.evaluate(el => getComputedStyle(el).getPropertyValue("--radius-compact").trim()), radius);
       await page.locator(".settings-cancel-btn").click();
       await modal.waitFor({ state: "detached" });
+      await card.click();
+      await page.locator(".initial-query-scroll").waitFor();
+      await page.keyboard.press(name === "macOS" ? "Meta+f" : "Control+f");
+      const findRadius = () => page.locator(".conversation-find").evaluate(el => getComputedStyle(el).borderRadius);
+      assert.equal(await page.locator(".main").evaluate(el => getComputedStyle(el).borderTopLeftRadius), radius);
+      assert.equal(await findRadius(), radius);
       await page.locator(".sidebar-resizer").dragTo(page.locator(".app-shell"), { targetPosition: { x: 0, y: 200 } });
       await page.locator(".sidebar-expand").waitFor();
       assert.equal(await page.locator(".main").evaluate(el => getComputedStyle(el).borderTopLeftRadius), "0px");
+      assert.equal(await findRadius(), radius);
       assert.equal(await card.evaluate(el => getComputedStyle(el).borderRadius), radius);
     } finally { await context.close(); }
   });

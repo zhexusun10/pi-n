@@ -947,7 +947,8 @@ test("home background saves only after acceptance, persists, and preserves the a
     const backgroundOptions = desktopCard.getByRole("group", { name: "Home background", exact: true });
     const hideText = desktopCard.getByRole("checkbox", { name: "Hide Home text" });
     const homeText = page.locator(".landing-title-copy");
-    assert.equal(await hideText.count(), 0, "built-in backgrounds have no custom text option");
+    assert.equal(await hideText.isVisible(), true, "the text toggle needs no custom file");
+    assert.equal(await hideText.isChecked(), false);
     const pixelOption = backgroundOptions.getByRole("radio", { name: /Pixel field/ });
     const pattern = backgroundOptions.getByRole("radio", { name: /Tri-color grid/ });
     const addCustom = backgroundOptions.getByRole("button", { name: "Upload custom background", exact: true });
@@ -1013,9 +1014,11 @@ test("home background saves only after acceptance, persists, and preserves the a
     await pattern.focus();
     await page.keyboard.press("ArrowRight");
     assert.equal(await pixelOption.isChecked(), true, "native radio options support keyboard navigation");
+    await hideText.check();
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
     await pixels(page).first().waitFor();
+    assert.equal(await homeText.isVisible(), false, "Pixel field also supports hiding Home text");
     await assertHomeBounds(page);
     const backgroundColor = el => getComputedStyle(el).backgroundColor;
     const sidebarColor = () => page.locator(".sidebar").evaluate(el => {
@@ -1029,6 +1032,8 @@ test("home background saves only after acceptance, persists, and preserves the a
     await page.setViewportSize({ width: 1280, height: 900 });
     await openSettings(page);
     assert.equal(await pixelOption.isChecked(), true);
+    assert.equal(await hideText.isChecked(), true);
+    await hideText.uncheck();
     const pixelPreview = desktopCard.locator(".settings-background-preview-pixels");
     assert.equal(await pixelPreview.evaluate(backgroundColor), await sidebarColor());
     const previewCanvas = pixelPreview.locator("canvas");
@@ -1215,7 +1220,7 @@ test("home background saves only after acceptance, persists, and preserves the a
     });
     await playing();
     const media = await page.evaluate(() => JSON.parse(localStorage.getItem("pi_n_custom_landing_background_v1")));
-    assert.deepEqual(Object.keys(media).sort(), ["hideHomeText", "kind", "mediaId", "name"]);
+    assert.deepEqual(Object.keys(media).sort(), ["kind", "mediaId", "name"]);
     assert.equal(await homeText.isVisible(), false);
     assert.equal(await composerTop(), beforeHide);
     await page.reload({ waitUntil: "domcontentloaded" });
@@ -1234,6 +1239,12 @@ test("home background saves only after acceptance, persists, and preserves the a
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
     await grid(page).waitFor();
+    assert.equal(await homeText.isVisible(), false, "removing a custom background keeps the text preference");
+    await openSettings(page);
+    assert.equal(await hideText.isChecked(), true);
+    await hideText.uncheck();
+    await page.locator(".save-config-btn").click();
+    await page.locator(".settings-modal").waitFor({ state: "detached" });
     await homeText.waitFor();
     assert.equal(await customImage(page).count(), 0);
     assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_custom_landing_background_v1")), null);

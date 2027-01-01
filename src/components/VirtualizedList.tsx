@@ -1,6 +1,7 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { getConversationViewport } from "./AnimatedDisclosure";
+import { useConversationFindSource } from "../hooks/useConversationFindSource";
 import { estimateTranscriptRowHeight, FOLDED_CARD_HEIGHT, retainedRowAnchor, rowAt, rowOffsets, visibleRows } from "../services/transcriptLayout";
 import { shareJson } from "../services/structuralSharing";
 import { scrollPixelStep } from "../services/pixelQuantization";
@@ -461,6 +462,19 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
     }
     setViewport({ top, height, hasScroller: true });
   }, []);
+  useConversationFindSource(ref, {
+    kind: "list", items, mounted: rowElements.current,
+    reveal(index) {
+      const parent = parentRef.current, list = ref.current;
+      if (!parent || !list) return;
+      gestureRowAnchor.current = null;
+      readingAnchor.current = null;
+      stabilizingAnchorRef.current = false;
+      parent.scrollTop += list.getBoundingClientRect().top - parent.getBoundingClientRect().top +
+        offsets[index] - parent.clientHeight / 2;
+      updateViewport(true);
+    },
+  });
   const scheduleViewportUpdate = useCallback(() => {
     if (frame.current === null) {
       frame.current = requestAnimationFrame(() => {
@@ -1323,7 +1337,7 @@ export function VirtualizedList<T extends { id: string; type?: string; role?: st
     }
     scheduleViewportUpdate();
   }, [transitionPhase, measure, scheduleViewportUpdate]);
-  return <div ref={ref} data-transcript-at-end={range.end === items.length || undefined}
+  return <div ref={ref} data-transcript-list="" data-transcript-at-end={range.end === items.length || undefined}
     style={{ display: "flex", flexDirection: "column", gap, position: "relative",
     minWidth: 0, maxWidth: "100%",
     "--transcript-row-gap": `${gap}px`, "--transcript-pixel-step": `${pixelStep}px`,

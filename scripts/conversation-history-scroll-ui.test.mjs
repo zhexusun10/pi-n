@@ -776,6 +776,78 @@ test("an unrun Node opens at the top until its first execution exists", { timeou
   } finally { await context.close(); }
 });
 
+test("conversation find reads older pages and matches across Markdown formatting", async () => {
+  const first = assistant("较早的 **跨格式** 匹配");
+  const data = Buffer.from(first + Array.from({ length: 200 }, (_, index) => assistant("Recent " + index)).join(""));
+  let olderReads = 0;
+  const { context, page, errors } = await newPage(async route => {
+    const body = route.request().postDataJSON();
+    if (!route.request().url().endsWith("/get_execution_output")) return route.fulfill({ json: { result: {} } });
+    const end = body.before ?? data.length;
+    const start = body.tail ? (body.before ? 0 : Buffer.byteLength(first)) : body.offset;
+    if (body.before) olderReads++;
+    return route.fulfill({ json: { result: { runId: body.runId, executionId: body.executionId,
+      content: data.subarray(start, end).toString(), startOffset: start, nextOffset: end,
+      totalBytes: data.length, complete: end === data.length, status: "running" } } });
+  });
+  try {
+    await page.goto(`${ui.origin}/__history?case=latestScroll&layout=live-paged&view=node`, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => document.querySelector(".initial-query-scroll")?.style.opacity === "1");
+    assert.equal(olderReads, 0);
+    await page.keyboard.press("Meta+f");
+    await page.locator(".conversation-find input").fill("较早的 跨格式 匹配");
+    await page.waitForFunction(() => {
+      const hit = [...CSS.highlights.get("conversation-find-current") ?? []][0];
+      return hit?.toString() === "较早的 跨格式 匹配" && hit.getBoundingClientRect().top < 600;
+    });
+    assert.equal(olderReads, 1);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("conversation find visits virtualized rows in both directions and keeps the highlighted match in view", async () => {
+  const { context, page, errors } = await newPage(async route => {
+    const command = new URL(route.request().url()).pathname.slice(5);
+    if (command === "get_execution_output") {
+      const snapshot = await page.evaluate(() => window.audit.latestSnapshot);
+      return route.fulfill({ json: { result: fixtureExecutionPage(route.request().postDataJSON(), [snapshot]) } });
+    }
+    await route.fulfill({ json: { result: command === "list_files" ? { files: [] } : { skills: [] } } });
+  });
+  try {
+    await page.goto(`${ui.origin}/__history?case=latestScroll&layout=virtualized`, { waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => document.querySelector(".initial-query-scroll")?.style.opacity === "1");
+    assert.equal(await page.getByText("Virtualized message 0", { exact: true }).count(), 0);
+    await page.keyboard.press("Control+f");
+    const find = page.locator(".conversation-find input");
+    const visible = index => page.waitForFunction(index => {
+      const hit = [...CSS.highlights.get("conversation-find-current") ?? []][0];
+      if (!hit || !hit.startContainer.textContent.includes("Virtualized message " + index)) return false;
+      const rect = hit.getBoundingClientRect();
+      return rect.top >= 0 && rect.bottom < document.querySelector(".pane-bottom-chat").getBoundingClientRect().top;
+    }, index);
+    await find.fill("virtualized message");
+    await visible(0);
+    assert.equal(await page.locator(".conversation-find output").innerText(), "1/500");
+    await find.press("Shift+Enter");
+    await visible(499);
+    await find.press("Enter");
+    await visible(0);
+    await find.fill("message 250");
+    await visible(250);
+    // Planner can keep a saved transcript mounted behind the live stream.
+    // The handoff changes the wrapper, not the virtual rows themselves.
+    const transcript = page.locator(".initial-query-scroll [data-transcript-list]").first();
+    await transcript.evaluate(el => { el.parentElement.dataset.transcriptStaged = "true"; });
+    await page.locator(".conversation-find output", { hasText: "0/0" }).waitFor({ timeout: 3000 });
+    await transcript.evaluate(el => { delete el.parentElement.dataset.transcriptStaged; });
+    await visible(250);
+    await find.fill("absent[.*");
+    assert.equal(await page.locator(".conversation-find output").innerText(), "0/0");
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 for (const layout of ["virtualized", "long"]) {
   test(`Latest smoothly traverses ${layout} history, tracks new output and can be interrupted`, { timeout: 30_000 }, async () => {
     const { context, page, errors } = await newPage(async route => {

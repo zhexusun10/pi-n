@@ -51,8 +51,12 @@ function drawPixels(canvas: HTMLCanvasElement, preview: boolean, dark: boolean) 
         // display scaling doesn't give adjacent squares different edge weights.
         const size = colored ? accentSize : dotSize;
         const left = Math.round(x * scale - size / 2);
-        const top = Math.round(y * scale - size / 2);
-        if (left + size > canvas.width || top + size > canvas.height) continue;
+        const originalTop = Math.round(y * scale - size / 2);
+        if (left + size > canvas.width || originalTop + size > canvas.height) continue;
+
+        // Taper the existing field, not the sampling mask: keep the same dots
+        // and palette while pulling the right edge 12% closer to the centerline.
+        const top = Math.round((y + (center * height - y) * 0.12 * u) * scale - size / 2);
         if (colored) accents.push({ left, top, alpha: 0.88 * power ** 0.68, pick });
         else ctx.fillRect(left, top, size, size);
       }

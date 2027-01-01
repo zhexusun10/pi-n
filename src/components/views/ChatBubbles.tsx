@@ -6,6 +6,7 @@ import { isMacosPlatform } from "../../services/desktopPlatform";
 import type { QueuedMessageAction } from "../../services/composerDrafts";
 import type { ImageAttachment, FileAttachment } from "../../types";
 import { MarkdownRenderer } from "../MarkdownRenderer";
+import { useConversationFindSource } from "../../hooks/useConversationFindSource";
 import { visibleAssistantText } from "../../services/streamingMarkdown";
 import { MessageTime } from "../MessageTime";
 import { useSmoothStreamText } from "../../hooks/useSmoothStreamText";
@@ -245,6 +246,9 @@ export function EditableUserBubble({
     ? readText.length
     : (visibleChars ?? previewEnd);
   const isTruncated = effectiveLimit < readText.length;
+  useConversationFindSource(cardRef, isTruncated && !showEditor ? {
+    kind: "preview", text: readText, expand: () => setVisibleChars(readText.length),
+  } : null);
   const displayedText = isTruncated ? readText.slice(0, effectiveLimit) + "…" : readText;
   const editorText = draft.endsWith("\n") ? `${draft} ` : draft;
 

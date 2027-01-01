@@ -16,6 +16,7 @@ import { plannerApi } from "./services/backend/planner";
 import { providerAuth } from "./services/providerAuth";
 import { ComposerModels } from "./features/conversation/composerModels";
 import { useWorkbenchSession, WorkbenchSessionContext } from "./hooks/useWorkbenchSession";
+import { detectDesktopPlatform } from "./services/desktopPlatform";
 import { landingDraftKey } from "./services/landingDraft";
 import { applyAccentColor, useAccentColor, useCompileModeHidden, useCustomAccentHex, useCustomAccentSecondaryHex } from "./services/displayPreferences";
 import { DesktopTitlebar, useDesktopTitlebar } from "./components/layout/DesktopTitlebar";
@@ -266,7 +267,8 @@ export default function App() {
             onClose={desktopTitlebar.onClose}
           />
         )}
-        <div className={`app-shell ${showLandingView ? "landing-active" : ""}${isMacosDesktop ? " is-tauri-macos" : ""}${isWindowsDesktop ? " is-tauri-windows" : ""}`}>
+        <div data-platform={detectDesktopPlatform()}
+          className={`app-shell ${showLandingView ? "landing-active" : ""}${isMacosDesktop ? " is-tauri-macos" : ""}${isWindowsDesktop ? " is-tauri-windows" : ""}`}>
           <SidebarContainer
             workspace={workspaceStore}
             index={index}

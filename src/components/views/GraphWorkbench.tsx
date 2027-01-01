@@ -37,6 +37,7 @@ import type { CaptureSubmissionView } from "../../features/conversation/applicat
 import { OpenEditorContext, SubmissionViewContext } from "../ui/prompt-input/shared";
 import { GraphRightPane } from "./workbench/GraphRightPane";
 import { NodeConversationView } from "./workbench/NodeConversationView";
+import { ConversationFind } from "./workbench/ConversationFind";
 import { MainConversationView } from "./workbench/MainConversationView";
 import { useFileReviewPane } from "./workbench/useFileReviewPane";
 import { useSerialConversation } from "./workbench/useSerialConversation";
@@ -428,27 +429,29 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
         )}
         <div ref={viewport.conversationPaneRef} className={`conversation-pane ${showRightPane ? "split" : "full-width"}`}
           style={showRightPane ? undefined : { width: "100%", maxWidth: "100%" }}>
-          {creatingNode ? (
-            <CreateNodeForm key={state.runId} state={state} saving={!!editor.savingNodeId} busy={busy} manual={manual}
-              feedbackEnabled={state.config ? undefined : config.feedbackEnabled} onCancel={editor.cancel}
-              onPreview={props.onPreviewManualNode} onRequestConfirmation={onRequestConfirmation} onSave={editor.save} />
-          ) : nodeView ? (
-            <NodeConversationView {...conversation} {...viewport.node} {...node} {...editor.task} selectedNode={selectedNode}
-              setSelected={setSelected} setSelectedMergerId={setSelectedMergerId}
-              showExecutionRecords={showExecutionRecords} deferOlderNodeAttempts={deferOlderNodeAttempts}
-              onUpdateUnstartedNodeTask={props.onUpdateUnstartedNodeTask} onRequestConfirmation={onRequestConfirmation}
-              continueSelectedAgent={controls.continueSelectedAgent}
-              nodeComposerDisabled={locked || !!editingMessage || !state.approved || node.completedMergerReadOnly ||
-                (!!selectedMerger && !node.selectedMergerRunning && !selectedMergerContinuable)} />
-          ) : (
-            <MainConversationView onNewDirect={props.onNewDirect} {...conversation} {...viewport.main} {...serial} {...planner} {...controls.main}
-              envOverrides={envOverrides}
-              isPlanning={isPlanning} plannerStream={plannerStream} failedPlanning={failedPlanning} isUnrunNode={isUnrunNode}
-              isMainViewCompacting={serial.isMainViewWorking && ((showLivePlanner && plannerStream.compacting) || plannerHistoryCompacting)}
-              compactingAttempts={compactingAttempts} setPlannerHistoryCompacting={setPlannerHistoryCompacting}
-              onPlannerQueueAction={steer.onPlannerQueueAction} planningFailure={planningFailure}
-              onContinuePlanner={props.onContinuePlanner} mainComposerDisabled={(revoked && !admittedInput && !waitingForPlanner) || !!editingMessage || (locked && !isPlanning)} />
-          )}
+          <ConversationFind reader={viewport.reader}>
+            {creatingNode ? (
+              <CreateNodeForm key={state.runId} state={state} saving={!!editor.savingNodeId} busy={busy} manual={manual}
+                feedbackEnabled={state.config ? undefined : config.feedbackEnabled} onCancel={editor.cancel}
+                onPreview={props.onPreviewManualNode} onRequestConfirmation={onRequestConfirmation} onSave={editor.save} />
+            ) : nodeView ? (
+              <NodeConversationView {...conversation} {...viewport.node} {...node} {...editor.task} selectedNode={selectedNode}
+                setSelected={setSelected} setSelectedMergerId={setSelectedMergerId}
+                showExecutionRecords={showExecutionRecords} deferOlderNodeAttempts={deferOlderNodeAttempts}
+                onUpdateUnstartedNodeTask={props.onUpdateUnstartedNodeTask} onRequestConfirmation={onRequestConfirmation}
+                continueSelectedAgent={controls.continueSelectedAgent}
+                nodeComposerDisabled={locked || !!editingMessage || !state.approved || node.completedMergerReadOnly ||
+                  (!!selectedMerger && !node.selectedMergerRunning && !selectedMergerContinuable)} />
+            ) : (
+              <MainConversationView onNewDirect={props.onNewDirect} {...conversation} {...viewport.main} {...serial} {...planner} {...controls.main}
+                envOverrides={envOverrides}
+                isPlanning={isPlanning} plannerStream={plannerStream} failedPlanning={failedPlanning} isUnrunNode={isUnrunNode}
+                isMainViewCompacting={serial.isMainViewWorking && ((showLivePlanner && plannerStream.compacting) || plannerHistoryCompacting)}
+                compactingAttempts={compactingAttempts} setPlannerHistoryCompacting={setPlannerHistoryCompacting}
+                onPlannerQueueAction={steer.onPlannerQueueAction} planningFailure={planningFailure}
+                onContinuePlanner={props.onContinuePlanner} mainComposerDisabled={(revoked && !admittedInput && !waitingForPlanner) || !!editingMessage || (locked && !isPlanning)} />
+            )}
+          </ConversationFind>
         </div>
         {hasGraphPane && graphPaneCollapsed && (
           <button type="button" className="graph-pane-expand" ref={focusGraphPaneToggle}

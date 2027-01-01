@@ -385,7 +385,7 @@ const RunTitle = React.memo(function RunTitle({ id, text, mode, working }: { id:
 
 type RunLight = "working" | "unread" | undefined;
 
-// A pinned conversation keeps its colored dot and glow after reading.
+// Pinning keeps the solid dot after reading and sets its color, even while working.
 const RunStatus = React.memo(function RunStatus({ pinColor, light, hookTarget, reduceMotion }: {
   pinColor?: PinDotColor;
   light: RunLight;
@@ -393,6 +393,7 @@ const RunStatus = React.memo(function RunStatus({ pinColor, light, hookTarget, r
   reduceMotion: boolean;
 }) {
   const showMarker = !!pinColor || !!light;
+  const marker = light === "working" ? "running-pulse" : light === "unread" ? "is-unread" : "is-idle";
   const slideClock = hookTarget && !reduceMotion;
   const pinTransition = { duration: pinColor && !reduceMotion ? 0.2 : 0, ease: CARD_EASE };
   const dotTransition = { duration: 0.16, ease: CARD_COLLAPSE_EASE };
@@ -415,9 +416,7 @@ const RunStatus = React.memo(function RunStatus({ pinColor, light, hookTarget, r
           transition={enterTransition}
         >
           <span
-            className={pinColor
-              ? `run-dot run-pin-dot is-color-${pinColor}${light ? ` is-${light}` : ""}`
-              : light === "working" ? "run-dot running-pulse" : "run-dot is-unread"}
+            className={`run-dot ${marker}${pinColor ? ` run-pin-dot is-color-${pinColor}` : ""}`}
             data-pin-color={pinColor}
           />
         </motion.span>

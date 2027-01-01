@@ -291,6 +291,7 @@
 
 /* Copy fade/exit motion must not overwrite the responsive horizontal placement. */
 .landing-title-copy {
+  color: var(--text-primary);
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -334,7 +335,6 @@
   font-style: normal;
   font-weight: var(--font-weight-semibold);
   letter-spacing: -0.025em;
-  color: var(--text-primary);
   text-align: left;
   -webkit-user-select: none;
   -moz-user-select: none;
@@ -357,7 +357,6 @@
   width: auto;
   vertical-align: -0.02em;
   margin: 0 0.02em 0 0.04em;
-  color: var(--text-primary);
 }
 
 .landing-subtitle {
@@ -367,7 +366,6 @@
   margin-left: 2.5px;
   font-style: normal;
   font-weight: var(--font-weight-medium);
-  color: var(--text-primary);
   text-align: left;
   letter-spacing: -0.015em;
   -webkit-user-select: none;
@@ -380,7 +378,6 @@
 
 .landing-subtitle-key {
   font-weight: var(--font-weight-semibold);
-  color: var(--text-primary);
 }
 
 .workbench-module-status.landing-delivery-warning {

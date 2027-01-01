@@ -2,6 +2,11 @@ import React, { useLayoutEffect, useRef } from "react";
 import { useDarkMode } from "../../services/displayPreferences";
 import { SIDEBAR_MARK_UNIT } from "./PiBrandMark";
 
+function smoothstep(value: number) {
+  const t = Math.max(0, Math.min(1, value));
+  return t * t * (3 - 2 * t);
+}
+
 function drawPixels(canvas: HTMLCanvasElement, preview: boolean, dark: boolean) {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
@@ -39,13 +44,19 @@ function drawPixels(canvas: HTMLCanvasElement, preview: boolean, dark: boolean) 
         const v = y / height;
         // With y measured from the bottom, the band slopes down to the right.
         const center = 0.44 + 0.145 * Math.cos(Math.PI * u);
-        const distance = (v - center) / 0.225;
+        // Let the lower edge fade more gradually on the left.
+        const spread = 0.225 + (v < center ? 0.1 * Math.max(0, 1 - 2 * u) : 0);
+        const distance = (v - center) / spread;
         const density = Math.exp(-distance * distance);
         const thinning = Math.max(0, u - 0.5) * Math.max(0, 1 - 2 * v);
+        // Ease into the right edge, with a stronger fade in the bottom quarter.
+        const right = smoothstep(2 * u - 1);
+        const lowerRight = right * smoothstep(1 - 4 * v);
+        const visibility = (1 - thinning) * (1 - 0.05 * right - 0.2 * lowerRight);
         const colored = i === accent;
         const power = density * (0.38 + 0.8 * random());
-        const chance = colored ? Math.min(1, density * 2.5) : density * density * (3 - 2 * density);
-        if (random() > chance * (1 - thinning) || (colored && power < 0.045)) continue;
+        const chance = colored ? Math.min(1, density * 2.5) : smoothstep(density);
+        if (random() > chance * visibility || (colored && power < 0.045)) continue;
 
         // Fade neutral dots by spacing alone. Snap to device pixels so fractional
         // display scaling doesn't give adjacent squares different edge weights.
@@ -57,8 +68,12 @@ function drawPixels(canvas: HTMLCanvasElement, preview: boolean, dark: boolean) 
         // Taper the existing field, not the sampling mask: keep the same dots
         // and palette while pulling the right edge 12% closer to the centerline.
         const top = Math.round((y + (center * height - y) * 0.12 * u) * scale - size / 2);
-        if (colored) accents.push({ left, top, alpha: 0.88 * power ** 0.68, pick });
-        else ctx.fillRect(left, top, size, size);
+        if (colored) {
+          const alpha = 0.88 * power ** 0.68 * (1 - 0.2 * lowerRight);
+          accents.push({ left, top, alpha, pick });
+        } else {
+          ctx.fillRect(left, top, size, size);
+        }
       }
     }
   }

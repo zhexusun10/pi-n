@@ -1,14 +1,13 @@
 import { getTauriInvoke, isWindowsPlatform } from "./desktopPlatform";
 
-// Render the Royal Blue sidebar unread light with the browser's own box-shadow
+// Render the Royal Blue taskbar light with the browser's own box-shadow
 // painter, including its spread. Windows displays the 2x overlay at 16px.
 async function taskbarOverlay() {
   const pin = document.createElement("span");
-  pin.className = "run-dot run-pin-dot is-color-accent is-unread";
-  pin.style.cssText = "position:fixed;visibility:hidden";
+  pin.style.cssText = "position:fixed;visibility:hidden;width:7px;height:7px;border-radius:50%;background:var(--blue-accent-color)";
   // Keep the light-mode halo tight so it doesn't wash out the blue on pale taskbars.
   pin.style.boxShadow = document.documentElement.classList.contains("dark")
-    ? "0 0 5px 1px var(--pin-glow)"
+    ? "0 0 5px 1px rgb(var(--blue-accent-rgb) / 55%)"
     : "0 0 2px rgb(var(--blue-accent-rgb) / 28%)";
   document.body.append(pin);
   const { width, height, backgroundColor, borderRadius, boxShadow } = getComputedStyle(pin);

@@ -3415,19 +3415,24 @@ test("pinning the top running conversation keeps its title steady and remembers 
     const pulseStyle = el => {
       const style = getComputedStyle(el);
       return {
-        color: style.backgroundColor,
-        glow: style.boxShadow,
-        animation: style.animation,
-        scales: el.getAnimations().find(a => a.animationName === style.animationName)
-          ?.effect.getKeyframes().map(frame => frame.transform),
+        width: style.width,
+        animation: style.animationName,
+        period: style.animationDuration,
+        glow: style.boxShadow !== "none",
+        frames: el.getAnimations().find(a => a.animationName === style.animationName)
+          ?.effect.getKeyframes().map(frame => [frame.transform, Number(frame.opacity)]),
       };
     };
+    // Measure the slot after its entrance, not halfway through the scale-up.
+    await expect(first.locator(".run-dot-slot")).toHaveCSS("opacity", "1");
     const regularPulse = await runningDot.evaluate(pulseStyle);
     await expect(page.locator(".run-group-toggle").first()).toHaveCSS("font-weight", "500");
     await expect(page.locator(".run-group-toggle").first()).toHaveCSS("font-size", "12px");
     await expect(page.locator(".run-group-toggle").first()).toHaveCSS("color", "rgb(128, 128, 128)");
-    assert.match(regularPulse.animation, /\bpulse-glow\b/);
-    assert.deepEqual(regularPulse.scales, ["scale(1)", "scale(1.17)", "scale(1)"]);
+    assert.deepEqual(regularPulse, {
+      width: "5px", animation: "pulse-glow", period: "1.8s", glow: true,
+      frames: [["scale(1)", 0.55], ["scale(1.2)", 1], ["scale(1)", 0.55]],
+    });
     const alignment = await page.evaluate(() => {
       const rect = selector => document.querySelector(selector).getBoundingClientRect();
       const center = selector => { const box = rect(selector); return box.left + box.width / 2; };
@@ -3471,13 +3476,10 @@ test("pinning the top running conversation keeps its title steady and remembers 
       return maxDrift;
     });
     assert.ok(titleDrift < 0.5, `pinning in place shifted the running title by ${titleDrift}px`);
-    const blueDot = first.locator('.run-pin-dot[data-pin-color="blue"].is-working');
+    const blueDot = first.locator('.run-pin-dot[data-pin-color="blue"].running-pulse');
     await expect(blueDot).toHaveCSS("background-color", swatchColor);
     const pinPulse = await blueDot.evaluate(pulseStyle);
-    assert.match(pinPulse.animation, /\bpin-pulse-glow\b/);
-    assert.deepEqual(pinPulse.scales, ["scale(0.8)", "scale(0.9)", "scale(0.8)"]);
-    await expect(blueDot).toHaveCSS("scale", "0.9");
-    assert.notEqual(pinPulse.glow, "none");
+    assert.deepEqual(pinPulse, regularPulse, "pinning changes the color but not the working marker");
     const headingOffsets = await page.evaluate(() => {
       const [pinned, today] = document.querySelectorAll('.run-group-heading');
       const title = document.querySelector('.runs-label .sidebar-section-title');
@@ -3608,7 +3610,9 @@ test("pinned conversations keep their colors through working, unread and read st
     await page.waitForTimeout(260);
     await expect(c1Pin).toHaveCSS("animation-name", "none");
     await expect(c1Pin).toHaveCSS("color", "rgb(43, 102, 229)");
-    await expect(c1Pin).not.toHaveCSS("box-shadow", "none");
+    await expect(c1Pin).toHaveCSS("box-shadow", "none");
+    await expect(c1Pin).toHaveCSS("background-color", "rgb(43, 102, 229)");
+    await expect(c1Pin).toHaveCSS("width", "8px");
 
     // 2. Hovering "Pin conversation" reveals the color submenu; selecting Coral pins c2 at index 0 with a coral pin.
     await page.locator('.run-item[data-run-id="c2"]').click({ button: "right" });
@@ -3642,35 +3646,32 @@ test("pinned conversations keep their colors through working, unread and read st
     await expect(c1Pin).toHaveCSS("color", "rgb(77, 154, 191)");
     assert.deepEqual(await cardOrder(), ["c2", "c1", "c3"], "changing color must not reorder pinned cards");
 
-    // 3b. When a pinned conversation is actively running, the pin dot itself breathes and no extra blue dot is added.
+    // 3b. A running pin breathes in its own color without a second marker.
     const c2Summary = summaries.find(s => s.runId === "c2");
     // The first poll must agree with the sidebar index, not immediately settle the Run.
     const completedC2 = snapshots.c2;
     snapshots.c2 = runningDirect(completedC2, 2);
     Object.assign(c2Summary, fixtureSummary(snapshots.c2));
     await page.reload({ waitUntil: "domcontentloaded" });
-    await page.locator('.run-item[data-run-id="c2"] .run-pin-dot.is-working').waitFor();
-    assert.equal(await page.locator('.run-item[data-run-id="c2"] .run-dot.running-pulse').count(), 0,
-      "a running pinned conversation must not render a second blue dot");
-    assert.equal(
-      await page.locator('.run-item[data-run-id="c2"] .run-pin-dot.is-working').evaluate(el => getComputedStyle(el).animationName),
-      "pin-pulse-glow",
-    );
+    await c2.locator(".run-pin-dot.running-pulse").waitFor();
+    await expect(c2.locator(".run-dot")).toHaveCount(1);
+    await expect(c2Pin).toHaveCSS("animation-name", "pulse-glow");
     snapshots.c2 = { ...completedC2, ...settledFixture("c2", 3) };
     Object.assign(c2Summary, fixtureSummary(snapshots.c2));
     const unread = c2.locator(".run-pin-dot.is-unread");
     await expect(unread).toHaveAttribute("data-pin-color", "coral");
     await expect(unread).toHaveCSS("animation-name", "none");
-    const unreadGlow = await unread.evaluate(async dot => {
-      await Promise.all(dot.getAnimations().map(animation => animation.finished));
-      return getComputedStyle(dot).boxShadow;
-    });
-    assert.notEqual(unreadGlow, "none");
+    await expect(unread).toHaveCSS("box-shadow", "none");
+    await expect(unread).toHaveCSS("background-color", "rgb(240, 144, 130)");
+    await expect(unread).toHaveCSS("width", "8px");
+    assert.equal(await unread.evaluate(el => getComputedStyle(el, "::before").content), "none");
     await expect(c2.locator(".run-dot")).toHaveCount(1);
     await unread.click();
     await expect(unread).toHaveCount(0);
     await expect(c2Pin).toHaveAttribute("data-pin-color", "coral");
-    await expect(c2Pin).toHaveCSS("box-shadow", unreadGlow);
+    await expect(c2Pin).toHaveCSS("box-shadow", "none");
+    await expect(c2Pin).toHaveCSS("background-color", "rgb(240, 144, 130)");
+    await expect(c2Pin).toHaveCSS("width", "8px");
     await expect(c2Pin).toHaveCSS("animation-name", "none");
     await page.reload({ waitUntil: "domcontentloaded" });
 
@@ -3995,7 +3996,7 @@ test("ambienthook wakes join Today and the clock slides aside for the running pu
     const unread = card.locator(".run-dot.is-unread");
     await expect(unread).toBeVisible();
     await expect.poll(() => center(clock)).toBeCloseTo(idle - 18, 1);
-    await expect.poll(async () => (await unread.boundingBox())?.width).toBeCloseTo(6.3, 1);
+    await expect.poll(async () => (await unread.boundingBox())?.width).toBeCloseTo(8, 1);
     await unread.evaluate(dot => {
       const slot = dot.closest(".run-dot-slot");
       window.unreadFrames = [];

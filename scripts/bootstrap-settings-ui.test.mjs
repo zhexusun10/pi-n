@@ -2408,7 +2408,12 @@ test("sidebar summaries seed live status and watchdogs without polling settled R
     return false;
   }, undefined, undefined, true);
   try {
-    await page.locator('[data-run-id="background"] .running-pulse').waitFor();
+    const working = page.locator('[data-run-id="background"] .running-pulse');
+    await working.waitFor();
+    assert.deepEqual(await working.evaluate(dot => {
+      const style = getComputedStyle(dot);
+      return [style.width, style.animationName, style.boxShadow !== "none"];
+    }), ["5px", "none", true], "reduced motion keeps the smaller working dot and its glow without pulsing");
     const withDotWidth = await page.locator('[data-run-id="background"] .run-title-text').evaluate(el => el.getBoundingClientRect().width);
     snapshots.background = { ...snapshots.background, ...settledFixture("background", 2), phase: "completed" };
     // No SSE change is delivered: the bounded watchdog must see completion.
@@ -2418,7 +2423,8 @@ test("sidebar summaries seed live status and watchdogs without polling settled R
     await unread.waitFor();
     assert.equal(await card.getAttribute("aria-description"), "Unread");
     assert.equal(await unread.evaluate(el => getComputedStyle(el).animationName), "none");
-    assert.notEqual(await unread.evaluate(el => getComputedStyle(el).boxShadow), "none");
+    assert.equal(await unread.evaluate(el => getComputedStyle(el).boxShadow), "none");
+    assert.equal(await unread.evaluate(el => getComputedStyle(el).width), "8px");
     const polls = calls.filter(call => call.command === "snapshot_if_changed").map(call => call.body.runId);
     assert.ok(polls.includes("background"));
     assert.ok(polls.includes("standalone"), "a running standalone Merger is watched even in completed phase");

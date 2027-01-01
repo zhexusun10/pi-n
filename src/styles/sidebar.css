@@ -590,8 +590,10 @@
   --sidebar-title-color: var(--sidebar-text-inactive);
   font-size: 14px;
   font-weight: 450;
-  /* Align card text with the headings, accounting for the drag border. */
-  padding: 4px calc(var(--sidebar-heading-inset) - var(--border-width));
+  /* Paint the drag outline as an inset shadow. Rounded hairline widths
+     must not shift the title or status slot off the heading grid. */
+  padding: 4px var(--sidebar-heading-inset);
+  border: 0 solid transparent;
   height: var(--sidebar-card-height);
 }
 
@@ -600,10 +602,9 @@
   display: flex;
   align-items: center;
   border-radius: var(--radius-compact);
-  border: var(--border-width) solid transparent;
   background: transparent;
   cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: background 0.15s ease, box-shadow 0.15s ease;
   position: relative;
   width: min(var(--sidebar-content-width, 230px), 100%);
   min-width: 0;
@@ -907,12 +908,8 @@
   margin-top: 6px;
 }
 
-.context-menu-pin-swatch,
-.run-pin-dot {
-  background: currentColor;
-}
-
 .context-menu-pin-swatch {
+  background: currentColor;
   display: inline-block;
   width: 8px;
   height: 8px;
@@ -923,27 +920,22 @@
 
 :is(.context-menu-pin-swatch, .run-pin-dot).is-color-accent {
   color: var(--blue-accent-color);
-  --pin-glow: rgb(var(--blue-accent-rgb) / 55%);
 }
 
 :is(.context-menu-pin-swatch, .run-pin-dot).is-color-black {
   color: var(--pin-neutral, #18181B);
-  --pin-glow: rgb(var(--neutral-ink-rgb) / 35%);
 }
 
 :is(.context-menu-pin-swatch, .run-pin-dot).is-color-coral {
   color: var(--pi-coral, #F09082);
-  --pin-glow: rgba(240, 144, 130, 0.55);
 }
 
 :is(.context-menu-pin-swatch, .run-pin-dot).is-color-blue {
   color: var(--pi-blue, #4D9ABF);
-  --pin-glow: rgba(77, 154, 191, 0.55);
 }
 
 :is(.context-menu-pin-swatch, .run-pin-dot).is-color-yellow {
   color: var(--pi-yellow, #F1BE58);
-  --pin-glow: rgba(241, 190, 88, 0.55);
 }
 
 .context-menu-item:hover:not(:disabled) .context-menu-pin-swatch,

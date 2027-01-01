@@ -9,6 +9,9 @@ import { registerFrontendAudit, deferred, waitFor, catalog } from "./fixtures/fr
 
 const { ui } = registerFrontendAudit(import.meta.url);
 
+// A restored transcript also carries data-run-id on each execution.
+const runCard = (page, id) => page.locator(`.run-item[data-run-id="${id}"]`);
+
 test("node follow-ups keep records expanded and continue completed nodes", { timeout: 45_000 }, async () => {
   const config = { repository: "/a", model: "test/old", thinkingLevel: "medium", maxParallel: 2, maxFeedback: 3, autoApprove: false };
   const execution = attempt => ({ id: `record-${attempt}`, node: "task", status: "completed", revision: attempt, attempt,
@@ -66,7 +69,7 @@ test("node follow-ups keep records expanded and continue completed nodes", { tim
   };
   const openNode = async (page, firstVisit = false) => {
     const composer = page.locator(".pane-bottom-chat textarea");
-    await page.locator('[data-run-id="record-run"]').click();
+    await runCard(page, "record-run").click();
     if (firstVisit) await composer.fill(plannerDraft);
     else assert.equal(await composer.inputValue(), plannerDraft, "the Planner keeps its own draft");
     await page.locator('[data-node-id="task"]').click();
@@ -187,7 +190,7 @@ for (const [planType, publicationPhase] of [["graph", null], ["serial", null], [
     const page = await context.newPage(); page.setDefaultTimeout(10_000);
     page.on("pageerror", error => errors.push(String(error)));
     const openNode = async () => {
-      await page.locator('[data-run-id="queue-run"]').click();
+      await runCard(page, "queue-run").click();
       if (planType === "graph") await page.locator('[data-node-id="task"]').click();
       if (publicationPhase && current.executions.length > 1) {
         const firstRecord = page.locator('.session-label-toggle[aria-expanded="false"]').filter({ hasText: "#1" });
@@ -337,7 +340,7 @@ for (const planType of ["graph", "serial"]) {
     const page = await context.newPage(); page.setDefaultTimeout(10_000);
     page.on("pageerror", error => errors.push(String(error)));
     const open = async () => {
-      await page.locator('[data-run-id="edit-steer-run"]').click();
+      await runCard(page, "edit-steer-run").click();
       if (planType === "graph") await page.locator('[data-node-id="task"]').click();
       await page.getByText("Original agent response", { exact: true }).waitFor();
     };
@@ -526,7 +529,7 @@ async function stopFixture(t, { direct = false, nodes = ["task"], merger, behavi
   const page = await context.newPage(); page.setDefaultTimeout(10_000);
   page.on("pageerror", error => errors.push(String(error)));
   const composer = page.locator(".pane-bottom-chat textarea");
-  const card = page.locator('[data-run-id="pause-steer-run"]');
+  const card = runCard(page, "pause-steer-run");
   const open = () => card.click();
   const interrupt = () => page.getByRole("button", { name: "Click to interrupt execution", exact: true }).click();
   const draft = value => page.waitForFunction(value => document.querySelector(".pane-bottom-chat textarea")?.value === value, value);
@@ -1340,7 +1343,7 @@ test("Direct Stop rejection leaves the queue alone; a delayed receipt follows it
   await waitFor(() => recoveries.length === 1);
   assert.deepEqual([recoveries[0].body.node, recoveries[0].body.executionId], ["task", live.id]);
   await composer.fill("typed while waiting");
-  await page.locator('[data-run-id="other"]').click();
+  await runCard(page, "other").click();
   await page.locator(".chat-messages-stream", { hasText: "Another Run" }).waitFor();
   await composer.fill("other draft");
   await recoveries[0].reply(withdraw(live, first, second));
@@ -1392,7 +1395,7 @@ test("Direct Stop returns one draft when recovery overtakes a detached send repl
   const queued = steer(worker, text, "queued", send.body.requestId);
   const sent = structuredClone(current);
   // The Run has accepted the send, but its HTTP reply is still held.
-  await page.locator('[data-run-id="other"]').click();
+  await runCard(page, "other").click();
   await page.locator(".chat-messages-stream", { hasText: "Another Run" }).waitFor();
   await open();
   await page.locator(".queued-steer-message", { hasText: text }).waitFor();
@@ -1567,7 +1570,7 @@ test("a partially loaded transcript never rolls back a repeated consumed steer",
   page.on("pageerror", error => errors.push(String(error)));
   try {
     await page.goto(ui.origin, { waitUntil: "networkidle" });
-    await page.locator('[data-run-id="tail-steer-run"]').click();
+    await runCard(page, "tail-steer-run").click();
     await page.locator('[data-node-id="task"]').click();
     await page.getByText("Tail visible reply", { exact: true }).waitFor();
     await page.waitForTimeout(200);
@@ -1650,7 +1653,7 @@ test("late node sends and edits cannot overwrite another workspace or its compos
   page.on("pageerror", error => errors.push(String(error)));
   try {
     await page.goto(ui.origin, { waitUntil: "networkidle" });
-    await page.locator('[data-run-id="a"]').click();
+    await runCard(page, "a").click();
     await page.locator(".chat-messages-stream", { hasText: "Alpha original" }).waitFor();
     const composer = page.locator(".pane-bottom-chat textarea");
     await composer.fill("Retryable follow-up");
@@ -1659,7 +1662,7 @@ test("late node sends and edits cannot overwrite another workspace or its compos
     assert.equal(await composer.inputValue(), "Retryable follow-up");
     assert.ok(!(await page.locator(".chat-messages-stream").innerText()).includes("Retryable follow-up"));
     await page.reload();
-    await page.locator('[data-run-id="a"]').click();
+    await runCard(page, "a").click();
     assert.equal(await composer.inputValue(), "Retryable follow-up", "a rejected send remains a draft after reload");
     await composer.press("Enter");
     await waitFor(() => controls === 2);
@@ -1668,7 +1671,7 @@ test("late node sends and edits cannot overwrite another workspace or its compos
     await page.locator(".landing-screen").waitFor();
     await page.waitForFunction(() => !document.querySelector(".chat-messages-stream"));
     assert.equal(await page.locator(".run-item.chosen").count(), 0);
-    await page.locator('[data-run-id="b"]').click();
+    await runCard(page, "b").click();
     await page.locator(".chat-messages-stream", { hasText: "Beta original" }).waitFor();
     await composer.fill("Beta draft");
     sendGate.resolve();
@@ -1680,7 +1683,7 @@ test("late node sends and edits cannot overwrite another workspace or its compos
     await page.locator(".project-workspace-item", { hasText: "Alpha" }).click();
     await page.locator(".landing-screen").waitFor();
     await page.waitForFunction(() => !document.querySelector(".chat-messages-stream"));
-    await page.locator('[data-run-id="a"]').click();
+    await runCard(page, "a").click();
     await page.locator(".chat-messages-stream", { hasText: "Alpha original" }).waitFor();
     await page.locator(".chat-user-message-card-wrapper").first().hover();
     await page.locator(".chat-message-edit-btn").first().click();
@@ -1691,7 +1694,7 @@ test("late node sends and edits cannot overwrite another workspace or its compos
     await page.locator(".project-workspace-item", { hasText: "Beta" }).click();
     await page.locator(".landing-screen").waitFor();
     await page.waitForFunction(() => !document.querySelector(".chat-messages-stream"));
-    await page.locator('[data-run-id="b"]').click();
+    await runCard(page, "b").click();
     await page.locator(".chat-messages-stream", { hasText: "Beta original" }).waitFor();
     await composer.fill("Beta next draft");
     editGate.resolve();
@@ -1844,7 +1847,7 @@ for (const scenario of ["publication", "node", "failed-handoff"]) {
       await page.getByText("Initial merger output", { exact: true }).waitFor();
     };
     const openMerger = async () => {
-      await page.locator(`[data-run-id="${current.runId}"]`).click();
+      await runCard(page, current.runId).click();
       await page.locator(cardSelector).click();
       await showInitialOutput();
     };

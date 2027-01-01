@@ -530,18 +530,17 @@
   text-align: left;
   margin-bottom: var(--run-card-gap);
   border-radius: var(--radius-compact);
-  border: var(--border-width) solid transparent;
   background: transparent;
   color: var(--text-primary);
   cursor: pointer;
-  transition: background 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: background 0.15s ease, box-shadow 0.15s ease;
   position: relative;
 }
 
 /* Remove the color properties so even a fade already in progress stops
    on Home's first frame. A zero duration only affects new transitions. */
 :where(.landing-active) .run-item:not(:hover, .chosen, [aria-pressed]) {
-  transition-property: border-color, box-shadow;
+  transition-property: box-shadow;
 }
 
 :where(.landing-active) .run-item:not(:hover, .chosen, [aria-pressed]) .run-title-text {
@@ -647,50 +646,30 @@
 }
 
 .run-dot {
-  height: 6px;
-  width: 6px;
+  flex: none;
+  width: 8px;
+  height: 8px;
   border-radius: 50%;
-  flex-shrink: 0;
-  transition: background-color 0.18s ease, box-shadow 0.18s ease;
+  color: var(--running-pulse-color);
+  background: currentColor;
+  transition: color 0.18s ease;
 }
 
-.run-dot:not(.run-pin-dot) {
-  background: var(--running-pulse-color);
+.run-dot.running-pulse {
+  width: 5px;
+  height: 5px;
+  box-shadow: 0 0 6px color-mix(in srgb, currentColor 24%, transparent);
 }
 
-.run-dot.run-pin-dot,
-.run-dot.is-unread {
-  width: 7px;
-  height: 7px;
-  box-shadow: 0 0 5px 1px color-mix(in srgb, var(--pin-glow, var(--running-pulse-glow)) 25%, transparent);
-}
-
-.run-dot-slot :is(.run-pin-dot, .is-unread) {
-  scale: 0.9;
-}
-
-.run-dot.running-pulse,
-.run-dot.run-pin-dot.is-working {
-  box-shadow: 0 0 6px color-mix(in srgb, var(--pin-glow, var(--running-pulse-glow)) 60%, transparent);
-  animation: pulse-glow 2s infinite ease-in-out;
-}
-
-.run-dot.run-pin-dot.is-working {
-  animation-name: pin-pulse-glow;
-}
-
-@keyframes pin-pulse-glow {
-
-  0%,
-  100% {
-    transform: scale(0.8);
-    opacity: 0.78;
+@media (prefers-reduced-motion: no-preference) {
+  .run-dot.running-pulse {
+    animation: pulse-glow 1.8s infinite ease-in-out;
   }
+}
 
-  50% {
-    transform: scale(0.9);
-    opacity: 1;
-  }
+@keyframes pulse-glow {
+  0%, 100% { transform: scale(1); opacity: 0.55; }
+  50% { transform: scale(1.2); opacity: 1; }
 }
 
 .projects-list.is-dragging,
@@ -741,29 +720,15 @@
   z-index: 20;
   cursor: grabbing;
   background: var(--bg-canvas, #FFFFFF);
-  border-color: var(--border-hover, #CBD5E1);
-  box-shadow: 0 0 var(--drag-shadow-bleed) rgb(var(--shadow-rgb) / 0.10), 0 0 3px rgb(var(--shadow-rgb) / 0.05);
-  transition: box-shadow 0.15s ease, border-color 0.15s ease;
+  box-shadow: inset 0 0 0 var(--border-width) var(--border-hover),
+    0 0 var(--drag-shadow-bleed) rgb(var(--shadow-rgb) / 0.10), 0 0 3px rgb(var(--shadow-rgb) / 0.05);
+  transition: box-shadow 0.15s ease;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .projects-list.is-dragging .project-workspace-item:not(.is-drag-source),
   .runs-list.is-dragging .run-item:not(.is-drag-source) {
     transition: none !important;
-  }
-}
-
-@keyframes pulse-glow {
-
-  0%,
-  100% {
-    transform: scale(1);
-    opacity: 0.78;
-  }
-
-  50% {
-    transform: scale(1.17);
-    opacity: 1;
   }
 }
 
@@ -813,9 +778,10 @@
   justify-content: flex-start;
   gap: 8px;
   flex: 1;
-  padding: 7px calc(var(--sidebar-heading-inset) - var(--border-width));
+  padding: 7px var(--sidebar-heading-inset);
   border-radius: var(--radius-compact);
-  border: var(--border-width) solid transparent;
+  border: 0;
+  border-block: var(--border-width) solid transparent;
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;

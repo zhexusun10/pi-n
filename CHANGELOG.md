@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Press Cmd+F or Ctrl+F to find text in the current conversation and jump between highlighted matches. The search bar keeps the same rounded corners as sidebar cards even when the sidebar is hidden. Press Cmd+N or Ctrl+N to start a new conversation.
-- Added a static Pixel field Home background with colored squares sized to one cell of the sidebar logo and evenly shaded gray dots that thin toward the edges. The three colors are balanced, with any extra squares blue or coral.
+- Added a static Pixel field Home background with colored squares sized to one cell of the sidebar logo and evenly shaded gray dots that thin toward the edges. The pattern extends farther into the lower left and fades toward the lower right. The three colors are balanced, with any extra squares blue or coral.
 - Turn on **Hide Home text** for any Home background to hide the headline and subtitle without moving the composer.
 - Drop or choose a single file for Home backgrounds, including animated images, muted looping videos, HTTPS shortcuts and self-contained code. Desktop now runs HTML and Canvas backgrounds in an isolated frame.
 - Piⁿ reopens the conversation you were viewing when you quit. If you left on Home, it stays on Home.
@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Compact controls and cards match the workbench in both desktop and web clients: 11px corners on macOS and 8px on Windows and Linux.
 - Softened the fade at the top of macOS conversations and extended it to 39px without changing the titlebar drag area.
 - New live activity summaries fade and slide up with the same timing as their text and icon updates.
+- Sidebar unread and pinned dots are now the same size, slightly larger and without a glow. Working dots breathe between 5 and 6 px over 1.8 seconds, or stay still with reduced motion.
 - Sidebar running dots now grow and fade in over 160ms, matching the unread dot’s exit.
 - Grouped Desktop settings in a single panel above the Accent color and Home background previews, previously under UI.
 - Removed Animated paths. Home now offers Tri-color grid, Pixel field and Custom.
@@ -29,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Follow-up and queued messages now grow smoothly into place without briefly expanding past their final size.
 - Opening a sent message for editing on macOS no longer shifts the conversation down when scrolled to the bottom.
 - Background Code Mode launch receipts now show the requested timeout in seconds, just like Bash. Truncated results again include the `read with offset/limit` hint next to the full log path.
 - Editing a Direct message immediately after reopening a conversation no longer fails if Pi is still starting its background session.

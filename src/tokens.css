@@ -59,7 +59,6 @@
   --blue-accent-rgb: 43 102 229; /* #2B66E5 */
   --blue-accent-color: rgb(var(--blue-accent-rgb));
   --blue-accent-hover: color-mix(in srgb, var(--blue-accent-color) 85%, black);
-  --blue-accent-pulse-glow: rgb(var(--blue-accent-rgb) / 0.4);
   --brand-default: var(--blue-accent-color);
   --brand-hover: var(--blue-accent-hover);
   --brand-active: color-mix(in srgb, var(--blue-accent-color) 72%, black);
@@ -150,7 +149,6 @@
   --composer-banner-border: rgba(59, 130, 246, 0.25);
   --composer-banner-shadow: 0 1px 4px rgb(var(--shadow-rgb) / 0.08);
   --running-pulse-color: var(--brand-default);
-  --running-pulse-glow: var(--blue-accent-pulse-glow);
   --running-card-rgb: 59 130 246;
   --running-status-color: #3B82F6;
   --selected-node-shadow: 0 0 0 var(--task-node-ring-width, 3px) var(--brand-subtle), 0 4px 12px rgb(var(--shadow-rgb) / 0.1);
@@ -195,7 +193,6 @@
   --composer-banner-border: rgb(var(--black-accent-rgb) / 0.18);
   --composer-banner-shadow: 0 1px 4px rgb(var(--shadow-rgb) / 0.07);
   --running-pulse-color: var(--brand-default);
-  --running-pulse-glow: rgb(var(--black-accent-rgb) / 0.24);
   --running-card-rgb: var(--black-accent-rgb);
   --running-status-color: var(--brand-default);
   --selected-node-shadow: 0 0 0 var(--task-node-ring-width, 3px) rgb(var(--black-accent-rgb) / 0.09), 0 4px 12px rgb(var(--shadow-rgb) / 0.1);
@@ -226,7 +223,6 @@
   --composer-accent-border: var(--brand-border);
   --composer-banner-border: rgb(var(--custom-accent-rgb, var(--blue-accent-rgb)) / 0.25);
   --running-pulse-color: var(--brand-default);
-  --running-pulse-glow: rgb(var(--custom-accent-rgb, var(--blue-accent-rgb)) / 0.4);
   --running-card-rgb: var(--custom-accent-rgb, var(--blue-accent-rgb));
   --running-status-color: var(--brand-default);
 }
@@ -333,6 +329,5 @@
   --brand-ring: var(--brand-tint);
   --user-bubble-bg: var(--brand-subtle);
   --user-bubble-border: var(--brand-border);
-  --running-pulse-glow: rgb(var(--custom-accent-dark-rgb) / 0.4);
   --running-card-rgb: var(--custom-accent-dark-rgb);
 }

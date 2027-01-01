@@ -1126,7 +1126,6 @@
 
 /* Pause decorative animations while the document is hidden. */
 :root.window-inactive .run-dot.running-pulse,
-:root.window-inactive .run-dot.run-pin-dot.is-working,
 :root.window-inactive .thinking-icon-box.pulse,
 :root.window-inactive .react-flow__edge.animated path,
 :root.window-inactive .sidebar-skeleton-item::after,

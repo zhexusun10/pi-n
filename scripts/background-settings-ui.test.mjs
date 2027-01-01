@@ -1092,9 +1092,17 @@ test("home background saves only after acceptance, persists, and preserves the a
       `only coral and blue may have an extra square: ${distribution.colors}`);
     assert.ok(Math.min(...distribution.thirds) > Math.max(...distribution.thirds) / 3,
       "colored pixels reach across the canvas, including the right third");
+    const assertHomeTextColor = async () => {
+      const inputColor = await page.locator(".landing-screen textarea").evaluate(el => getComputedStyle(el).color);
+      const colors = await homeText.locator(".landing-title, .landing-subtitle, .landing-subtitle-key, .landing-brand-mark path")
+        .evaluateAll(nodes => nodes.map(node => node.matches("path") ? getComputedStyle(node).fill : getComputedStyle(node).color));
+      assert.deepEqual([...new Set(colors)], [inputColor], "Home text and logo match composer text");
+    };
+    await assertHomeTextColor();
     await page.locator(".sidebar-theme-btn").click();
     await page.waitForFunction(() => document.documentElement.classList.contains("dark"));
     assert.equal(await pixelLayer.evaluate(backgroundColor), await sidebarColor());
+    await assertHomeTextColor();
     await page.locator(".sidebar-theme-btn").click();
     await page.waitForFunction(() => !document.documentElement.classList.contains("dark"));
 

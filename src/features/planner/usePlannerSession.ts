@@ -15,7 +15,7 @@ type PlannerInputs = RunContext & Pick<RunForeground, "busy" | "setError"> & {
   plannerQueries: PlannerQueries;
 };
 
-export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, isInitialViewReady: boolean) {
+export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, recoverPlanner: boolean) {
   const { config, snapshots, plannerQueries, busy, setError, index, workbench } = inputs;
   const { setGoal, setSelected, setRouteType, active, backendPlanning } = workbench;
   const [isPlanning, setIsPlanning] = useState(false);
@@ -39,7 +39,7 @@ export function usePlannerSession(state: Snapshot, inputs: PlannerInputs, isInit
   // replace the committed topology if execution resumed while it streamed.
   liveWorkRef.current = active;
   const { recoveredPlanning, detachPlanningRecovery } = useStartupPlannerRecovery({
-    state, snapshots, plannerQueries, recovery: planningRecovery, repository: config.repository, ready: isInitialViewReady, busy, isPlanning,
+    state, snapshots, plannerQueries, recovery: planningRecovery, repository: config.repository, ready: recoverPlanner, busy, isPlanning,
     onSelect(snapshot, switched) {
       if (switched) setSelected("");
       setGoal(snapshot.originalGoal);

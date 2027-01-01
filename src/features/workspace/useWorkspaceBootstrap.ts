@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { t } from "../../i18n";
 import { plannerRunning, runHasActiveExecutions } from "../../lib/runPhase";
 import { applyModelConfig } from "../../modelConfig";
+import { readStorageString, runStorageKey, writeStorageString } from "../../services/appStorage";
 import { DesktopBackendError } from "../../services/apiErrors";
 import { projectionReadStart } from "../../services/observationOrder";
 import { deduceRouteType } from "../../services/executionRoute";
@@ -15,10 +16,11 @@ import { settingsApi } from "../../services/backend/settings";
 import { isRemoteWorkbench } from "../../services/desktopPlatform";
 import { followConversationCatalog } from "./conversationCatalog";
 import { snapshotBelongsToWorkspace, workspaceKey } from "../../services/workspaceConversations";
-import { emptySnapshot, type HostPreflight } from "../../types";
+import { emptySnapshot, type HostPreflight, type Snapshot } from "../../types";
 import type { RunForeground } from "../../hooks/useRunForeground";
 import type { RunContext } from "../conversation/application/runPublication";
 import type { PlannerSession } from "../planner/usePlannerSession";
+import type { ConversationSession } from "../conversation/useConversationSession";
 import type { ConversationWorkbench } from "../conversation/useConversationWorkbench";
 import type { Settings } from "../settings/useSettings";
 import type { WorkspaceStore } from "./workspaceStore";
@@ -27,13 +29,28 @@ function bootstrapError(error: unknown): string {
   return error instanceof DesktopBackendError ? error.message : String(error);
 }
 
-type BootstrapInputs = Pick<RunContext, "snapshots" | "index"> & Pick<RunForeground, "retire" | "setError"> & {
+type StartupView = "pending" | "home" | "ready";
+const lastConversationKey = (dataPath: string) => runStorageKey("pi_n_last_conversation", dataPath);
+
+export function useStartupView(dataPath: string, runId: string) {
+  const [view, setView] = useState<StartupView>("pending");
+  // Native quit need not fire pagehide. Mirror committed selections, never the
+  // temporary landing screen while bootstrap or a restore read is in flight.
+  useLayoutEffect(() => {
+    if (view !== "pending") writeStorageString(lastConversationKey(dataPath), runId.startsWith("pending-") ? "" : runId);
+  }, [view, dataPath, runId]);
+  return { ready: view !== "pending", recoverPlanner: view === "ready", setView };
+}
+
+type BootstrapInputs = Pick<RunContext, "snapshots" | "index"> & Pick<RunForeground, "retire" | "setError" | "runNavigation"> & {
+  beginNavigation: () => void;
   workbench: Pick<ConversationWorkbench, "setRouteType" | "setGoal" | "setSelected">;
 };
 
 export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Settings, inputs: BootstrapInputs,
-  planningRecovery: PlannerSession["planningRecovery"], resetSessionMessages: () => void, setIsInitialViewReady: (ready: boolean) => void) {
-  const { snapshots, index, setError, retire } = inputs;
+  planningRecovery: PlannerSession["planningRecovery"], session: Pick<ConversationSession, "resetSessionMessages" | "forgetRuns">,
+  setView: (view: StartupView) => void) {
+  const { snapshots, index, setError, retire, runNavigation, beginNavigation } = inputs;
   const { acceptedSettingsRef, isBootstrapReady, setConfig, snapshotModelConfig } = settings;
   const { setRouteType, setGoal, setSelected } = inputs.workbench;
   const setState = snapshots.updateView;
@@ -54,8 +71,10 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
   const currentSelection = useStableCallback(() => ({
     repository: settings.config.repository, repoInfo: settings.repoInfo, discover: false,
   }));
+  // Drafts belong to the data path installed by bootstrap, not the first paint.
+  const forgetMissingRun = useStableCallback((id: string) => session.forgetRuns(new Set([id])));
   const load = useStableCallback(async (signal: AbortSignal) => {
-    setIsInitialViewReady(false);
+    setView("pending");
     const scope = planningRecovery.begin();
     const acceptedAtStart = acceptedSettingsRef.current;
     const started = snapshots.capture();
@@ -68,7 +87,7 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
     const { repository: activeRepo, repoInfo, discover } = restoreView
       ? workspace.restore(data.repositoryInfo, data.config.repository, isRemoteWorkbench() ? data.conversations : undefined)
       : currentSelection();
-    const { accepted, next } = settings.restore(data, activeRepo, repoInfo, acceptedAtStart);
+    const { accepted, next, dataPath } = settings.restore(data, activeRepo, repoInfo, acceptedAtStart);
     // A retry may have overlapped an edit attempt that was rejected only
     // because settings were still loading. Do not leave that stale error up.
     setError(previous => previous === t("正在加载后端设置，请稍后重试；若加载失败，请在侧边栏重试。") ? "" : previous);
@@ -91,29 +110,20 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
     if (!restoreView) {
       const selected = snapshotModelConfig(snapshots.getView(), activeRepo);
       if (!accepted && selected) setConfig(prev => applyModelConfig(prev, selected));
-      setIsInitialViewReady(true);
+      setView("ready");
       return;
     }
     const { workspaceRuns, archivedRuns } = index.getSnapshot();
     const currentRuns = workspaceRuns[workspaceKey(activeRepo)] ?? [];
-    const isActivelyRunning = Boolean(
-      data.snapshot.runId &&
-      data.snapshot.phase === "running" &&
-      runHasActiveExecutions(data.snapshot) &&
-      activeRepo &&
-      snapshotBelongsToWorkspace(data.snapshot, activeRepo) &&
-      currentRuns.includes(data.snapshot.runId) && !archivedRuns.includes(data.snapshot.runId)
-    );
-    const isActivelyPlanning = Boolean(
-      data.snapshot.runId &&
-      (data.snapshot.phase === "planning" || plannerRunning(data.snapshot)) &&
-      activeRepo &&
-      snapshotBelongsToWorkspace(data.snapshot, activeRepo)
-    );
-
-    if (isActivelyRunning || isActivelyPlanning) {
-      const selected = snapshots.selectRead(data.snapshot, since, s => snapshotBelongsToWorkspace(s, activeRepo));
-      if (!selected) { setIsInitialViewReady(true); return; }
+    const visible = (id: string) => currentRuns.includes(id) && !archivedRuns.includes(id);
+    // An empty hint means Home. Only a first visit without a saved choice
+    // lets the backend's active Run or Planner discovery pick the foreground.
+    const saved = readStorageString(lastConversationKey(dataPath));
+    const resume = saved && visible(saved) && !data.unavailableConversationIds?.includes(saved) ? saved : null;
+    const { snapshot } = data;
+    const belongs = (candidate: Snapshot) => snapshotBelongsToWorkspace(candidate, activeRepo);
+    const running = (candidate: Snapshot) => candidate.phase === "running" && runHasActiveExecutions(candidate);
+    const select = (selected: Snapshot) => {
       setRouteType(deduceRouteType(selected));
       setGoal(selected.originalGoal);
       setSelected("");
@@ -121,21 +131,41 @@ export function useWorkspaceBootstrap(workspace: WorkspaceStore, settings: Setti
       if (!accepted && conversationConfig) {
         setConfig(prev => applyModelConfig(prev, conversationConfig));
       }
+      if (running(selected) && selected.planType === "graph") {
+        void planningRecovery.restore(planningRecovery.begin(activeRepo), selected);
+      }
+    };
+    const recoverActive = saved === null && (
+      (running(snapshot) && visible(snapshot.runId)) || snapshot.phase === "planning" || plannerRunning(snapshot)
+    );
+    if (snapshot.runId && belongs(snapshot) && (snapshot.runId === resume || recoverActive)) {
+      const selected = snapshots.selectRead(snapshot, since, belongs);
+      if (selected) select(selected);
     } else {
-      if (data.snapshot.runId) snapshots.commit(data.snapshot, { since, view: "background" });
-      // Opening the UI must not reset or delete another Run's checkout.
-      setState(emptySnapshot);
-      setRouteType("undecided");
-      setGoal("");
-      setSelected("");
-      resetSessionMessages();
+      if (snapshot.runId) snapshots.commit(snapshot, { since, view: "background" });
+      if (resume) {
+        // Let sidebar navigation and New conversation supersede a slow read.
+        setIsSidebarReady(true);
+        beginNavigation();
+        await runNavigation.open(resume, {
+          repository: activeRepo,
+          stillRelevant: () => !signal.aborted && planningRecovery.current(scope),
+          onSelect: select,
+          onForeignOwner: index.recordRunToWorkspace,
+          onMissing: forgetMissingRun,
+          onError: setError,
+        });
+        if (signal.aborted) return;
+      } else {
+        // Opening the UI must not reset or delete another Run's checkout.
+        setState(emptySnapshot);
+        setRouteType("undecided");
+        setGoal("");
+        setSelected("");
+        session.resetSessionMessages();
+      }
     }
-
-    const targetRepo = activeRepo || data.config.repository || data.repositoryInfo?.path;
-    if (targetRepo && isActivelyRunning && data.snapshot.planType === "graph") {
-      void planningRecovery.restore(planningRecovery.begin(targetRepo), data.snapshot);
-    }
-    setIsInitialViewReady(true);
+    setView(saved !== null && !snapshots.getView().runId ? "home" : "ready");
   });
 
   const initialize = useCallback(async () => {

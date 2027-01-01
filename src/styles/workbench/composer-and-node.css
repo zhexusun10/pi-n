@@ -336,18 +336,26 @@
   content: "";
   position: absolute;
   inset: 0 var(--scrollbar-size) auto;
-  height: var(--workbench-titlebar-inset, 20px);
   z-index: 10;
   pointer-events: none;
-  background: linear-gradient(var(--fade-direction, to bottom), var(--bg-surface), transparent);
-  -webkit-backdrop-filter: blur(4px);
-  backdrop-filter: blur(4px);
-  -webkit-mask-image: linear-gradient(var(--fade-direction, to bottom), black, transparent);
-  mask-image: linear-gradient(var(--fade-direction, to bottom), black, transparent);
+  -webkit-backdrop-filter: blur(var(--fade-blur));
+  backdrop-filter: blur(var(--fade-blur));
+  -webkit-mask-image: var(--fade-mask);
+  mask-image: var(--fade-mask);
+}
+
+.has-desktop-titlebar .is-tauri-macos .initial-query-view:has(> .initial-query-scroll:first-child)::after {
+  /* Let the mask alone ease the tint and blur beyond the 26px drag strip. */
+  height: 39px;
+  background: color-mix(in srgb, var(--bg-surface) 85%, transparent);
+  --fade-blur: 2px;
+  --fade-mask: linear-gradient(to bottom, black, rgb(0 0 0 / 70%) 33%, rgb(0 0 0 / 25%) 67%, transparent);
 }
 
 .initial-query-view:has(> .initial-query-scroll)::before {
-  --fade-direction: to top;
+  background: linear-gradient(to top, var(--bg-surface), transparent);
+  --fade-blur: 4px;
+  --fade-mask: linear-gradient(to top, black, transparent);
   top: auto;
   bottom: 0;
   height: 20px;

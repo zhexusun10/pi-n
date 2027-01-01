@@ -744,6 +744,37 @@ test("clicking a collapsed card summary strip always expands downward without sh
   } finally { await context.close(); }
 });
 
+test("a new live summary enters once with the label timing, not on history remount", { timeout: 30_000 }, async () => {
+  const { page, context, errors } = await fixture("planner&cards=1&settled=0");
+  try {
+    await page.getByTestId("collapse-cards-trigger").click();
+    const trigger = page.getByTestId("activity-summary-trigger");
+    await expect(trigger).toHaveCount(2);
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    await page.reload();
+    await page.locator(".initial-query-scroll.conversation-ready").waitFor();
+    const command = { id: "new-command", type: "tool_call", toolName: "bash", status: "running", animateAppear: true };
+    const show = item => page.evaluate(async item => {
+      window.changesAudit.setPlannerItems([]);
+      while (document.querySelector(".activity-summary-trigger")) await new Promise(requestAnimationFrame);
+      window.changesAudit.setPlannerItems([item]);
+      while (!document.querySelector(".activity-summary-trigger")) await new Promise(requestAnimationFrame);
+      const header = document.querySelector(".activity-summary-trigger").parentElement;
+      return header.getAnimations().map(({ effect }) => ({
+        duration: effect.getTiming().duration,
+        opacity: effect.getKeyframes().map(frame => Number(frame.opacity)),
+        transform: effect.getKeyframes().map(frame => frame.transform),
+      }));
+    }, item);
+    assert.deepEqual(await show(command), [{ duration: 180, opacity: [0, 1], transform: ["translateY(4px)", "none"] }]);
+    assert.deepEqual(await show(command), []);
+    assert.deepEqual(await show({ ...command, id: "history-command", animateAppear: false }), []);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    assert.deepEqual(await show({ ...command, id: "reduced-command" }), []);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("live summary updates glide to the new width without replaying on mount or with reduced motion", { timeout: 30_000 }, async () => {
   const { page, context, errors } = await fixture("planner&cards=1&settled=0");
   try {

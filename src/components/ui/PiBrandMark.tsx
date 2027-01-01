@@ -1,5 +1,14 @@
 import React from "react";
 
+const VIEW_WIDTH = 428;
+const VIEW_HEIGHT = 352;
+export const SIDEBAR_MARK_SIZE = { width: 23, height: 19 } as const;
+// The blue tetromino and the other colored paths share an 88-unit grid.
+export const SIDEBAR_MARK_UNIT = 88 * Math.min(
+  SIDEBAR_MARK_SIZE.width / VIEW_WIDTH,
+  SIDEBAR_MARK_SIZE.height / VIEW_HEIGHT,
+);
+
 interface PiBrandMarkProps {
   width?: number;
   height?: number;
@@ -22,7 +31,7 @@ export const PiBrandMark: React.FC<PiBrandMarkProps> = ({
     className={className}
     width={width}
     height={height}
-    viewBox="42 80 428 352"
+    viewBox={`42 80 ${VIEW_WIDTH} ${VIEW_HEIGHT}`}
     aria-hidden="true"
     focusable="false"
   >

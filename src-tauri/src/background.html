@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>body{margin:0}iframe{position:fixed;inset:0;width:100%;height:100%;border:0}</style>
+<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" tabindex="-1" allow="autoplay 'none'; camera 'none'; microphone 'none'; geolocation 'none'"></iframe>
+<script>
+  const frame = document.querySelector("iframe");
+  let ready = false;
+  addEventListener("message", ({source, data}) => {
+    if (self === top || source !== parent) return;
+    if (ready) {
+      if (location.pathname === "/code" && data?.type === "background-pointer") {
+        frame.contentWindow.postMessage(data, "*");
+      }
+      return;
+    }
+    if (location.pathname === "/web" && data?.url?.startsWith("https://")) {
+      frame.src = data.url;
+    } else if (location.pathname === "/code" && typeof data?.html === "string") {
+      frame.srcdoc = data.html;
+    } else return;
+    ready = true;
+  });
+</script>

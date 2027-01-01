@@ -17,14 +17,14 @@ import { providerAuth } from "./services/providerAuth";
 import { ComposerModels } from "./features/conversation/composerModels";
 import { useWorkbenchSession, WorkbenchSessionContext } from "./hooks/useWorkbenchSession";
 import { landingDraftKey } from "./services/landingDraft";
-import { applyAccentColor, useAccentColor, useCompileModeHidden, useCustomAccentHex, useCustomAccentSecondaryHex, useCustomLandingBackground, useLandingBackground } from "./services/displayPreferences";
+import { applyAccentColor, useAccentColor, useCompileModeHidden, useCustomAccentHex, useCustomAccentSecondaryHex } from "./services/displayPreferences";
 import { DesktopTitlebar, useDesktopTitlebar } from "./components/layout/DesktopTitlebar";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { ConversationBranches } from "./components/ConversationBranches";
 import { SessionLandingView } from "./components/views/LandingView";
 import { SubmissionErrorContext, WorkspaceBannerContext } from "./components/ui/prompt-input/shared";
 import { lazySurface } from "./components/ui/lazySurface";
-import { FloatingPathsBackground } from "./components/ui/floating-paths";
+import { LandingBackground } from "./components/ui/LandingBackground";
 import { TerminalDockBoundary } from "./components/terminal/TerminalDockBoundary";
 import { WorkspaceTerminalContext } from "./hooks/useWorkspaceTerminals";
 import { useAppUpdater } from "./hooks/useAppUpdater";
@@ -52,7 +52,7 @@ import { usePlannerSession } from "./features/planner/usePlannerSession";
 import { useSettings, useSettingsActions } from "./features/settings/useSettings";
 import { WorkspaceStore } from "./features/workspace/workspaceStore";
 import { useWorkspaceActions } from "./features/workspace/useWorkspaceActions";
-import { useWorkspaceBootstrap } from "./features/workspace/useWorkspaceBootstrap";
+import { useStartupView, useWorkspaceBootstrap } from "./features/workspace/useWorkspaceBootstrap";
 
 const LandingChangesPane = lazySurface("LandingChangesPane",
   () => import("./components/changes/LandingChangesPane"),
@@ -80,8 +80,6 @@ function handleLayoutEnterKeyDown(event: ReactKeyboardEvent<HTMLElement>) {
 }
 
 export default function App() {
-  const landingBackground = useLandingBackground();
-  const customLandingBackground = useCustomLandingBackground();
   const accentColor = useAccentColor();
   const customAccentHex = useCustomAccentHex();
   const customAccentSecondaryHex = useCustomAccentSecondaryHex();
@@ -115,12 +113,12 @@ export default function App() {
   const [confirmModal, setConfirmModal] = useState<ConfirmModalState | null>(null);
   const closeDialogs = () => { setModal(null); setConfirmModal(null); };
 
-  const [isInitialViewReady, setIsInitialViewReady] = useState(false);
+  const startupView = useStartupView(dataPath, state.runId);
   const workbench = useConversationWorkbench(state);
   const { starts, routeType, planMode, backendPlanning, active, directStarting } = workbench;
   const planner = usePlannerSession(state, {
     ...runs, workbench, plannerQueries: runQueries, busy, setError,
-  }, isInitialViewReady);
+  }, startupView.recoverPlanner);
   const { isPlanning, recoveredPlanning, failedPlanning } = planner;
   const isAgentWorking = active || directStarting || isPlanning || backendPlanning;
   const interruptRun = useRunInterrupt(state, workbench, snapshots, conversationApi, foreground,
@@ -133,10 +131,6 @@ export default function App() {
     fallbackGoal: state.planning?.goal || recoveredPlanning?.goal,
     onDetach: planner.detach, onSelect: planner.select,
   }, dataPath);
-  const { isSidebarReady, supportsAmbientHooks, desktopBackend, retryDesktopBackend, hostPreflight,
-    recheckingHostPreflight, gitBootstrap, handleRetryGitBootstrap, recheckHostPreflight } = useWorkspaceBootstrap(
-    workspaceStore, settings, { snapshots, index, setError, retire, workbench }, planner.planningRecovery, session.resetSessionMessages, setIsInitialViewReady,
-  );
   const workspace = useWorkspaceActions(workspaceStore, settings, {
     snapshots, index, foreground, repositoryStatus, setConfirmModal,
   }, session, planner.planningRecovery);
@@ -179,6 +173,11 @@ export default function App() {
   });
   const loading = useWorkbenchLoading(isLandingView && !opening, navigationPending);
   const { Workbench, workbenchLoadFailed, waitingForConversation, showLandingView, showWorkbenchLoadStatus } = loading;
+  const { isSidebarReady, supportsAmbientHooks, desktopBackend, retryDesktopBackend, hostPreflight,
+    recheckingHostPreflight, gitBootstrap, handleRetryGitBootstrap, recheckHostPreflight } = useWorkspaceBootstrap(
+    workspaceStore, settings, { snapshots, index, setError, retire, workbench, runNavigation: foreground.runNavigation,
+      beginNavigation: loading.beginNavigation }, planner.planningRecovery, session, startupView.setView,
+  );
   const conversation = useConversationActions({
     state, snapshots, index, foreground, session, activePreview: isPlanning || !!recoveredPlanning, settings, workspace, workbench: loading,
     setConfirmModal, setModal, publishRunReceipt,
@@ -272,7 +271,7 @@ export default function App() {
             workspace={workspaceStore}
             index={index}
             snapshots={snapshots}
-            ambientHooksReady={isInitialViewReady && supportsAmbientHooks}
+            ambientHooksReady={startupView.ready && supportsAmbientHooks}
             activeRepo={config.repository}
             readLocalStatus={readLocalStatus}
             onSelectProject={workspace.selectProject}
@@ -313,12 +312,7 @@ export default function App() {
             }
           />
 
-          <FloatingPathsBackground
-            position={-1}
-            active={showLandingView && !modal && !confirmModal}
-            background={landingBackground}
-            customBackground={customLandingBackground}
-          />
+          <LandingBackground active={showLandingView && !modal && !confirmModal} />
           <main
             className={`main${workspaceTerminals.hasDockedTerminal ? " has-docked-terminal" : ""}`}
             onKeyDown={handleLayoutEnterKeyDown}

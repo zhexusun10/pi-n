@@ -45,6 +45,7 @@ import {
   buildCustomCodeBackgroundDocument,
   buildGlslFragmentSource,
   classifyCustomBackgroundFile,
+  parseCustomBackgroundFile,
   detectCustomCodeLanguage,
 } from "../src/services/customBackground.ts";
 
@@ -53,7 +54,8 @@ test("home background defaults to the tri-color grid and handles unavailable or 
   const validCustomCode = JSON.stringify({ kind: "code", name: "bg.css", language: "css", code: "background: #fff;" });
   assert.equal(readLandingBackground({ getItem: () => null }), "grid");
   assert.equal(readLandingBackground({ getItem: () => "grid" }), "grid");
-  assert.equal(readLandingBackground({ getItem: () => "paths" }), "paths");
+  assert.equal(readLandingBackground({ getItem: () => "paths" }), "grid");
+  assert.equal(readLandingBackground({ getItem: () => "pixels" }), "pixels");
   assert.equal(readLandingBackground({ getItem: () => "custom" }), "grid", "custom without stored payload falls back to default");
   assert.equal(
     readLandingBackground({
@@ -99,15 +101,15 @@ test("home background and custom background persist locally and handle storage f
     assert.equal(currentLandingBackground(), "custom");
     setLandingBackground("grid", storage);
     assert.equal(currentLandingBackground(), "grid");
-    setLandingBackground("paths", storage);
-    assert.equal(currentLandingBackground(), "paths");
+    setLandingBackground("pixels", storage);
+    assert.equal(currentLandingBackground(), "pixels");
     setLandingBackground("custom", storage);
     setCustomLandingBackground(null, storage);
     assert.equal(currentCustomLandingBackground(), null);
     assert.equal(currentLandingBackground(), "grid", "removing the active custom background falls back to grid");
     assert.deepEqual(removals, [CUSTOM_LANDING_BACKGROUND_KEY]);
-    setLandingBackground("paths", { setItem: () => { throw new Error("blocked"); }, removeItem: () => {} });
-    assert.equal(currentLandingBackground(), "paths");
+    setLandingBackground("pixels", { setItem: () => { throw new Error("blocked"); }, removeItem: () => {} });
+    assert.equal(currentLandingBackground(), "pixels");
   } finally {
     setCustomLandingBackground(null);
     setLandingBackground("grid");
@@ -115,10 +117,12 @@ test("home background and custom background persist locally and handle storage f
 });
 
 test("custom background file classification, auto-detection, and code document builders cover HTML/CSS/SVG/JS/GLSL", () => {
-  assert.deepEqual(classifyCustomBackgroundFile("hero.png", "image/png"), { kind: "image", mimeType: "image/png", compressible: true });
-  assert.deepEqual(classifyCustomBackgroundFile("loop.gif", "image/gif"), { kind: "image", mimeType: "image/gif", compressible: false });
-  assert.deepEqual(classifyCustomBackgroundFile("pattern.svg", ""), { kind: "image", mimeType: "image/svg+xml", compressible: false });
-  assert.deepEqual(classifyCustomBackgroundFile("pattern.svg", "", { preferSvgAsCode: true }), { kind: "code", language: "svg" });
+  assert.deepEqual(classifyCustomBackgroundFile("hero.png", "image/png"), { kind: "image", mimeType: "image/png" });
+  assert.deepEqual(classifyCustomBackgroundFile("loop.gif", "image/gif"), { kind: "image", mimeType: "image/gif" });
+  assert.deepEqual(classifyCustomBackgroundFile("pattern.svg", ""), { kind: "image", mimeType: "image/svg+xml" });
+  assert.deepEqual(classifyCustomBackgroundFile("loop.apng", ""), { kind: "image", mimeType: "image/apng" });
+  assert.deepEqual(classifyCustomBackgroundFile("sky.MP4", ""), { kind: "video", mimeType: "video/mp4" });
+  assert.deepEqual(classifyCustomBackgroundFile("sky", "video/webm"), { kind: "video", mimeType: "video/webm" });
   assert.deepEqual(classifyCustomBackgroundFile("aurora.html", ""), { kind: "code", language: "html" });
   assert.deepEqual(classifyCustomBackgroundFile("mesh.css", ""), { kind: "code", language: "css" });
   assert.deepEqual(classifyCustomBackgroundFile("particles.js", ""), { kind: "code", language: "js" });
@@ -165,7 +169,7 @@ test("custom background file classification, auto-detection, and code document b
   const htmlFragDoc = buildCustomCodeBackgroundDocument({
     kind: "code", name: "frag.html", language: "html", code: "<div class='bg'></div>",
   });
-  assert.match(htmlFragDoc, /<!doctype html>.*<body><div class='bg'><\/div><\/body>/);
+  assert.match(htmlFragDoc, /<!doctype html>.*<body><div class='bg'><\/div><\/body>/s);
 
   const shadertoyFrag = buildGlslFragmentSource("void mainImage(out vec4 fragColor, in vec2 fragCoord) { fragColor = vec4(1.0); }");
   assert.match(shadertoyFrag, /uniform vec3 iResolution;/);
@@ -177,10 +181,20 @@ test("custom background file classification, auto-detection, and code document b
   assert.match(explicitPrecision, /^precision mediump float;\nuniform vec3 iResolution;/);
 });
 
-test("custom background frames keep scripts out of static formats and desktop previews", () => {
+test("background shortcuts and stored URLs accept only HTTPS, never active or local schemes", async () => {
+  const url = "https://example.org/night";
+  assert.deepEqual(await parseCustomBackgroundFile(new File(["[InternetShortcut]\r\nURL=" + url], "sky.url")),
+    { kind: "web", name: "sky.url", url });
+  for (const bad of ["javascript:alert(1)", "file:///tmp/doc", "http://example.org", "https://a:b@example.org"]) {
+    await assert.rejects(parseCustomBackgroundFile(new File(["URL=" + bad], "bad.url")));
+    assert.equal(readCustomLandingBackground({ getItem: () => JSON.stringify({ kind: "web", name: "bad", url: bad }) }), null);
+  }
+  assert.equal(readCustomLandingBackground({ getItem: () => JSON.stringify({ kind: "video", name: "bad", mediaId: "/tmp/video" }) }), null);
+});
+
+test("custom background frames grant scripts only to isolated JS and HTML", () => {
   for (const language of ["css", "svg", "js", "html"] as const) {
-    assert.equal(backgroundSandbox(language, true), "");
-    assert.equal(backgroundSandbox(language, false), /^(js|html)$/.test(language) ? "allow-scripts" : "");
+    assert.equal(backgroundSandbox(language), /^(js|html)$/.test(language) ? "allow-scripts" : "");
   }
   const html = buildCustomCodeBackgroundDocument({
     kind: "code", name: "art.html", language: "html", code: "<!doctype html><html><head><script></script></head></html>",

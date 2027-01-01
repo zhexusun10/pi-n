@@ -203,8 +203,26 @@ async function checkEditScroll({ planType, pastNewBottom = false, pinned = false
 
     const bubble = page.locator(".chat-message-row.user", { hasText: "Follow-up to edit" });
     await bubble.locator(".chat-user-message-card-wrapper").hover();
+    if (pinned) {
+      // WKWebView can lay out the bubble between DOM removals and insertions
+      // in one React commit. Force the same bottom clamp in Chromium.
+      await bubble.evaluate(row => {
+        const message = row.querySelector(".chat-bubble-user");
+        const scroll = row.closest(".initial-query-scroll");
+        message.removeChild = function (child) {
+          const removed = Node.prototype.removeChild.call(this, child);
+          void scroll.scrollHeight;
+          return removed;
+        };
+      });
+    }
     await bubble.locator(".chat-message-edit-btn").click();
     const editor = page.locator(".chat-bubble-edit-textarea");
+    if (pinned) {
+      await editor.waitFor();
+      assert.deepEqual(await position(), before, "opening the editor must not shift the bottom message");
+      assert.equal(await sessionGap(), sentGap);
+    }
     await editor.fill("Edited follow-up");
     if (ownership) {
       const opened = current.eventCursor;

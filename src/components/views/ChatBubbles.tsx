@@ -246,6 +246,7 @@ export function EditableUserBubble({
     : (visibleChars ?? previewEnd);
   const isTruncated = effectiveLimit < readText.length;
   const displayedText = isTruncated ? readText.slice(0, effectiveLimit) + "…" : readText;
+  const editorText = draft.endsWith("\n") ? `${draft} ` : draft;
 
   const runId = useWorkspaceImageRunId();
   const staticPreviewImages = useMemo(() =>
@@ -597,11 +598,13 @@ export function EditableUserBubble({
           {/* 用户气泡：有文字内容或正在编辑时呈现 */}
           {(readText || showEditor) ? (
             <div className={`chat-bubble-user${showEditor ? " editing" : ""}`}>
-              {showEditor ? (
-                <div className="chat-bubble-edit-grid">
-                  <span className="chat-bubble-edit-mirror" aria-hidden="true">
-                    {draft.endsWith("\n") ? `${draft} ` : draft}
-                  </span>
+              {/* Keep the text mounted as the editor's sizing mirror. Removing it even
+                  briefly lets WebKit clamp a bottom-pinned transcript to the empty bubble. */}
+              <div className={showEditor ? "chat-bubble-edit-grid" : undefined}>
+                <span className={showEditor ? "chat-bubble-edit-mirror" : undefined} aria-hidden={showEditor || undefined}>
+                  {showEditor ? editorText : displayedText}
+                </span>
+                {showEditor ? (
                   <textarea
                     ref={textareaRef}
                     className="chat-bubble-edit-textarea"
@@ -648,44 +651,40 @@ export function EditableUserBubble({
                     }}
                     rows={1}
                   />
-                </div>
-              ) : (
-                <>
-                  {displayedText}
-                  {isCollapsible && !previewingEdit ? (
-                    <div className="chat-bubble-user-expand-bar">
-                      {isTruncated ? (
-                        <button
-                          type="button"
-                          className="chat-bubble-user-expand-btn"
-                          onClick={() => {
-                            if (cleanText.length <= USER_BUBBLE_FULL_EXPAND_LIMIT) {
-                              setVisibleChars(cleanText.length);
-                            } else {
-                              setVisibleChars(Math.min(cleanText.length, effectiveLimit + USER_BUBBLE_EXPAND_STEP_CHARS));
-                            }
-                          }}
-                        >
-                          <ChevronDown size={13} aria-hidden="true" />
-                          {cleanText.length <= USER_BUBBLE_FULL_EXPAND_LIMIT
-                            ? t("展开全部（共 {0} 字符）", cleanText.length.toLocaleString())
-                            : t("继续展开（已显示 {0} / {1} 字符）", effectiveLimit.toLocaleString(), cleanText.length.toLocaleString())}
-                        </button>
-                      ) : null}
-                      {effectiveLimit > previewEnd ? (
-                        <button
-                          type="button"
-                          className="chat-bubble-user-expand-btn"
-                          onClick={() => setVisibleChars(null)}
-                        >
-                          <ChevronUp size={13} aria-hidden="true" />
-                          {t("收起内容")}
-                        </button>
-                      ) : null}
-                    </div>
+                ) : null}
+              </div>
+              {!editing && isCollapsible ? (
+                <div className="chat-bubble-user-expand-bar">
+                  {isTruncated ? (
+                    <button
+                      type="button"
+                      className="chat-bubble-user-expand-btn"
+                      onClick={() => {
+                        if (cleanText.length <= USER_BUBBLE_FULL_EXPAND_LIMIT) {
+                          setVisibleChars(cleanText.length);
+                        } else {
+                          setVisibleChars(Math.min(cleanText.length, effectiveLimit + USER_BUBBLE_EXPAND_STEP_CHARS));
+                        }
+                      }}
+                    >
+                      <ChevronDown size={13} aria-hidden="true" />
+                      {cleanText.length <= USER_BUBBLE_FULL_EXPAND_LIMIT
+                        ? t("展开全部（共 {0} 字符）", cleanText.length.toLocaleString())
+                        : t("继续展开（已显示 {0} / {1} 字符）", effectiveLimit.toLocaleString(), cleanText.length.toLocaleString())}
+                    </button>
                   ) : null}
-                </>
-              )}
+                  {effectiveLimit > previewEnd ? (
+                    <button
+                      type="button"
+                      className="chat-bubble-user-expand-btn"
+                      onClick={() => setVisibleChars(null)}
+                    >
+                      <ChevronUp size={13} aria-hidden="true" />
+                      {t("收起内容")}
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>

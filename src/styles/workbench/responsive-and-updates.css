@@ -178,29 +178,6 @@
   cursor: not-allowed;
 }
 
-.autostart-settings > .settings-toggle-row {
-  background: var(--bg-surface);
-  border: var(--border-width) solid var(--border-default);
-  border-radius: 13px;
-}
-
-.autostart-settings > .settings-toggle-row ~ .settings-toggle-row {
-  margin-top: 10px;
-}
-
-.autostart-settings > .settings-toggle-row:hover:not(.is-disabled) {
-  border-color: var(--border-hover);
-}
-
-.autostart-settings-browser {
-  margin-bottom: 0;
-}
-
-.autostart-settings-alert {
-  margin-top: 12px;
-  margin-bottom: 0;
-}
-
 .update-settings .settings-card-title {
   flex-wrap: wrap;
 }
@@ -263,6 +240,14 @@
   border: var(--border-width) solid var(--border-default);
   background: var(--bg-surface);
   color: var(--text-primary);
+}
+
+.autostart-settings .settings-group-surface > .update-settings-status-row {
+  margin: 0;
+  padding: 13px 16px;
+  border: 0;
+  border-top: var(--border-width) solid var(--border-subtle);
+  border-radius: 0;
 }
 
 .update-settings-status-row svg {

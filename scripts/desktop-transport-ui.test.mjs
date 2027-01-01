@@ -1324,11 +1324,11 @@ test("macOS sidebar clears traffic lights and preserves typing focus and full wi
       line.remove();
       return {
         underTitlebar, top: scroll.getBoundingClientRect().top,
-        matchesTitlebar: parseFloat(fade.height) === barBottom,
+        dragBottom: barBottom, fadeHeight: fade.height,
         blur: fade.backdropFilter, gradient: fade.maskImage.includes("linear-gradient"), pointerEvents: fade.pointerEvents,
       };
     });
-    assert.deepEqual(edge, { underTitlebar: true, top: 0, matchesTitlebar: true, blur: "blur(4px)", gradient: true, pointerEvents: "none" });
+    assert.deepEqual(edge, { underTitlebar: true, top: 0, dragBottom: 26, fadeHeight: "39px", blur: "blur(2px)", gradient: true, pointerEvents: "none" });
     assert.deepEqual(pageErrors, []);
   } finally { await context.close(); }
 });
@@ -1729,6 +1729,12 @@ for (const [platform, uaPlatform] of [["MacIntel", "macOS"], ["Win32", "Windows"
       const toggle = page.getByRole("checkbox", { name: /Keep screen on/ });
       await open.click();
       await page.locator('[data-testid="keep-awake-toggle"]:enabled').waitFor();
+      const desktopRows = page.locator(".autostart-settings > .settings-group-surface > .settings-toggle-row");
+      assert.deepEqual(await desktopRows.evaluateAll(rows => rows.map((row, i) => {
+        const previous = rows[i - 1];
+        const gap = previous ? row.getBoundingClientRect().top - previous.getBoundingClientRect().bottom : 0;
+        return [Math.round(gap), getComputedStyle(row).borderRadius];
+      })), Array(4).fill([0, "0px"]), "appearance, language, launch and keep-awake share one continuous group");
       assert.equal(await toggle.isChecked(), false);
       await toggle.check();
       assert.equal(await page.evaluate(() => window.__TEST_TAURI__.keepAwake.enabled), true);

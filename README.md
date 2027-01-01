@@ -204,7 +204,7 @@ The sidebar shows your remaining quota in real time. The Codex ring surrounds a 
 - **Real Shell, Right Where You Code** — Pop open an `xterm.js` PTY terminal in your project directory (or home directory before binding a workspace) straight from the composer. Run multiple shells, split panes side by side, and keep dev servers and test watchers running while minimized or switching workspaces.
 - **Model and thinking level** — Click the model name at the bottom of the composer to choose both in one menu.
 - **Discover commands and skills** — Type `/` to browse the commands and skills available in this session. Keep typing to filter the list. The menu updates as you switch projects or enable extensions.
-- **Thoughtful Desktop Craft** — Pick from **Tri-color grid**, **Animated paths**, or a **custom background** (images, static HTML, CSS, SVG, or GLSL shaders) and **Blue** (default), **Neutral**, or **Custom Hex** accent themes (primary and message bubble colors), switch between **English** and **简体中文**, get background completion alerts (with optional sound), enable **Launch at login**, and stay up to date with signed in-app updates.
+- **Thoughtful Desktop Craft** — Pick from **Tri-color grid**, **Pixel field**, or a **custom background** (animated images, videos, web shortcuts, or code) and **Blue** (default), **Neutral**, or **Custom Hex** accent themes (primary and message bubble colors), switch between **English** and **简体中文**, get background completion alerts (with optional sound), enable **Launch at login**, and stay up to date with signed in-app updates.
 
 <details>
 <summary><strong>Customize the composer</strong></summary>
@@ -222,12 +222,12 @@ In **Settings → UI**, turn off **Enable Compile mode** to use Direct only for 
 <details>
 <summary><strong>Customize accent color &amp; home background</strong></summary>
 
-In **Settings → UI**, switch between **Blue**, **Neutral**, or **Custom** Hex accent colors (with a primary color and an automatic or custom message bubble tint), and pick **Tri-color grid**, **Animated paths**, or **Custom** (uploaded images, static HTML, CSS, SVG, or GLSL shaders). The browser version also supports JavaScript Canvas backgrounds.
+In **Settings → Desktop**, switch between **Blue**, **Neutral**, or **Custom** Hex accent colors (with a primary color and an automatic or custom message bubble tint), and pick **Tri-color grid**, **Pixel field**, or **Custom**. Drop a file onto **+** or click to choose one. Images, videos, HTTPS shortcuts and self-contained HTML, CSS, SVG, JavaScript Canvas or GLSL backgrounds are detected automatically.
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-appearance-dark.webp">
-    <img src="assets/macos/readme-appearance.webp" width="650" alt="Appearance settings showing Blue, Neutral, and Custom Hex accent color options (Main and Tint hex pickers) above Tri-color grid, Animated paths, and Custom image or code home background options.">
+    <img src="assets/macos/readme-appearance.webp" width="650" alt="Appearance settings showing Blue, Neutral, and Custom Hex accent color options (Main and Tint hex pickers) above the home background options.">
   </picture>
 </p>
 </details>

@@ -5,6 +5,7 @@ import { fixtureSummaries, fixtureFileChanges, fixtureExecutionPage } from "./fi
 import test, { before, after } from "node:test";
 import { connectOrLaunchBrowser } from "./fixtures/ui-browser.mjs";
 import { createServer } from "vite";
+import { readFileSync } from "node:fs";
 
 let server, browser, origin;
 const repository = "/background-test";
@@ -30,7 +31,7 @@ async function openSettings(page) {
   await page.waitForFunction(() => document.querySelector(".save-config-btn")?.disabled === false);
 }
 
-const paths = page => page.locator(".landing-background .floating-path");
+const pixels = page => page.locator(".landing-background .pixel-field");
 const grid = page => page.locator(".landing-background .landing-page-grid");
 const customImage = page => page.locator(".landing-background .landing-page-custom-image");
 const customCode = page => page.locator(".landing-background .landing-page-custom-code");
@@ -825,6 +826,54 @@ test("home always starts in Direct and Settings groups execution and UI cards cl
   } finally { await context.close(); }
 });
 
+test("desktop background sandbox runs local animation without app access and isolates HTTPS pages", async () => {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8_000);
+  try {
+    const csp = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")).app.security.csp;
+    const shell = readFileSync("src-tauri/src/background.html", "utf8");
+    await page.route(origin + "/background-test", route => route.fulfill({
+      headers: { "Content-Security-Policy": csp }, contentType: "text/html", body: "<!doctype html><body></body>",
+    }));
+    await page.route("http://pin-bg.localhost/**", route => route.fulfill({
+      headers: { "Content-Security-Policy": "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-src " +
+        (route.request().url().endsWith("/web") ? "https:" : "'none'") },
+      contentType: "text/html", body: shell,
+    }));
+    await page.route("https://example.org/night", route => route.fulfill({
+      contentType: "text/html", body: "<h1>Night</h1>",
+    }));
+    await page.goto(origin + "/background-test");
+    await page.evaluate(async () => {
+      const { buildCustomCodeBackgroundDocument } = await import("/src/services/customBackground.ts");
+      const html = buildCustomCodeBackgroundDocument({
+        kind: "code", name: "sky.js", language: "js",
+        code: `const screen = document.getElementById("canvas");
+          requestAnimationFrame(() => screen.dataset.origin = self.origin);
+          screen.addEventListener("mousemove", event => screen.dataset.x = String(event.clientX));`,
+      });
+      for (const [type, message] of [["code", { html }], ["web", { url: "https://example.org/night" }]]) {
+        const iframe = document.createElement("iframe");
+        iframe.id = type;
+        iframe.sandbox = "allow-scripts";
+        iframe.src = "http://pin-bg.localhost/" + type;
+        iframe.onload = () => iframe.contentWindow.postMessage(message, "*");
+        document.body.append(iframe);
+      }
+    });
+    const canvas = page.frameLocator("#code").frameLocator("iframe").locator('canvas[data-origin="null"]');
+    await canvas.waitFor();
+    assert.equal(await canvas.evaluate(() => {
+      try { return !!top.document; } catch { return false; }
+    }), false);
+    await page.evaluate(() => document.querySelector("#code").contentWindow.postMessage({ type: "background-pointer", x: 17, y: 18 }, "*"));
+    await page.frameLocator("#code").frameLocator("iframe").locator('canvas[data-x="17"]').waitFor();
+    await page.frameLocator("#web").frameLocator("iframe").getByText("Night").waitFor();
+  } finally {
+    await page.close();
+  }
+});
+
 test("home background saves only after acceptance, persists, and preserves the app shell", { timeout: 90_000 }, async () => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 }, locale: "en-US", reducedMotion: "reduce" });
   let failSave = true;
@@ -860,7 +909,7 @@ test("home background saves only after acceptance, persists, and preserves the a
     await page.goto(origin, { waitUntil: "domcontentloaded", timeout: 20_000 });
     await page.locator(".landing-screen textarea").fill("Keep this draft");
     await grid(page).waitFor();
-    assert.equal(await paths(page).count(), 0);
+    assert.equal(await pixels(page).count(), 0);
     assert.equal(await grid(page).count(), 1, "the tri-color grid is the default");
     await assertHomeBounds(page);
     await assertSloganAligned(page, ".landing-composer .prompt-box-mode-selector");
@@ -883,19 +932,30 @@ test("home background saves only after acceptance, persists, and preserves the a
     await openSettings(page);
     const uiCard = page.getByRole("region", { name: "UI settings", exact: true });
     assert.equal(await uiCard.getByRole("checkbox", { name: "Auto-expand chain of thought while running", exact: true }).count(), 1,
-      "reasoning display and home background share the UI settings card");
-    const backgroundOptions = uiCard.getByRole("group", { name: "Home background", exact: true });
-    const animated = backgroundOptions.getByRole("radio", { name: /Animated paths/ });
+      "reasoning display stays in UI settings");
+    assert.equal(await uiCard.getByRole("group", { name: /Home background|Accent color/ }).count(), 0);
+    const desktopCard = page.getByRole("region", { name: "Desktop settings", exact: true });
+    assert.deepEqual(await desktopCard.evaluate(card => {
+      const group = card.querySelector(":scope > .settings-group-surface");
+      return [
+        ...Array.from(group.children, row => row.querySelector("strong")?.textContent),
+        ...Array.from(card.querySelectorAll(":scope > .settings-ui-group-title"), title => title.textContent),
+      ];
+    }), ["Appearance", "Interface language", "Running in browser mode", "Accent color", "Home background"],
+      "Desktop groups its text rows together above the two preview sections");
+    const accentOptions = desktopCard.getByRole("group", { name: "Accent color", exact: true });
+    const backgroundOptions = desktopCard.getByRole("group", { name: "Home background", exact: true });
+    const pixelOption = backgroundOptions.getByRole("radio", { name: /Pixel field/ });
     const pattern = backgroundOptions.getByRole("radio", { name: /Tri-color grid/ });
     const addCustom = backgroundOptions.getByRole("button", { name: "Upload custom background", exact: true });
     assert.equal(await pattern.isChecked(), true);
-    assert.equal(await addCustom.isVisible(), true, "the third slot is a plus upload card before any custom background is added");
-    assert.deepEqual(await page.locator('input[name="landing-background"]').evaluateAll(inputs => inputs.map(input => input.value)), ["grid", "paths"], "the default option appears first");
+    assert.equal(await addCustom.isVisible(), true, "the last slot is a plus upload card before any custom background is added");
+    assert.deepEqual(await page.locator('input[name="landing-background"]').evaluateAll(inputs => inputs.map(input => input.value)), ["grid", "pixels"], "the default option appears first");
     const optionTops = await page.locator(".settings-background-option").evaluateAll(items => items.map(item => Math.round(item.getBoundingClientRect().top)));
     assert.equal(new Set(optionTops).size, 1, "the three background options share one row");
     const radioBorder = radio => radio.evaluate(input => getComputedStyle(input).borderColor);
     const originalBorder = await radioBorder(pattern);
-    assert.equal(originalBorder, await radioBorder(animated), "selected and unselected radio outlines match");
+    assert.equal(originalBorder, await radioBorder(pixelOption), "selected and unselected radio outlines match");
     assert.equal(await pattern.evaluate(input => {
       const probe = document.createElement("span");
       probe.style.color = "var(--brand-default)";
@@ -904,21 +964,21 @@ test("home background saves only after acceptance, persists, and preserves the a
       probe.remove();
       return hasBlueDot;
     }), true, "the selected radio keeps its blue dot");
-    await animated.check();
-    assert.equal(await radioBorder(animated), originalBorder, "the outline stays unchanged after selection");
+    await pixelOption.check();
+    assert.equal(await radioBorder(pixelOption), originalBorder, "the outline stays unchanged after selection");
     assert.equal(await grid(page).count(), 1, "a draft does not change the live background");
-    assert.equal(await paths(page).count(), 0);
+    assert.equal(await pixels(page).count(), 0);
     assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_landing_background_v1")), null);
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
     await openSettings(page);
     assert.equal(await pattern.isChecked(), true, "cancel discards the draft");
-    await animated.check();
+    await pixelOption.check();
     await page.locator(".save-config-btn").click();
     await page.getByRole("alert").filter({ hasText: "Mock save failed" }).waitFor();
-    assert.equal(await animated.isChecked(), true, "a failed save keeps the draft for retry");
+    assert.equal(await pixelOption.isChecked(), true, "a failed save keeps the draft for retry");
     assert.equal(await grid(page).count(), 1);
-    assert.equal(await paths(page).count(), 0);
+    assert.equal(await pixels(page).count(), 0);
     assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_landing_background_v1")), null);
 
     failSave = false;
@@ -926,7 +986,7 @@ test("home background saves only after acceptance, persists, and preserves the a
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
     await grid(page).waitFor();
-    assert.equal(await paths(page).count(), 0);
+    assert.equal(await pixels(page).count(), 0);
     assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_landing_background_v1")), "grid");
     assert.ok(saves.every(saved => !("landingBackground" in saved)), "display preferences stay out of backend configuration");
     assert.equal(await page.evaluate(() => window.originalComposer === document.querySelector(".landing-screen textarea")), true);
@@ -949,28 +1009,109 @@ test("home background saves only after acceptance, persists, and preserves the a
     assert.ok(radioBox && radioBox.x >= 0 && radioBox.x + radioBox.width <= 390, "options remain reachable on narrow screens");
     await pattern.focus();
     await page.keyboard.press("ArrowRight");
-    assert.equal(await animated.isChecked(), true, "native radio options support keyboard navigation");
+    assert.equal(await pixelOption.isChecked(), true, "native radio options support keyboard navigation");
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
-    await paths(page).first().waitFor();
+    await pixels(page).first().waitFor();
     await assertHomeBounds(page);
-    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_landing_background_v1")), "paths");
+    const backgroundColor = el => getComputedStyle(el).backgroundColor;
+    const sidebarColor = () => page.locator(".sidebar").evaluate(el => {
+      const color = getComputedStyle(el).backgroundColor;
+      return color === "rgba(0, 0, 0, 0)" ? getComputedStyle(el.closest(".app-shell")).backgroundColor : color;
+    });
+    assert.equal(await page.locator(".landing-background").evaluate(backgroundColor), await sidebarColor(),
+      "pixels use the sidebar background");
+    assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_landing_background_v1")), "pixels");
 
-    // Open the inline custom background editor: test invalid file, direct code paste (CSS/JS/GLSL), image upload, and removal.
     await page.setViewportSize({ width: 1280, height: 900 });
     await openSettings(page);
-    await addCustom.click();
-    const editor = uiCard.getByRole("region", { name: "Custom background editor", exact: true });
-    await editor.waitFor();
-    const imageInput = uiCard.locator('input[type="file"][aria-label="Upload image background"]');
-    const codeInput = uiCard.locator('input[type="file"][aria-label="Import code background file"]');
-    await codeInput.setInputFiles({ name: "readme.txt", mimeType: "text/plain", buffer: Buffer.from("hello") });
-    await uiCard.getByRole("alert").filter({ hasText: /Only images/ }).waitFor();
+    assert.equal(await pixelOption.isChecked(), true);
+    const pixelPreview = desktopCard.locator(".settings-background-preview-pixels");
+    assert.equal(await pixelPreview.evaluate(backgroundColor), await sidebarColor());
+    const previewCanvas = pixelPreview.locator("canvas");
+    const pixelImage = await previewCanvas.evaluate(canvas => canvas.toDataURL());
+    await accentOptions.getByRole("radio", { name: /Neutral/ }).check();
+    assert.equal(await previewCanvas.evaluate(canvas => canvas.toDataURL()), pixelImage, "the logo colors ignore the draft accent");
+    assert.equal(await pixels(page).count(), 1, "the saved field stays visible behind Settings");
+    await page.locator(".save-config-btn").click();
+    await page.locator(".settings-modal").waitFor({ state: "detached" });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    const pixelLayer = page.locator('.landing-background[data-background="pixels"]');
+    const field = pixelLayer.locator("canvas");
+    await field.waitFor();
+    await assertHomeBounds(page);
+    assert.equal(await pixelLayer.evaluate(backgroundColor), await sidebarColor());
+    const logoColors = await page.locator(".sidebar-brand-row .brand svg path").evaluateAll(paths =>
+      paths.slice(0, 3).map(path => getComputedStyle(path).fill.match(/\d+/g).map(Number)));
+    // The yellow path spans one brand square, independent of the SVG viewport.
+    const logoUnit = await page.locator(".sidebar-brand-row .brand svg path").nth(2)
+      .evaluate(path => path.getBoundingClientRect().width);
+    const distribution = await field.evaluate((canvas, palette) => {
+      const { width, height } = canvas;
+      const { data } = canvas.getContext("2d").getImageData(0, 0, width, height);
+      const thirds = [0, 0, 0];
+      const quadrants = [0, 0, 0, 0];
+      const neutralAlphas = new Set();
+      const accentWidths = new Set();
+      const colors = palette.map(() => 0);
+      for (let i = 0; i < data.length; i += 4) {
+        const x = (i / 4 % width) / width;
+        const y = Math.floor(i / 4 / width) / height;
+        quadrants[(x < 0.5 ? 0 : 1) + (y < 0.5 ? 0 : 2)] += data[i + 3];
+        if (data[i + 3] && data[i] === data[i + 1] && data[i] === data[i + 2]) neutralAlphas.add(data[i + 3]);
+        if (data[i + 3] >= 80) thirds[Math.floor(x * 3)]++;
+        // Count each square at its top-left pixel, including faint accents.
+        if (!data[i + 3] || data[i - 1] || data[i - width * 4 + 3]) continue;
+        palette.forEach((rgb, k) => {
+          if (!rgb.every((v, c) => Math.abs(v - data[i + c]) <= 6)) return;
+          colors[k]++;
+          let end = i;
+          while (data[end + 3]) end += 4;
+          accentWidths.add((end - i) / 4);
+        });
+      }
+      return { thirds, colors, quadrants, neutralLevels: neutralAlphas.size,
+        widths: [...accentWidths], scale: width / canvas.clientWidth };
+    }, logoColors);
+    assert.deepEqual(distribution.widths, [Math.round(logoUnit * distribution.scale)],
+      "colored squares match one cell of the sidebar logo at device resolution");
+    assert.equal(distribution.neutralLevels, 1, "gray dots vary in spacing, not opacity");
+    const [topLeft, topRight, bottomLeft, bottomRight] = distribution.quadrants;
+    assert.ok(topLeft > bottomLeft && bottomRight > topRight,
+      "the pixel band slopes from the upper left toward the lower right");
+    const [coral, blue, yellow] = distribution.colors;
+    assert.ok(yellow > 0 && yellow <= Math.min(coral, blue) && Math.max(coral, blue) - yellow <= 1,
+      `only coral and blue may have an extra square: ${distribution.colors}`);
+    assert.ok(Math.min(...distribution.thirds) > Math.max(...distribution.thirds) / 3,
+      "colored pixels reach across the canvas, including the right third");
+    await page.locator(".sidebar-theme-btn").click();
+    await page.waitForFunction(() => document.documentElement.classList.contains("dark"));
+    assert.equal(await pixelLayer.evaluate(backgroundColor), await sidebarColor());
+    await page.locator(".sidebar-theme-btn").click();
+    await page.waitForFunction(() => !document.documentElement.classList.contains("dark"));
 
-    // Direct paste of a CSS class snippet works without saving a file first.
-    await editor.getByRole("tab", { name: "Code", exact: true }).click();
-    const codeTextarea = editor.getByRole("textbox", { name: "Custom background code", exact: true });
+    // One picker for all formats, without a source tab or an intermediate panel.
+    await openSettings(page);
+    const input = desktopCard.locator('input[type="file"][aria-label="Choose background file"]');
+    const [chooser] = await Promise.all([page.waitForEvent("filechooser"), addCustom.click()]);
+    assert.match(await input.getAttribute("accept"), /video\/\*/);
+    assert.match(await input.getAttribute("accept"), /\.glsl/);
+    await chooser.setFiles({ name: "readme.txt", mimeType: "text/plain", buffer: Buffer.from("hello") });
+    await desktopCard.getByRole("alert").filter({ hasText: /Choose an image/ }).waitFor();
+
+    await input.setInputFiles({
+      name: "cloud.webloc", mimeType: "application/xml",
+      buffer: Buffer.from("<plist><dict><key>URL</key><string>https://example.org/cloud</string></dict></plist>"),
+    });
+    await desktopCard.locator(".settings-background-web").filter({ hasText: "example.org" }).waitFor();
+    assert.equal(await desktopCard.locator("iframe").count(), 0, "opening a shortcut doesn't contact a site before saving");
+    await desktopCard.getByRole("button", { name: "Edit code or URL" }).click();
+    const codeTextarea = desktopCard.getByRole("textbox", { name: "Custom background code", exact: true });
+    await codeTextarea.fill("http://example.org/invalid");
+    await desktopCard.getByRole("alert").filter({ hasText: /valid HTTPS URL/ }).waitFor();
+    assert.equal(await page.locator(".save-config-btn").isDisabled(), true, "do not save the previous shortcut for invalid input");
     await codeTextarea.fill(".pattern { background: linear-gradient(135deg, #f8fafc, #e2e8f0); }");
+    assert.equal(await page.locator(".save-config-btn").isEnabled(), true);
     const customRadio = backgroundOptions.getByRole("radio", { name: /Custom/ });
     await customRadio.waitFor();
     assert.equal(await customRadio.isChecked(), true, "pasting custom code selects Custom in the draft");
@@ -981,9 +1122,7 @@ test("home background saves only after acceptance, persists, and preserves the a
 
     // Import an HTML file, save, and verify it persists across reload.
     await openSettings(page);
-    await addCustom.click();
-    await editor.getByRole("tab", { name: "Code", exact: true }).click();
-    await codeInput.setInputFiles({
+    await input.setInputFiles({
       name: "aurora.html",
       mimeType: "text/html",
       buffer: Buffer.from("<style>body{background:radial-gradient(circle,#dbeafe,#ffffff)}</style>"),
@@ -1001,13 +1140,10 @@ test("home background saves only after acceptance, persists, and preserves the a
 
     // Edit to a GLSL fragment shader (rendered via WebGL canvas without eval) and verify live mount.
     await openSettings(page);
-    await backgroundOptions.getByRole("button", { name: "Edit custom background", exact: true }).click();
-    await editor.waitFor();
-    await editor.getByRole("textbox", { name: "Custom background code", exact: true }).fill(
+    await desktopCard.getByRole("button", { name: "Edit code or URL" }).click();
+    await codeTextarea.fill(
       "void mainImage(out vec4 fragColor, in vec2 fragCoord) { vec2 uv = fragCoord / iResolution.xy; fragColor = vec4(uv.x, uv.y, 0.9, 1.0); }",
     );
-    await editor.getByRole("combobox", { name: "Code format", exact: true }).click();
-    await page.getByRole("option", { name: "GLSL (Shader)" }).click();
     await page.locator(".settings-background-preview-canvas").waitFor();
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
@@ -1016,7 +1152,7 @@ test("home background saves only after acceptance, persists, and preserves the a
 
     // Replace with an SVG image background, save, then remove back to the plus button.
     await openSettings(page);
-    await imageInput.setInputFiles({
+    await input.setInputFiles({
       name: "mesh.svg",
       mimeType: "image/svg+xml",
       buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="#eef2ff"/></svg>'),
@@ -1028,7 +1164,55 @@ test("home background saves only after acceptance, persists, and preserves the a
     await assertHomeBounds(page);
     assert.equal(await customCode(page).count(), 0);
 
+    // Drop an actual short WebM clip onto the existing card. Keep the bytes
+    // in IndexedDB, play silently, pause behind Settings and restore on reload.
     await openSettings(page);
+    await desktopCard.locator("[data-background-drop]").evaluate(async card => {
+      const canvas = document.createElement("canvas");
+      const stream = canvas.captureStream(24);
+      const recorder = new MediaRecorder(stream, { mimeType: "video/webm" });
+      const data = new Promise(resolve => { recorder.ondataavailable = event => resolve(event.data); });
+      recorder.start();
+      for (let i = 0; i < 5; i++) {
+        canvas.getContext("2d").fillRect(0, 0, i + 1, 10);
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
+      recorder.stop();
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([await data], "motion.webm", { type: "video/webm" }));
+      stream.getTracks().forEach(track => track.stop());
+      card.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer: transfer }));
+    });
+    const expectNoMedia = () => page.waitForFunction(() => new Promise(resolve => {
+      const open = indexedDB.open("pi_n_backgrounds");
+      open.onsuccess = () => {
+        const count = open.result.transaction("media").objectStore("media").count();
+        count.onsuccess = () => { open.result.close(); resolve(count.result === 0); };
+      };
+    }));
+    await desktopCard.locator("video").waitFor();
+    failSave = true;
+    await page.locator(".save-config-btn").click();
+    await page.getByRole("alert").filter({ hasText: "Mock save failed" }).waitFor();
+    await expectNoMedia();
+    assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi_n_custom_landing_background_v1")).name), "mesh.svg");
+    failSave = false;
+    await page.locator(".save-config-btn").click();
+    await page.locator(".settings-modal").waitFor({ state: "detached" });
+    const playing = () => page.waitForFunction(() => {
+      const v = document.querySelector(".landing-background video");
+      return v && v.loop && v.muted && v.playsInline && !v.paused && v.currentTime > 0;
+    });
+    await playing();
+    const media = await page.evaluate(() => JSON.parse(localStorage.getItem("pi_n_custom_landing_background_v1")));
+    assert.deepEqual(Object.keys(media).sort(), ["kind", "mediaId", "name"]);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await playing();
+    await openSettings(page);
+    await page.waitForFunction(() => document.querySelector(".landing-background video")?.paused);
+    await input.setInputFiles({ name: "broken.mp4", mimeType: "video/mp4", buffer: Buffer.from("not a video") });
+    await desktopCard.getByRole("alert").filter({ hasText: /Could not read/ }).waitFor();
+    await desktopCard.locator("video").waitFor();
     await backgroundOptions.getByRole("button", { name: "Remove custom background", exact: true }).click();
     await addCustom.waitFor();
     assert.equal(await pattern.isChecked(), true, "removing the selected custom background falls back to tri-color grid");
@@ -1037,6 +1221,7 @@ test("home background saves only after acceptance, persists, and preserves the a
     await grid(page).waitFor();
     assert.equal(await customImage(page).count(), 0);
     assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_custom_landing_background_v1")), null);
+    await expectNoMedia();
 
     assert.deepEqual(errors, []);
   } finally {
@@ -1160,7 +1345,7 @@ test("Graph status labels and sidebar logo keep their colors when display prefer
     const palette = await logoFills();
     assert.equal(new Set(palette).size, 4);
 
-    for (const [accent, background] of [["blue", "grid"], ["black", "paths"], ["custom", "grid"]]) {
+    for (const [accent, background] of [["blue", "grid"], ["black", "pixels"], ["custom", "grid"]]) {
       await openSettings(page);
       await page.locator(`input[name="accent-color"][value="${accent}"]`).check();
       await page.locator(`input[name="landing-background"][value="${background}"]`).check();

@@ -630,11 +630,16 @@ test('Compile settings default to automatic approval and review with optional Fe
     const uiCard = markup.match(/<section\b[^>]*aria-labelledby="ui-settings-title"[^>]*>([\s\S]*?)<\/section>/)?.[1];
     assert.ok(uiCard, 'the UI settings card is present');
     assert.ok(!uiCard.includes(`aria-label="${t('隐藏 Auto 模式')}"`), 'Hide Auto mode has been removed from UI settings');
-    const uiOrder = [t('打开 Compile 模式'), t('执行时自动展开思维链'), t('首页背景')]
+    const uiOrder = [t('打开 Compile 模式'), t('执行时自动展开思维链')]
       .map(label => uiCard.indexOf(label));
     assert.ok(uiOrder.every(index => index >= 0), 'all UI settings items are present');
     assert.deepEqual([...uiOrder].sort((a, b) => a - b), uiOrder,
-      'Compile precedes reasoning auto-expand and home background');
+      'Compile precedes reasoning auto-expand');
+    const desktopCard = markup.match(/<section\b[^>]*aria-labelledby="autostart-settings-title"[^>]*>([\s\S]*?)<\/section>/)?.[1];
+    assert.ok(desktopCard);
+    for (const label of [t('重点色'), t('首页背景')]) {
+      assert.ok(desktopCard.includes(label) && !uiCard.includes(label), label + ' belongs to Desktop settings');
+    }
   } finally { await vite.close(); }
 });
 

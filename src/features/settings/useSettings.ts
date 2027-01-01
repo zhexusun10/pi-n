@@ -77,7 +77,7 @@ export function useSettings(workspace: WorkspaceStore, stateRunId: string) {
     setConfig(next);
     setIsBootstrapReady(true);
     writeStorageJson(STORAGE_KEYS.config, next);
-    return { accepted, next };
+    return { accepted, next, dataPath: path || dataPath };
   }
 
   const dismissDataNotice = useStableCallback(() => {

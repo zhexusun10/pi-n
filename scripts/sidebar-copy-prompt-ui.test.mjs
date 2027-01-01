@@ -3673,7 +3673,9 @@ test("pinned conversations keep their colors through working, unread and read st
     await expect(c2Pin).toHaveCSS("animation-name", "none");
     await page.reload({ waitUntil: "domcontentloaded" });
 
-    // 4. Starting a new conversation inserts below pinned cards (never pushes pinned cards down).
+    // 4. Leave the restored conversation and start a new one below the pinned cards.
+    await page.locator('.run-item[data-run-id="c2"].chosen:not(.is-loading)').waitFor();
+    await page.getByRole("button", { name: "New conversation", exact: true }).click();
     await page.locator(".landing-screen textarea").fill("Brand new conversation");
     await page.locator(".landing-screen textarea").press("Enter");
     await page.locator('.run-item[data-run-id="fresh-1"]').waitFor();

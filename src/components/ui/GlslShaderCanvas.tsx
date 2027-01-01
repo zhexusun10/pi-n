@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from "react";
+import { trackBackgroundPointer } from "./backgroundPointer";
 import { buildGlslFragmentSource } from "../../services/customBackground";
 
 const VERTEX_SHADER_SOURCE = `
@@ -109,6 +110,12 @@ export const GlslShaderCanvas: React.FC<GlslShaderCanvasProps> = React.memo(({
     const resolutionLoc = gl.getUniformLocation(program, "resolution");
     const timeLoc = gl.getUniformLocation(program, "time");
 
+    let mouseX = 0, mouseY = 0;
+    const stopTracking = trackBackgroundPointer(canvas, (x, y) => {
+      if (!activeRef.current) return;
+      mouseX = x * canvas.width / canvas.clientWidth;
+      mouseY = canvas.height - y * canvas.height / canvas.clientHeight;
+    });
     let rafId = 0;
     const startTime = performance.now();
 
@@ -134,10 +141,10 @@ export const GlslShaderCanvas: React.FC<GlslShaderCanvasProps> = React.memo(({
 
       if (iResolutionLoc) gl.uniform3f(iResolutionLoc, canvas.width, canvas.height, 1);
       if (iTimeLoc) gl.uniform1f(iTimeLoc, elapsed);
-      if (iMouseLoc) gl.uniform4f(iMouseLoc, 0, 0, 0, 0);
+      if (iMouseLoc) gl.uniform4f(iMouseLoc, mouseX, mouseY, 0, 0);
       if (uResolutionLoc) gl.uniform2f(uResolutionLoc, canvas.width, canvas.height);
       if (uTimeLoc) gl.uniform1f(uTimeLoc, elapsed);
-      if (uMouseLoc) gl.uniform2f(uMouseLoc, 0, 0);
+      if (uMouseLoc) gl.uniform2f(uMouseLoc, mouseX, mouseY);
       if (resolutionLoc) gl.uniform2f(resolutionLoc, canvas.width, canvas.height);
       if (timeLoc) gl.uniform1f(timeLoc, elapsed);
 
@@ -168,6 +175,7 @@ export const GlslShaderCanvas: React.FC<GlslShaderCanvasProps> = React.memo(({
     return () => {
       controlRef.current = null;
       if (rafId) cancelAnimationFrame(rafId);
+      stopTracking();
       observer?.disconnect();
       gl.deleteBuffer(buffer);
       gl.deleteProgram(program);

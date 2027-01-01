@@ -299,8 +299,8 @@ h3 {
   --sidebar-shadow-width: 8px;
   --shadow-fade:
     transparent var(--window-radius),
-    rgb(var(--sidebar-shadow-rgb) / 50%) var(--window-radius),
-    rgb(var(--sidebar-shadow-rgb) / 20%) calc(var(--window-radius) + 3px),
+    rgb(var(--sidebar-shadow-rgb) / 1%) var(--window-radius),
+    rgb(var(--sidebar-shadow-rgb) / 0.5%) calc(var(--window-radius) + 3px),
     transparent calc(var(--window-radius) + var(--sidebar-shadow-width));
   content: "";
   position: absolute;
@@ -310,7 +310,6 @@ h3 {
     radial-gradient(circle at right bottom, var(--shadow-fade)) top / 100% var(--window-radius) no-repeat,
     linear-gradient(to left, var(--shadow-fade)) center / 100% calc(100% - 2 * var(--window-radius)) no-repeat,
     radial-gradient(circle at right top, var(--shadow-fade)) bottom / 100% var(--window-radius) no-repeat;
-  opacity: 0.02;
   pointer-events: none;
 }
 

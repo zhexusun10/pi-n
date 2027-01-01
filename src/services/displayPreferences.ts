@@ -17,9 +17,20 @@ export const DEFAULT_CUSTOM_ACCENT_HEX = "#F09082"; // Thinking card coral (--pi
 export const COLLAPSE_CARDS_KEY = "pi_n_collapse_cards_v1";
 export const COMPLETION_NOTIFICATIONS_KEY = "pi_n_completion_notifications_v1";
 export const COMPLETION_NOTIFICATION_SOUND_KEY = "pi_n_completion_notification_sound_v1";
-export type LandingBackground = "paths" | "grid" | "custom";
+export type LandingBackground = "grid" | "pixels" | "custom";
 export type CustomCodeLanguage = "html" | "css" | "svg" | "js" | "glsl";
+export function backgroundWebUrl(value: string): string | null {
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 export type CustomLandingBackground =
+  | { kind: "web"; name: string; url: string }
+  | { kind: "image" | "video"; name: string; mediaId: string }
   | {
       kind: "image";
       name: string;
@@ -341,7 +352,13 @@ const CUSTOM_CODE_LANGUAGES = new Set<string>(["html", "css", "svg", "js", "glsl
 function isValidCustomLandingBackground(value: unknown): value is CustomLandingBackground {
   if (!value || typeof value !== "object") return false;
   const record = value as Record<string, unknown>;
-  if (typeof record.name !== "string") return false;
+  if (typeof record.name !== "string" || "blob" in record) return false;
+  if (record.kind === "web") {
+    return typeof record.url === "string" && backgroundWebUrl(record.url) === record.url;
+  }
+  if ((record.kind === "image" || record.kind === "video") && "mediaId" in record) {
+    return !("dataUrl" in record) && typeof record.mediaId === "string" && /^[0-9a-f]{32}$/.test(record.mediaId);
+  }
   if (record.kind === "image") {
     return typeof record.dataUrl === "string" && record.dataUrl.startsWith("data:image/");
   }
@@ -370,7 +387,7 @@ export function readLandingBackground(storage?: ReadableStorage): LandingBackgro
   try {
     const store = readableStorage(storage);
     const value = store?.getItem(LANDING_BACKGROUND_KEY);
-    if (value === "paths") return "paths";
+    if (value === "pixels") return value;
     if (value === "custom") {
       return readCustomLandingBackground(store ?? undefined) ? "custom" : "grid";
     }
@@ -395,12 +412,14 @@ export function currentCustomLandingBackground(): CustomLandingBackground | null
 export function setCustomLandingBackground(
   custom: CustomLandingBackground | null,
   storage?: WritableStorage,
-): void {
+): boolean {
   customLandingBackground = custom;
+  let persisted = false;
   try {
     const store = writableStorage(storage);
     if (custom) store?.setItem(CUSTOM_LANDING_BACKGROUND_KEY, JSON.stringify(custom));
     else store?.removeItem(CUSTOM_LANDING_BACKGROUND_KEY);
+    persisted = !!store;
   } catch {
     // Keep the choice for this session even if browser storage is blocked or full.
   }
@@ -411,6 +430,7 @@ export function setCustomLandingBackground(
     } catch { }
   }
   for (const listener of backgroundListeners) listener();
+  return persisted;
 }
 
 export function setLandingBackground(background: LandingBackground, storage?: WritableStorage): void {

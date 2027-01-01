@@ -7,14 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added a static Pixel field Home background with colored squares sized to one cell of the sidebar logo and evenly shaded gray dots that thin toward the edges. The three colors are balanced, with any extra squares blue or coral.
+- Drop or choose a single file for Home backgrounds, including animated images, muted looping videos, HTTPS shortcuts and self-contained code. Desktop now runs HTML and Canvas backgrounds in an isolated frame.
+- Piⁿ reopens the conversation you were viewing when you quit. If you left on Home, it stays on Home.
+
 ### Changed
 
+- Softened the fade at the top of macOS conversations and extended it to 39px without changing the titlebar drag area.
+- New live activity summaries fade and slide up with the same timing as their text and icon updates.
+- Sidebar running dots now grow and fade in over 160ms, matching the unread dot’s exit.
+- Grouped Desktop settings in a single panel above the Accent color and Home background previews, previously under UI.
+- Removed Animated paths. Home now offers Tri-color grid, Pixel field and Custom.
 - Widened and softened the shadow along the workbench’s sidebar edge.
 - Reduced default borders and the sidebar divider from 0.8px to 0.5px, and softened the dark-mode sidebar divider to better match the native window outline.
 - Reduced the maximum width of user message bubbles on wide and narrow screens.
 
 ### Fixed
 
+- Opening a sent message for editing on macOS no longer shifts the conversation down when scrolled to the bottom.
 - Background Code Mode launch receipts now show the requested timeout in seconds, just like Bash. Truncated results again include the `read with offset/limit` hint next to the full log path.
 - Editing a Direct message immediately after reopening a conversation no longer fails if Pi is still starting its background session.
 - Clicking Updates in the Settings sidebar now keeps it in view when Integrations finishes loading above it.

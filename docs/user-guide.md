@@ -102,9 +102,15 @@ If Pi^n also has its own `models.json`, local Pi definitions win for the same pr
 
 ## Customize the home screen
 
-In **Settings → UI**, choose **Tri-color grid** (the default), **Animated paths** or **+** to upload a custom background. You can import an image or use self-contained HTML, CSS, SVG or GLSL. Only the browser version runs background scripts, including JavaScript Canvas. Use code you trust.
+In **Settings → Desktop → Home background**, choose **Tri-color grid** (default), **Pixel field** (a fading pattern with the three logo colors), or drop a file on **+**. Clicking **+** opens the same file picker for every format. Drop another file on the preview to replace it, then **Save**. Cancel keeps your previous background.
 
-Under **Accent color**, choose **Blue** (the default), **Neutral** or **Custom**. Neutral uses dark controls in light mode and light controls in dark mode. For Custom, enter a hex color and either use the suggested message bubble tint or choose a second color, then save. Dark mode lightens dim accents for readability and keeps your saved hex values. Sidebar selection and hover backgrounds stay neutral gray with every accent. In the same card you can also configure **Enable Compile mode**, **Auto-expand chain of thought while running**, **Completion notifications** (on by default, with a desktop OS permission button when needed), and **Notification sound** (off by default). Appearance and notification preferences are local to this browser or desktop app. **Enable Compile mode** is saved in the active Run database. Turning it off hides Compile for new conversations and skips Compile prewarming; existing Runs are not converted.
+- Images (including animated GIF, WebP and APNG) and videos are kept in their original format, up to 100 MiB. Codec support depends on your browser or desktop WebView. Videos loop silently and pause when Home is inactive.
+- Import self-contained HTML, CSS, SVG, JavaScript Canvas or GLSL files, or choose **Paste code or URL**. Code is limited to 512 KiB. Scripts run in a sandbox without application access; external dependencies are blocked. Only use code you trust.
+- For an online background, paste an HTTPS URL or import a Windows `.url` or XML `.webloc` shortcut. Home contacts the site after you save, not while editing. Pages that disallow embedding or need sign-in may not work.
+
+Under **Accent color**, choose **Blue** (the default), **Neutral** or **Custom**. Neutral uses dark controls in light mode and light controls in dark mode. For Custom, enter a hex color and either use the suggested message bubble tint or choose a second color, then save. Dark mode lightens dim accents for readability and keeps your saved hex values. Sidebar selection and hover backgrounds stay neutral gray with every accent.
+
+In **Settings → UI**, configure **Enable Compile mode**, **Auto-expand chain of thought while running**, **Completion notifications** (on by default, with a desktop OS permission button when needed), and **Notification sound** (off by default). Appearance and notification preferences are local to this browser or desktop app. **Enable Compile mode** is saved in the active Run database. Turning it off hides Compile for new conversations and skips Compile prewarming; existing Runs are not converted.
 
 ## Choose node workspace isolation
 

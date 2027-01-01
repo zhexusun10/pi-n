@@ -1910,6 +1910,90 @@ test("a missing workspace is retired after switching without repository detectio
   } finally { await context.close(); }
 });
 
+test("startup restores the viewed conversation, not a background Run, and respects Home on exit", { timeout: 30_000 }, async () => {
+  const background = { ...admittedDirect("background", "Still working"),
+    ...runFixture("background", 1, { ...workerActivity, direct: "none" }) };
+  let snapshot = empty;
+  const { context, page, errors, calls } = await app(async (route, command, body) => {
+    let result;
+    if (command === "bootstrap") result = { ...bootstrap, snapshot, runs: ["fast", "background"],
+      conversations: [summary(background), summary(fast)] };
+    else if (command === "snapshot_if_changed" && body.runId === "background") result = fixturePoll(body, background);
+    else return false;
+    await route.fulfill({ json: { result } }); return true;
+  });
+  const card = page.locator('[data-run-id="fast"]');
+  const selected = page.locator('[data-run-id="fast"].chosen:not(.is-loading)');
+  try {
+    await card.click();
+    await selected.waitFor();
+    snapshot = background;
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await selected.waitFor();
+    await page.locator(".workbench").waitFor();
+    assert.equal(calls.filter(c => c.command === "snapshot" && c.body.runId === "fast").length, 2);
+    await page.getByRole("button", { name: "New conversation", exact: true }).click();
+    await page.locator(".landing-screen textarea").waitFor();
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await card.waitFor();
+    assert.equal(await page.locator(".run-item.chosen").count(), 0);
+    assert.equal(await page.locator(".landing-screen textarea").isEnabled(), true);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("a slow saved conversation cannot override New conversation or cross data folders", { timeout: 30_000 }, async () => {
+  let dataPath = bootstrap.dataPath, hold = false, pending;
+  const { context, page, errors } = await app(async (route, command, body) => {
+    if (command === "bootstrap") {
+      await route.fulfill({ json: { result: { ...bootstrap, snapshot: empty, dataPath } } });
+      return true;
+    }
+    if (hold && command === "snapshot" && body.runId === "fast") { pending = route; return true; }
+    return false;
+  });
+  const card = page.locator('[data-run-id="fast"]');
+  try {
+    await card.click();
+    await page.locator(".workbench").waitFor();
+    dataPath = "/another-store";
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await card.waitFor();
+    assert.equal(await page.locator(".run-item.chosen").count(), 0);
+    dataPath = bootstrap.dataPath;
+    hold = true;
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await until(() => !!pending);
+    await page.getByRole("button", { name: "New conversation", exact: true }).click();
+    const composer = page.locator(".landing-screen textarea");
+    await composer.fill("Keep this draft");
+    await pending.fulfill({ json: { result: fast } }).catch(() => {});
+    await page.clock.runFor(1000);
+    assert.equal(await composer.inputValue(), "Keep this draft");
+    assert.equal(await page.locator(".run-item.chosen").count(), 0);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
+test("startup ignores a saved conversation no longer in the workspace index", { timeout: 30_000 }, async () => {
+  let removed = false;
+  const { context, page, errors, calls } = await app(async (route, command) => {
+    if (!removed || command !== "bootstrap") return false;
+    await route.fulfill({ json: { result: { ...bootstrap, snapshot: empty, conversations: [], runs: [] } } });
+    return true;
+  });
+  try {
+    await page.locator('[data-run-id="fast"]').click();
+    await page.locator(".workbench").waitFor();
+    removed = true;
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await page.waitForFunction(() => localStorage.getItem("pi-n-format-v1:/mock:pi_n_last_conversation") === "");
+    assert.equal(await page.locator(".landing-screen textarea").isVisible(), true);
+    assert.equal(calls.filter(c => c.command === "snapshot" && c.body.runId === "fast").length, 1);
+    assert.deepEqual(errors, []);
+  } finally { await context.close(); }
+});
+
 test("startup waits for bootstrap and rejects stale running summaries without leaving home", { timeout: 30_000 }, async () => {
   const settled = recoveryGraph("failed");
   const { planType: _route, ...stale } = { ...settled.planning, status: "running" };
@@ -4315,7 +4399,7 @@ test("Graph and Serial replay place the shared response after all pre-dispatch q
     try {
       for (let reload = 0; reload < 2; reload++) {
         if (reload) await page.reload({ waitUntil: "domcontentloaded" });
-        await page.locator('[data-run-id="fast"]').click();
+        else await page.locator('[data-run-id="fast"]').click();
         if (planType === "graph") await page.locator('.task-node[data-node-id="task"]').click();
         await page.getByText(response, { exact: true }).waitFor();
         for (const text of messages) {

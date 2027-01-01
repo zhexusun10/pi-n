@@ -1,4 +1,5 @@
 import React, { memo, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCardAppear } from "../services/cardAnimations";
 import { usePrefersReducedMotion } from "../services/displayPreferences";
 import {
   AlertCircle,
@@ -314,6 +315,21 @@ export const ActivitySummaryRow: React.FC<ActivitySummaryRowProps> = memo(({
 
   const items = transitionSnapshot?.items ?? item.summaryItems ?? [];
   const summaryOpen = transitionSnapshot?.summaryOpen ?? item.summaryOpen;
+  const animateHeader = !reduceMotion && transitionPhase === "idle";
+  const appear = useCardAppear(item.id, item.status === "running", item.timestamp,
+    animateHeader ? items[0]?.animateAppear : false);
+  // Move the header as one unit; live width and icon updates run independently inside it.
+  useLayoutEffect(() => {
+    if (!appear) return;
+    const animation = headerInnerRef.current?.animate([
+      { opacity: 0, transform: "translateY(4px)" },
+      { opacity: 1, transform: "none" },
+    ], labelMotion);
+    return () => animation?.cancel();
+  }, [appear]);
+  useLayoutEffect(() => {
+    if (!animateHeader && appear) headerInnerRef.current?.getAnimations().forEach(animation => animation.cancel());
+  }, [animateHeader, appear]);
   const summary = useMemo(
     () => summarizeActivityGroup(items, undefined, { isOpen: summaryOpen }),
     [items, summaryOpen],
@@ -407,7 +423,7 @@ export const ActivitySummaryRow: React.FC<ActivitySummaryRowProps> = memo(({
       aria-expanded={isExpanded}
       aria-busy={summary.isRunning}
     >
-      <SummaryLabel icon={summary.icon} text={summary.text} animate={!reduceMotion && transitionPhase === "idle"} />
+      <SummaryLabel icon={summary.icon} text={summary.text} animate={animateHeader} />
       <ChevronRight size={13} className="activity-summary-chevron" aria-hidden="true" />
     </button>
   );

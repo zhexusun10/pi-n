@@ -63,6 +63,22 @@ pub fn run() {
         tray::show_main_window(app);
     }));
     let app = builder
+        // Serve only a fixed, isolated frame. No imported content or file paths
+        // cross IPC, and the main WebView keeps its self-only script policy.
+        .register_uri_scheme_protocol("pin-bg", |_, request| {
+            let frames = if request.uri().path() == "/web" {
+                "https:"
+            } else {
+                "'none'"
+            };
+            tauri::http::Response::builder()
+                .header("Content-Type", "text/html; charset=utf-8")
+                .header("Content-Security-Policy", format!(
+                    "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; frame-src {frames}; base-uri 'none'; form-action 'none'"
+                ))
+                .body(include_bytes!("background.html").as_slice())
+                .unwrap()
+        })
         .plugin(tauri_plugin_process::init())
         .on_page_load(|webview, payload| {
             if webview.label() == "main"

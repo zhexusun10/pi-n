@@ -1,10 +1,9 @@
-import type { CustomCodeLanguage, CustomLandingBackground } from "./displayPreferences";
+import { backgroundWebUrl, type CustomCodeLanguage, type CustomLandingBackground } from "./displayPreferences";
+import type { BackgroundDraft } from "./backgroundMedia";
 
 export const MAX_CUSTOM_CODE_BYTES = 512 * 1024;
-export const MAX_CUSTOM_IMAGE_RAW_BYTES = 20 * 1024 * 1024;
-export const MAX_CUSTOM_IMAGE_DATA_URL_CHARS = 2_500_000;
-const SOFT_CUSTOM_IMAGE_DATA_URL_CHARS = 1_800_000;
-const MAX_CUSTOM_IMAGE_DIMENSION = 2560;
+export const MAX_BACKGROUND_MEDIA_BYTES = 100 * 1024 * 1024;
+const INLINE_IMAGE_BYTES = 1024 * 1024;
 
 export type CustomBackgroundErrorCode = "unsupported" | "empty" | "too-large" | "read-failed";
 
@@ -20,12 +19,17 @@ export class CustomBackgroundError extends Error {
 
 const RASTER_IMAGE_EXTENSIONS: Readonly<Record<string, string>> = {
   png: "image/png",
+  apng: "image/apng",
   jpg: "image/jpeg",
   jpeg: "image/jpeg",
   webp: "image/webp",
   gif: "image/gif",
   avif: "image/avif",
   bmp: "image/bmp",
+};
+
+const VIDEO_EXTENSIONS: Readonly<Record<string, string>> = {
+  mp4: "video/mp4", m4v: "video/mp4", webm: "video/webm", mov: "video/quicktime", ogv: "video/ogg",
 };
 
 const CODE_EXTENSIONS: Readonly<Record<string, CustomCodeLanguage>> = {
@@ -39,18 +43,20 @@ const CODE_EXTENSIONS: Readonly<Record<string, CustomCodeLanguage>> = {
   fs: "glsl",
 };
 
+export const BACKGROUND_FILE_ACCEPT = [
+  "image/*", "video/*", ".url", ".webloc",
+  ...[...Object.keys(RASTER_IMAGE_EXTENSIONS), ...Object.keys(VIDEO_EXTENSIONS), ...Object.keys(CODE_EXTENSIONS), "svg"].map(ext => "." + ext),
+].join(",");
+
 export type CustomBackgroundFileKind =
-  | { kind: "image"; mimeType: string; compressible: boolean }
+  | { kind: "image" | "video"; mimeType: string }
+  | { kind: "web"; format: "url" | "webloc" }
   | { kind: "code"; language: CustomCodeLanguage };
 
-export function classifyCustomBackgroundFile(
-  name: string,
-  mimeType: string,
-  options?: { preferSvgAsCode?: boolean },
-): CustomBackgroundFileKind | null {
+export function classifyCustomBackgroundFile(name: string, mimeType: string): CustomBackgroundFileKind | null {
   const ext = name.includes(".") ? name.slice(name.lastIndexOf(".") + 1).toLowerCase() : "";
   const normalizedMime = mimeType.trim().toLowerCase().split(";")[0] ?? "";
-
+  if (ext === "url" || ext === "webloc") return { kind: "web", format: ext };
   if (Object.hasOwn(CODE_EXTENSIONS, ext)) {
     return { kind: "code", language: CODE_EXTENSIONS[ext] };
   }
@@ -59,19 +65,11 @@ export function classifyCustomBackgroundFile(
   if (normalizedMime === "text/javascript" || normalizedMime === "application/javascript") {
     return { kind: "code", language: "js" };
   }
-  if (ext === "svg" || normalizedMime === "image/svg+xml") {
-    if (options?.preferSvgAsCode) {
-      return { kind: "code", language: "svg" };
-    }
-    return { kind: "image", mimeType: "image/svg+xml", compressible: false };
-  }
-  if (Object.hasOwn(RASTER_IMAGE_EXTENSIONS, ext)) {
-    const resolvedMime = normalizedMime.startsWith("image/") ? normalizedMime : RASTER_IMAGE_EXTENSIONS[ext];
-    return { kind: "image", mimeType: resolvedMime, compressible: resolvedMime !== "image/gif" };
-  }
-  if (normalizedMime.startsWith("image/")) {
-    return { kind: "image", mimeType: normalizedMime, compressible: normalizedMime !== "image/gif" };
-  }
+  if (ext === "svg" || normalizedMime === "image/svg+xml") return { kind: "image", mimeType: "image/svg+xml" };
+  if (Object.hasOwn(VIDEO_EXTENSIONS, ext)) return { kind: "video", mimeType: VIDEO_EXTENSIONS[ext] };
+  if (Object.hasOwn(RASTER_IMAGE_EXTENSIONS, ext)) return { kind: "image", mimeType: RASTER_IMAGE_EXTENSIONS[ext] };
+  if (normalizedMime.startsWith("video/")) return { kind: "video", mimeType: normalizedMime };
+  if (normalizedMime.startsWith("image/")) return { kind: "image", mimeType: normalizedMime };
   return null;
 }
 
@@ -79,6 +77,7 @@ export function classifyCustomBackgroundFile(
 export function detectCustomCodeLanguage(code: string): CustomCodeLanguage {
   const trimmed = code.trim();
   if (!trimmed) return "css";
+  if (/^<(!doctype|html|head|body|style|script|canvas|div|section|main|header)\b/i.test(trimmed)) return "html";
 
   if (
     /\bvoid\s+mainImage\s*\(/i.test(trimmed)
@@ -160,18 +159,30 @@ function inferCssHostMarkup(css: string): string {
 
 type CodeBackground = Extract<CustomLandingBackground, { kind: "code" }>;
 
-// The desktop WebView's script-src 'self' also applies to srcdoc. Never
-// grant same-origin access or let preview execute more than the saved frame.
-export function backgroundSandbox(language: CustomCodeLanguage, desktop: boolean): string {
-  return !desktop && (language === "js" || language === "html") ? "allow-scripts" : "";
+export function backgroundSandbox(language: CustomCodeLanguage): string {
+  return language === "js" || language === "html" ? "allow-scripts" : "";
 }
+
+// Only relative movement is forwarded. Never give a background focus, input
+// events, direct DOM access, or a way to intercept clicks on the composer.
+const POINTER_BRIDGE = `<script>
+addEventListener("message", event => {
+  if (event.source !== parent || event.data?.type !== "background-pointer") return;
+  const {x, y} = event.data;
+  const target = document.querySelector("canvas") || document.body;
+  for (const name of ["pointermove", "mousemove"]) {
+    const EventType = name === "pointermove" ? PointerEvent : MouseEvent;
+    target?.dispatchEvent(new EventType(name, {clientX:x, clientY:y, bubbles:true}));
+  }
+});
+</script>`;
 
 export function buildCustomCodeBackgroundDocument(background: CodeBackground): string {
   // Restrict the opaque frame to self-contained backgrounds. Put the policy
   // before all imported markup, including HTML supplied with its own head.
   const policy = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'";
   const html = backgroundDocument(background).replace(/^\s*<!doctype\s+html\s*>/i, "");
-  return `<!doctype html><meta http-equiv="Content-Security-Policy" content="${policy}">${html}`;
+  return `<!doctype html><meta http-equiv="Content-Security-Policy" content="${policy}">${backgroundSandbox(background.language) ? POINTER_BRIDGE : ""}${html}`;
 }
 
 function backgroundDocument(background: CodeBackground): string {
@@ -255,7 +266,7 @@ export function buildGlslFragmentSource(rawCode: string): string {
   return `${preamble.join("\n")}\n${code}\n${trailer}`;
 }
 
-function readFileAsDataUrl(file: File): Promise<string> {
+function readFileAsDataUrl(file: Blob): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result ?? ""));
@@ -264,107 +275,62 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-function normalizeImageDataUrl(dataUrl: string, mimeType: string): string {
-  if (dataUrl.startsWith("data:image/")) return dataUrl;
-  const commaIndex = dataUrl.indexOf(",");
-  if (commaIndex === -1) return dataUrl;
-  return `data:${mimeType};base64,${dataUrl.slice(commaIndex + 1)}`;
-}
-
-function loadImage(src: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = () => reject(new CustomBackgroundError("read-failed"));
-    img.src = src;
-  });
-}
-
-async function compressRasterImageDataUrl(dataUrl: string): Promise<string> {
-  const img = await loadImage(dataUrl);
-  const srcWidth = img.naturalWidth || img.width;
-  const srcHeight = img.naturalHeight || img.height;
-  if (srcWidth <= 0 || srcHeight <= 0) {
-    throw new CustomBackgroundError("read-failed");
-  }
-
-  let scale = Math.min(1, MAX_CUSTOM_IMAGE_DIMENSION / Math.max(srcWidth, srcHeight));
-  const qualities = [0.88, 0.8, 0.72];
-
-  for (let round = 0; round < 3; round += 1) {
-    const width = Math.max(1, Math.round(srcWidth * scale));
-    const height = Math.max(1, Math.round(srcHeight * scale));
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new CustomBackgroundError("read-failed");
-    ctx.drawImage(img, 0, 0, width, height);
-
-    for (const mime of ["image/webp", "image/jpeg"]) {
-      for (const quality of qualities) {
-        const candidate = canvas.toDataURL(mime, quality);
-        if (candidate.startsWith(`data:${mime};`) && candidate.length <= MAX_CUSTOM_IMAGE_DATA_URL_CHARS) {
-          return candidate;
-        }
+// Decode before staging so an unsupported codec can't replace a working background.
+async function checkMedia(blob: Blob, kind: "video" | "image") {
+  const url = URL.createObjectURL(blob);
+  const media = document.createElement(kind === "video" ? "video" : "img");
+  let timeout: number | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const fail = () => reject(new CustomBackgroundError("read-failed"));
+      timeout = window.setTimeout(fail, 15_000);
+      media.onerror = fail;
+      if (media instanceof HTMLVideoElement) {
+        media.muted = true;
+        media.preload = "auto";
+        media.onloadeddata = () => media.videoWidth ? resolve() : fail();
+      } else {
+        media.onload = () => resolve();
       }
-    }
-    scale *= 0.75;
+      media.src = url;
+    });
+  } finally {
+    window.clearTimeout(timeout);
+    media.removeAttribute("src");
+    if (media instanceof HTMLVideoElement) media.load();
+    URL.revokeObjectURL(url);
   }
-
-  throw new CustomBackgroundError("too-large");
 }
 
-export async function parseCustomBackgroundFile(
-  file: File,
-  options?: { preferSvgAsCode?: boolean },
-): Promise<CustomLandingBackground> {
-  const kind = classifyCustomBackgroundFile(file.name, file.type, options);
-  if (!kind) {
-    throw new CustomBackgroundError("unsupported");
-  }
+function shortcutUrl(text: string, format: "url" | "webloc") {
+  if (format === "url") return /^URL=(.+)$/im.exec(text)?.[1]?.trim();
+  const xml = new DOMParser().parseFromString(text, "application/xml");
+  const key = Array.from(xml.querySelectorAll("dict > key")).find(node => node.textContent === "URL");
+  return key?.nextElementSibling?.textContent?.trim();
+}
 
-  const displayName = file.name.trim() || (kind.kind === "image" ? "image" : `background.${kind.language}`);
-
-  if (kind.kind === "code") {
-    if (file.size > MAX_CUSTOM_CODE_BYTES) {
-      throw new CustomBackgroundError("too-large");
+export async function parseCustomBackgroundFile(file: File): Promise<BackgroundDraft> {
+  const format = classifyCustomBackgroundFile(file.name, file.type);
+  if (!format) throw new CustomBackgroundError("unsupported");
+  const name = file.name.trim() || "background";
+  if (format.kind === "code" || format.kind === "web") {
+    if (file.size > MAX_CUSTOM_CODE_BYTES) throw new CustomBackgroundError("too-large");
+    const code = await file.text();
+    if (!code.trim()) throw new CustomBackgroundError("empty");
+    if (format.kind === "web") {
+      const url = backgroundWebUrl(shortcutUrl(code, format.format) ?? "");
+      if (!url) throw new CustomBackgroundError("unsupported");
+      return { kind: "web", name, url };
     }
-    let code: string;
-    try {
-      code = await file.text();
-    } catch {
-      throw new CustomBackgroundError("read-failed");
-    }
-    if (code.trim().length === 0) {
-      throw new CustomBackgroundError("empty");
-    }
-    return {
-      kind: "code",
-      name: displayName,
-      language: kind.language,
-      code,
-    };
+    return { kind: "code", name, language: format.language, code };
   }
 
-  if (file.size > MAX_CUSTOM_IMAGE_RAW_BYTES) {
-    throw new CustomBackgroundError("too-large");
+  if (file.size > MAX_BACKGROUND_MEDIA_BYTES) throw new CustomBackgroundError("too-large");
+  const blob = file.slice(0, file.size, format.mimeType);
+  await checkMedia(blob, format.kind);
+  // Never rasterize an animation through a single canvas frame.
+  if (format.kind === "image" && file.size <= INLINE_IMAGE_BYTES) {
+    return { kind: "image", name, dataUrl: await readFileAsDataUrl(blob) };
   }
-  const rawDataUrl = normalizeImageDataUrl(await readFileAsDataUrl(file), kind.mimeType);
-  if (!rawDataUrl.startsWith("data:image/")) {
-    throw new CustomBackgroundError("read-failed");
-  }
-
-  if (rawDataUrl.length <= SOFT_CUSTOM_IMAGE_DATA_URL_CHARS) {
-    return { kind: "image", name: displayName, dataUrl: rawDataUrl };
-  }
-  if (!kind.compressible) {
-    if (rawDataUrl.length <= MAX_CUSTOM_IMAGE_DATA_URL_CHARS) {
-      return { kind: "image", name: displayName, dataUrl: rawDataUrl };
-    }
-    throw new CustomBackgroundError("too-large");
-  }
-
-  const compressed = await compressRasterImageDataUrl(rawDataUrl);
-  return { kind: "image", name: displayName, dataUrl: compressed };
+  return { kind: format.kind, name, blob };
 }

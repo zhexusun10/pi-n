@@ -26,7 +26,7 @@ import { useSidebarPreview } from "./SidebarPreview";
 import { WorkspaceHoverPreview } from "./WorkspaceHoverPreview";
 import { RunHoverPreview } from "./RunHoverPreview";
 import { ContextMenu, ContextMenuSubmenu, contextMenuAnchor, type ContextMenuAnchor } from "../ui/context-menu";
-import { PiBrandMark } from "../ui/PiBrandMark";
+import { PiBrandMark, SIDEBAR_MARK_SIZE } from "../ui/PiBrandMark";
 import { sidebarScrollbarProps } from "../ui/edgeScrollbar";
 import type { ReadLocalStatus } from "../../hooks/useRepositoryStatus";
 import { branchAheadBehind, useWorkspaceBranchStatus, type WorkspaceBranchState } from "../../hooks/useWorkspaceBranchStatus";
@@ -394,20 +394,24 @@ const RunStatus = React.memo(function RunStatus({ pinColor, light, hookTarget, r
   const showMarker = !!pinColor || !!light;
   const slideClock = hookTarget && !reduceMotion;
   const pinTransition = { duration: pinColor && !reduceMotion ? 0.2 : 0, ease: CARD_EASE };
+  const dotTransition = { duration: 0.16, ease: CARD_COLLAPSE_EASE };
+  const enterPulse = light === "working" && !pinColor && !hookTarget && !reduceMotion;
+  const enterTransition = slideClock ? { duration: 0.16, delay: 0.05, ease: CARD_EASE }
+    : enterPulse ? dotTransition : pinTransition;
   const exitTransition = light === "unread" && !reduceMotion
-    ? { duration: 0.16, ease: CARD_COLLAPSE_EASE }
+    ? dotTransition
     : hookTarget ? { duration: 0 } : pinTransition;
   const dot = (
-    <AnimatePresence initial={false}>
+    <AnimatePresence initial={enterPulse}>
       {showMarker && (
         <motion.span
           key="run-dot"
           className="run-dot-slot"
           aria-hidden="true"
-          initial={slideClock || pinTransition.duration ? { opacity: 0, scale: 0 } : false}
+          initial={enterTransition.duration ? { opacity: 0, scale: 0 } : false}
           animate={{ opacity: 1, scale: 1 }}
           exit={{ opacity: 0, scale: 0, transition: exitTransition }}
-          transition={slideClock ? { duration: 0.16, delay: 0.05, ease: CARD_EASE } : pinTransition}
+          transition={enterTransition}
         >
           <span
             className={pinColor
@@ -1294,7 +1298,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
       }}>
       <div className="sidebar-brand-row">
         <div className="brand" aria-label="Pi^n">
-          <PiBrandMark width={23} height={19} />
+          <PiBrandMark {...SIDEBAR_MARK_SIZE} />
         </div>
       </div>
 

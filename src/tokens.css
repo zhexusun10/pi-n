@@ -25,7 +25,8 @@
   --radius-compact: 11px;
   --radius-surface: 16px;
   --radius-composer: 26px;
-  --border-width: 0.8px;
+  --border-hairline: 0.5px;
+  --border-width: 0.5px;
   --border-default: #E7E7E7;
   --border-hover: #CBD5E1;
   --border-subtle: #F1F5F9;

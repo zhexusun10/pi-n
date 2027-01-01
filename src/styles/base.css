@@ -5,6 +5,7 @@
   --floating-card-shadow: 0 0 8px rgb(var(--shadow-rgb) / 0.04);
   --workbench-divider-shadow: 0 0 5px rgb(var(--shadow-rgb) / 0.05);
   --sidebar-shadow-rgb: var(--shadow-rgb);
+  --sidebar-divider-color: var(--border-default);
   --composer-bottom-inset: 14px;
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
   color: var(--text-primary);
@@ -18,6 +19,7 @@
 :root.dark {
   --workbench-divider-shadow: 0 0 5px rgb(255 255 255 / 0.05);
   --sidebar-shadow-rgb: 255 255 255;
+  --sidebar-divider-color: var(--border-subtle);
 }
 
 * {
@@ -268,7 +270,6 @@ h3 {
 .app-shell {
   /* Match the normal Windows 11 window corner (DWMWCP_ROUND). */
   --window-radius: 8px;
-  --sidebar-divider-width: 0.8px;
   /* Default top inset for the first message. */
   --shell-content-top: 24px;
   flex: 1;
@@ -295,20 +296,21 @@ h3 {
 /* Measure from the same contour along the straight edge and both quarter
    circles. The three tiles meet at the tangents without overlapping. */
 .sidebar:not(.is-collapsed)::before {
+  --sidebar-shadow-width: 8px;
   --shadow-fade:
     transparent var(--window-radius),
     rgb(var(--sidebar-shadow-rgb) / 50%) var(--window-radius),
-    rgb(var(--sidebar-shadow-rgb) / 20%) calc(var(--window-radius) + 2px),
-    transparent calc(var(--window-radius) + 5px);
+    rgb(var(--sidebar-shadow-rgb) / 20%) calc(var(--window-radius) + 3px),
+    transparent calc(var(--window-radius) + var(--sidebar-shadow-width));
   content: "";
   position: absolute;
   inset: 0 calc(-1 * var(--window-radius)) 0 auto;
-  width: calc(var(--window-radius) + 5px);
+  width: calc(var(--window-radius) + var(--sidebar-shadow-width));
   background:
     radial-gradient(circle at right bottom, var(--shadow-fade)) top / 100% var(--window-radius) no-repeat,
     linear-gradient(to left, var(--shadow-fade)) center / 100% calc(100% - 2 * var(--window-radius)) no-repeat,
     radial-gradient(circle at right top, var(--shadow-fade)) bottom / 100% var(--window-radius) no-repeat;
-  opacity: 0.04;
+  opacity: 0.02;
   pointer-events: none;
 }
 
@@ -321,7 +323,7 @@ h3 {
     border-radius: var(--window-radius) 0 0 var(--window-radius);
     box-sizing: border-box;
     width: var(--window-radius);
-    border: var(--sidebar-divider-width) solid var(--border-default);
+    border: var(--border-hairline) solid var(--sidebar-divider-color);
     border-right: 0;
     pointer-events: none;
     z-index: 0;
@@ -335,7 +337,7 @@ h3 {
   }
 
   .app-shell > .sidebar:not(.is-collapsed) ~ .main {
-    box-shadow: 0 0 0 var(--sidebar-divider-width) var(--border-default);
+    box-shadow: 0 0 0 var(--border-hairline) var(--sidebar-divider-color);
   }
 }
 

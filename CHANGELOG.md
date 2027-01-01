@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Widened and softened the shadow along the workbench’s sidebar edge.
+- Reduced default borders and the sidebar divider from 0.8px to 0.5px, and softened the dark-mode sidebar divider to better match the native window outline.
 - Reduced the maximum width of user message bubbles on wide and narrow screens.
 
 ### Fixed

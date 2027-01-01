@@ -222,7 +222,7 @@ In **Settings → UI**, turn off **Enable Compile mode** to use Direct only for 
 <details>
 <summary><strong>Customize accent color &amp; home background</strong></summary>
 
-In **Settings → Desktop**, switch between **Blue**, **Neutral**, or **Custom** Hex accent colors (with a primary color and an automatic or custom message bubble tint), and pick **Tri-color grid**, **Pixel field**, or **Custom**. Drop a file onto **+** or click to choose one. Images, videos, HTTPS shortcuts and self-contained HTML, CSS, SVG, JavaScript Canvas or GLSL backgrounds are detected automatically.
+In **Settings → Desktop**, switch between **Blue**, **Neutral**, or **Custom** Hex accent colors (with a primary color and an automatic or custom message bubble tint), and pick **Tri-color grid**, **Pixel field**, or **Custom**. Drop a file onto **+** or click to choose one. Images, videos, HTTPS shortcuts and self-contained HTML, CSS, SVG, JavaScript Canvas or GLSL backgrounds are detected automatically. With **Custom** selected, turn on **Hide Home text** to hide the headline and subtitle without moving the composer.
 
 <p align="center">
   <picture>

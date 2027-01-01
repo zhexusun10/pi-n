@@ -76,6 +76,8 @@ test("home background defaults to the tri-color grid and handles unavailable or 
 
   assert.equal(readCustomLandingBackground({ getItem: () => null }), null);
   assert.equal(readCustomLandingBackground({ getItem: () => "{invalid" }), null);
+  const invalidOption = JSON.stringify({ ...JSON.parse(validCustomCode), hideHomeText: "yes" });
+  assert.deepEqual(readCustomLandingBackground({ getItem: () => invalidOption }), JSON.parse(validCustomCode));
   assert.equal(readCustomLandingBackground({ getItem: () => JSON.stringify({ kind: "image", name: "bad.png", dataUrl: "javascript:alert(1)" }) }), null);
   assert.equal(readCustomLandingBackground({ getItem: () => JSON.stringify({ kind: "code", name: "empty.css", language: "css", code: "   " }) }), null);
   assert.deepEqual(

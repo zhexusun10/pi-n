@@ -1641,6 +1641,10 @@
   background: color-mix(in srgb, var(--bg-canvas) 62%, transparent);
 }
 
+.settings-toggle-row.settings-background-text-toggle {
+  padding: 12px 0 0;
+}
+
 .settings-toggle-row > span {
   display: flex;
   flex-direction: column;

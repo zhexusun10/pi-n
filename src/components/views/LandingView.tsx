@@ -7,7 +7,7 @@ import { PiBrandMark } from "../ui/PiBrandMark";
 import type { ComposerDrafts } from "../../services/composerDrafts";
 import type { LandingGoal } from "../../services/landingDraft";
 import { animateUserBubble } from "../../services/messageAnimations";
-import { useCompileModeHidden } from "../../services/displayPreferences";
+import { useCompileModeHidden, useHomeTextHidden } from "../../services/displayPreferences";
 import type { PlanMode } from "../../types";
 
 interface LandingViewProps {
@@ -67,6 +67,7 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
 }) => {
   const reduceMotion = useReducedMotion();
   const hideCompileMode = useCompileModeHidden();
+  const hideHomeText = useHomeTextHidden();
   const isPresent = useIsPresent();
   const opening = usePresenceData() === true;
   const [isComposerExpanded, setIsComposerExpanded] = useState(false);
@@ -131,7 +132,7 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
     >
       <div className="landing-center-content">
         <div className="landing-title-space">
-          <div ref={titleRef} className="landing-title-container">
+          <div ref={titleRef} className="landing-title-container" hidden={hideHomeText}>
             <motion.div
               className="landing-title-copy"
               initial={false}
@@ -194,7 +195,7 @@ export const LandingView: React.FC<LandingViewProps> = React.memo(({
           </div>
           <PromptBox
             layoutId="conversation-composer"
-            expandDelay={TITLE_EXIT_DURATION}
+            expandDelay={hideHomeText ? 0 : TITLE_EXIT_DURATION}
             onExpandedChange={setIsComposerExpanded}
             repository={repository}
             draftStore={draftStore}

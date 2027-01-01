@@ -982,6 +982,7 @@ export const en: Record<string, string> = {
   "随主题调整深浅的灰阶配色": "Shades of gray that adapt to the theme",
   "蓝色气泡、控件和呼吸灯": "Blue bubbles, controls and pulse dot",
   "首页背景": "Home background",
+  "隐藏首页文字": "Hide Home text",
   "支持图片、视频、网页快捷方式和代码。": "Images, videos, web shortcuts or code.",
   "像素点阵": "Pixel field",
   "渐隐的三色像素": "Fading pixels",

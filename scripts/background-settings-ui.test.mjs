@@ -945,6 +945,9 @@ test("home background saves only after acceptance, persists, and preserves the a
       "Desktop groups its text rows together above the two preview sections");
     const accentOptions = desktopCard.getByRole("group", { name: "Accent color", exact: true });
     const backgroundOptions = desktopCard.getByRole("group", { name: "Home background", exact: true });
+    const hideText = desktopCard.getByRole("checkbox", { name: "Hide Home text" });
+    const homeText = page.locator(".landing-title-copy");
+    assert.equal(await hideText.count(), 0, "built-in backgrounds have no custom text option");
     const pixelOption = backgroundOptions.getByRole("radio", { name: /Pixel field/ });
     const pattern = backgroundOptions.getByRole("radio", { name: /Tri-color grid/ });
     const addCustom = backgroundOptions.getByRole("button", { name: "Upload custom background", exact: true });
@@ -1116,6 +1119,8 @@ test("home background saves only after acceptance, persists, and preserves the a
     await customRadio.waitFor();
     assert.equal(await customRadio.isChecked(), true, "pasting custom code selects Custom in the draft");
     assert.equal(await customCode(page).count(), 0, "the draft does not change the live background before save");
+    await hideText.check();
+    assert.equal(await homeText.isVisible(), true);
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
     assert.equal(await customCode(page).count(), 0);
@@ -1128,6 +1133,7 @@ test("home background saves only after acceptance, persists, and preserves the a
       buffer: Buffer.from("<style>body{background:radial-gradient(circle,#dbeafe,#ffffff)}</style>"),
     });
     await backgroundOptions.getByRole("radio", { name: /Custom/ }).waitFor();
+    assert.equal(await hideText.isChecked(), false, "Cancel discards the text setting");
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
     await customCode(page).waitFor();
@@ -1191,10 +1197,14 @@ test("home background saves only after acceptance, persists, and preserves the a
       };
     }));
     await desktopCard.locator("video").waitFor();
+    await hideText.check();
+    const composerTop = () => page.locator(".landing-composer").evaluate(el => el.getBoundingClientRect().top);
+    const beforeHide = await composerTop();
     failSave = true;
     await page.locator(".save-config-btn").click();
     await page.getByRole("alert").filter({ hasText: "Mock save failed" }).waitFor();
     await expectNoMedia();
+    assert.equal(await homeText.isVisible(), true, "failed saves do not hide the text");
     assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem("pi_n_custom_landing_background_v1")).name), "mesh.svg");
     failSave = false;
     await page.locator(".save-config-btn").click();
@@ -1205,10 +1215,15 @@ test("home background saves only after acceptance, persists, and preserves the a
     });
     await playing();
     const media = await page.evaluate(() => JSON.parse(localStorage.getItem("pi_n_custom_landing_background_v1")));
-    assert.deepEqual(Object.keys(media).sort(), ["kind", "mediaId", "name"]);
+    assert.deepEqual(Object.keys(media).sort(), ["hideHomeText", "kind", "mediaId", "name"]);
+    assert.equal(await homeText.isVisible(), false);
+    assert.equal(await composerTop(), beforeHide);
     await page.reload({ waitUntil: "domcontentloaded" });
     await playing();
+    assert.equal(await homeText.isVisible(), false, "the custom background keeps its text preference after reload");
+    assert.equal(await page.locator(".landing-screen textarea").isEnabled(), true);
     await openSettings(page);
+    assert.equal(await hideText.isChecked(), true);
     await page.waitForFunction(() => document.querySelector(".landing-background video")?.paused);
     await input.setInputFiles({ name: "broken.mp4", mimeType: "video/mp4", buffer: Buffer.from("not a video") });
     await desktopCard.getByRole("alert").filter({ hasText: /Could not read/ }).waitFor();
@@ -1219,6 +1234,7 @@ test("home background saves only after acceptance, persists, and preserves the a
     await page.locator(".save-config-btn").click();
     await page.locator(".settings-modal").waitFor({ state: "detached" });
     await grid(page).waitFor();
+    await homeText.waitFor();
     assert.equal(await customImage(page).count(), 0);
     assert.equal(await page.evaluate(() => localStorage.getItem("pi_n_custom_landing_background_v1")), null);
     await expectNoMedia();

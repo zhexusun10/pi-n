@@ -102,7 +102,7 @@ If Pi^n also has its own `models.json`, local Pi definitions win for the same pr
 
 ## Customize the home screen
 
-In **Settings → Desktop → Home background**, choose **Tri-color grid** (default), **Pixel field** (a fading pattern with the three logo colors), or drop a file on **+**. Clicking **+** opens the same file picker for every format. Drop another file on the preview to replace it, then **Save**. Cancel keeps your previous background.
+In **Settings → Desktop → Home background**, choose **Tri-color grid** (default), **Pixel field** (a fading pattern with the three logo colors), or drop a file on **+**. Clicking **+** opens the same file picker for every format. Drop another file on the preview to replace it, then **Save**. Cancel keeps your previous background. When **Custom** is selected, turn on **Hide Home text** to hide the headline and subtitle. The composer stays in place. Switching to a built-in background shows the text again.
 
 - Images (including animated GIF, WebP and APNG) and videos are kept in their original format, up to 100 MiB. Codec support depends on your browser or desktop WebView. Videos loop silently and pause when Home is inactive.
 - Import self-contained HTML, CSS, SVG, JavaScript Canvas or GLSL files, or choose **Paste code or URL**. Code is limited to 512 KiB. Scripts run in a sandbox without application access; external dependencies are blocked. Only use code you trust.

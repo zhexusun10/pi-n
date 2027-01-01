@@ -28,7 +28,8 @@ export function backgroundWebUrl(value: string): string | null {
   }
 }
 
-export type CustomLandingBackground =
+export type CustomBackgroundOptions = { hideHomeText?: boolean };
+export type CustomLandingBackground = CustomBackgroundOptions & (
   | { kind: "web"; name: string; url: string }
   | { kind: "image" | "video"; name: string; mediaId: string }
   | {
@@ -41,7 +42,8 @@ export type CustomLandingBackground =
       name: string;
       language: CustomCodeLanguage;
       code: string;
-    };
+    }
+);
 export type AccentColor = "black" | "blue" | "custom";
 
 type ReadableStorage = Pick<Storage, "getItem">;
@@ -376,7 +378,9 @@ export function readCustomLandingBackground(storage?: ReadableStorage): CustomLa
     const raw = readableStorage(storage)?.getItem(CUSTOM_LANDING_BACKGROUND_KEY);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
-    return isValidCustomLandingBackground(parsed) ? parsed : null;
+    if (!isValidCustomLandingBackground(parsed)) return null;
+    if (typeof parsed.hideHomeText !== "boolean") delete parsed.hideHomeText;
+    return parsed;
   } catch {
     return null;
   }
@@ -451,6 +455,14 @@ function subscribeToBackground(listener: () => void): () => void {
 
 export function useLandingBackground(): LandingBackground {
   return useSyncExternalStore(subscribeToBackground, currentLandingBackground, currentLandingBackground);
+}
+
+function homeTextHidden(): boolean {
+  return landingBackground === "custom" && customLandingBackground?.hideHomeText === true;
+}
+
+export function useHomeTextHidden(): boolean {
+  return useSyncExternalStore(subscribeToBackground, homeTextHidden, homeTextHidden);
 }
 
 export function useCustomLandingBackground(): CustomLandingBackground | null {

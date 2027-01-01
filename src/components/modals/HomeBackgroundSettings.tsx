@@ -16,7 +16,7 @@ interface Props {
   selected: LandingBackground;
   setSelected: (next: LandingBackground) => void;
   custom: BackgroundDraft | null;
-  setCustom: (next: BackgroundDraft | null) => void;
+  setCustom: React.Dispatch<React.SetStateAction<BackgroundDraft | null>>;
   setLoading: (loading: boolean) => void;
   inputError: string | null;
   setInputError: (error: string | null) => void;
@@ -44,7 +44,7 @@ export function HomeBackgroundSettings({
 
   const update = (value: BackgroundDraft | null) => {
     resetInput();
-    setCustom(value);
+    setCustom(previous => value && previous?.hideHomeText ? { ...value, hideHomeText: true } : value);
     if (value) setSelected("custom");
     else if (selected === "custom") setSelected("grid");
   };
@@ -229,6 +229,13 @@ export function HomeBackgroundSettings({
           event.target.value = "";
           if (file) void load(file);
         }} />
+      {selected === "custom" && custom && (
+        <label className="settings-toggle-row settings-background-text-toggle">
+          <span><strong>{t("隐藏首页文字")}</strong></span>
+          <input type="checkbox" checked={!!custom.hideHomeText} disabled={saving}
+            onChange={event => setCustom({ ...custom, hideHomeText: event.target.checked })} />
+        </label>
+      )}
       {editing && (
         <textarea className="settings-custom-bg-textarea" rows={5} disabled={saving} spellCheck={false}
           value={text} aria-invalid={!!inputError} aria-label={t("自定义背景代码")} placeholder={t("粘贴 HTML、CSS、SVG、JS、GLSL 或 HTTPS 网址…")}

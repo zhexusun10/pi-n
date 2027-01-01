@@ -1,13 +1,13 @@
 import {
   currentCustomLandingBackground, setCustomLandingBackground, setLandingBackground,
-  type CustomLandingBackground, type LandingBackground,
+  type CustomBackgroundOptions, type CustomLandingBackground, type LandingBackground,
 } from "./displayPreferences";
 
-export type BackgroundDraft = CustomLandingBackground | {
+export type BackgroundDraft = CustomLandingBackground | (CustomBackgroundOptions & {
   kind: "video" | "image";
   name: string;
   blob: Blob;
-};
+});
 
 // Only the opaque key goes into preferences. Wait for transaction completion:
 // on quota errors a successful put request can still be rolled back.
@@ -53,9 +53,10 @@ export async function stageBackground(draft: BackgroundDraft | null, selected: L
   let pendingId: string | null = null;
   if (draft && "blob" in draft) {
     const mediaId = Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, "0")).join("");
-    await mediaRequest("readwrite", store => store.add(draft.blob, mediaId));
+    const { blob, ...metadata } = draft;
+    await mediaRequest("readwrite", store => store.add(blob, mediaId));
     pendingId = mediaId;
-    next = { kind: draft.kind, name: draft.name, mediaId };
+    next = { ...metadata, mediaId };
   } else {
     next = draft;
   }

@@ -3,7 +3,7 @@ import { addAbortListener } from 'node:events';
 import { stripVTControlCharacters } from 'node:util';
 import type { AgentToolResult } from './pi-compat.ts';
 import type { Handoff } from './steer-tools.ts';
-import { JobLog, jobLogPath } from './job-log.ts';
+import { JobLog, jobLogPath, scriptLogFooter } from './job-log.ts';
 import { ToolLifecycle, type LaunchPolicy } from './tool-lifecycle.ts';
 import { abortText, operationAborted, type JobProgress, type ScriptJob, type ScriptResult } from './job-events.ts';
 import { bashFailure, decide, executionFacts, type ExecutionFacts, type ToolDecision } from './tool-outcome.ts';
@@ -316,7 +316,9 @@ export class ForegroundJobs {
     const location = fullOutputPath ? `Full output: ${fullOutputPath}` : 'Could not save the full output.';
     let display = clean(withLocation ? withLocation(location) : text);
     const bodyEnd = display.length;
-    if (truncated && !withLocation) display += '\n\n' + location;
+    if (truncated && !withLocation) {
+      display += script && fullOutputPath ? scriptLogFooter(fullOutputPath) : '\n\n' + location;
+    }
     this.completed(id, `<background-result id="${id}">\n${display}\n</background-result>`, {
       // A reviewed replacement may omit the log link but cannot erase
       // the native cut. A failed review has no delivered tool body.

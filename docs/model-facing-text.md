@@ -104,9 +104,9 @@
 
 ### `engine/job-events.ts` (Code Mode and steering)
 
-- The script launch receipt gives the job ID and log location and explains that the model can end its turn.
+- Like Bash, the script launch receipt shows an explicitly requested background timeout in seconds (`timeout_ms: 300000` here), along with the job ID, log location and automatic resume guidance.
   - Upstream: None.
-  - Piⁿ: `Started background codemode job 529381.`<br>`Full output: /tmp/pi-codemode-81ea164f9c87a49c.log`<br>`Continue independent work or end your turn. You will be resumed automatically with the output when the script finishes.`
+  - Piⁿ: `Started background codemode job 529381 (timeout 300s).`<br>`Full output: /tmp/pi-codemode-81ea164f9c87a49c.log`<br>`Continue independent work or end your turn. You will be resumed automatically with the output when the script finishes.`
 - When a steer moves Bash to the background, explain why the command is still running.
   - Upstream: None.
   - Piⁿ: `The command moved to the background because a new user instruction arrived.`
@@ -124,7 +124,7 @@
 
 - When script output exceeds the limit, the background notification points to the final log, not a temporary file that has moved. Compare the usual Pi script log notice.
   - Upstream: `[Full output: /tmp/pi-codemode-a1b2c3d4e5f60708.txt (read with offset/limit)]`
-  - Piⁿ: `Full output: /tmp/pi-codemode-81ea164f9c87a49c.log`
+  - Piⁿ: `[Full output: /tmp/pi-codemode-81ea164f9c87a49c.log (read with offset/limit)]`
 - If a background script’s result is truncated and the log cannot be saved, say that the full output is unavailable.
   - Upstream: None.
   - Piⁿ: `Could not save the full output.`

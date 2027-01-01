@@ -104,9 +104,9 @@
 
 ### `engine/job-events.ts`（Code Mode 与插话）
 
-- 脚本启动回执提供任务 ID 和日志位置，说明可先结束本轮。
+- 与 Bash 一样，显式后台脚本的启动回执按秒显示指定的超时（示例为 `timeout_ms: 300000`），并提供任务 ID、日志位置和自动恢复提示。
   - 原版：无
-  - 改后：`Started background codemode job 529381.`<br>`Full output: /tmp/pi-codemode-81ea164f9c87a49c.log`<br>`Continue independent work or end your turn. You will be resumed automatically with the output when the script finishes.`
+  - 改后：`Started background codemode job 529381 (timeout 300s).`<br>`Full output: /tmp/pi-codemode-81ea164f9c87a49c.log`<br>`Continue independent work or end your turn. You will be resumed automatically with the output when the script finishes.`
 - 用户插话导致 Bash 转入后台时，解释命令为何仍在运行。
   - 原版：无
   - 改后：`The command moved to the background because a new user instruction arrived.`
@@ -124,7 +124,7 @@
 
 - 脚本输出超限时，后台通知指向最终日志，避免引用已移走的临时文件。对比 Pi 普通脚本的日志提示。
   - 原版：`[Full output: /tmp/pi-codemode-a1b2c3d4e5f60708.txt (read with offset/limit)]`
-  - 改后：`Full output: /tmp/pi-codemode-81ea164f9c87a49c.log`
+  - 改后：`[Full output: /tmp/pi-codemode-81ea164f9c87a49c.log (read with offset/limit)]`
 - 后台脚本结果被截断且日志保存失败时，明确提示无法读取完整输出。
   - 原版：无
   - 改后：`Could not save the full output.`

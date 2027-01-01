@@ -2349,6 +2349,7 @@ test('codemode preserves Pi options and delivers background results with the Bas
   const receipt = await run(code, caller.signal);
   const { jobId, fullOutputPath } = receipt.details as any;
   assert.match(jobId, /^[1-9]\d{5}$/);
+  assert.equal(contentText(receipt.content).split('\n')[0], `Started background codemode job ${jobId} (timeout 1.2s).`);
   assert.match(fullOutputPath, /pi-codemode-[a-f0-9]{16}\.log$/);
   assert.equal((receipt.details as any).backgroundStatus, 'launched');
   try {
@@ -3307,13 +3308,15 @@ for (const launch of ['explicit', 'steer']) test(`background codemode adopts Pi'
   await ready.promise;
   if (launch === 'steer') await h.session.steer('move on', undefined, { source: 'rpc' });
   await turn;
-  const { jobId, fullOutputPath } = getToolResult(h, 'codemode').details as { jobId: string; fullOutputPath: string };
+  const receipt = getToolResult(h, 'codemode');
+  const { jobId, fullOutputPath } = receipt.details as { jobId: string; fullOutputPath: string };
+  assert.equal(contentText(receipt.content).split('\n')[0], `Started background codemode job ${jobId}.`);
   t.after(() => rmSync(fullOutputPath, { force: true }));
   release.resolve();
   const message = await delivered.promise;
   assert.ok(message.startsWith(`<background-result id="${jobId}">\nScript completed\n`));
   assert.equal(message.split('Full output: ').length - 1, 1);
-  assert.ok(message.includes(fullOutputPath));
+  assert.ok(message.endsWith(`[Full output: ${fullOutputPath} (read with offset/limit)]\n</background-result>`));
   const saved = savedJobResult(h.sessionManager, jobId).result;
   assert.match(contentText(saved.content), /^Script completed\n/);
   assert.equal(saved.details.truncation.truncated, true);

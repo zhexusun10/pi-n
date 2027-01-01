@@ -23,13 +23,15 @@ function scriptOptions(code: string) {
   const { background, ...rest } = options;
   if (typeof background !== 'boolean') throw new Error('@options field `background` must be a boolean');
   const newline = code.indexOf('\n');
-  return { background, code: `${prefix} ${JSON.stringify(rest)}${newline < 0 ? '' : code.slice(newline)}` };
+  // Leave timeout_ms to Pi for validation and enforcement. Receipts use seconds like Bash.
+  const timeoutSeconds = background && typeof rest.timeout_ms === 'number' ? rest.timeout_ms / 1000 : undefined;
+  return { background, timeoutSeconds, code: `${prefix} ${JSON.stringify(rest)}${newline < 0 ? '' : code.slice(newline)}` };
 }
 
 type ScriptTool = ToolDefinition<any, CodemodeToolDetails>;
 
-function scriptReceipt(jobId: string, steered: boolean, fullOutputPath?: string): ScriptResult {
-  const text = launchText('codemode', jobId, fullOutputPath, steered);
+function scriptReceipt(jobId: string, steered: boolean, fullOutputPath?: string, timeoutSeconds?: number): ScriptResult {
+  const text = launchText('codemode', jobId, fullOutputPath, steered, timeoutSeconds);
   const details = { ...launchDetails(jobId), calls: [], fullOutputPath };
   return { content: [{ type: 'text', text }], details };
 }
@@ -107,7 +109,7 @@ function withScriptExecution(tool: ScriptTool, bridge: SessionJobBridge, pi: Ext
         receipt(jobId, _started, path) {
           script.background = true;
           update = undefined;
-          return scriptReceipt(jobId, !options?.background, path);
+          return scriptReceipt(jobId, !options?.background, path, options?.timeoutSeconds);
         },
         result: (value, execution) => ({ text: contentText(value.content), truncated: execution.truncated }),
       });

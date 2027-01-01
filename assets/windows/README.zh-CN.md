@@ -136,6 +136,6 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-appearance-zh-dark.webp">
-    <img src="readme-appearance-zh.webp" width="650" alt="重点色和首页背景选项，当前选中蓝色和三色格子。">
+    <img src="readme-appearance-zh.webp" width="650" alt="桌面设置中可选择蓝色、中性色或自定义重点色，切换格子、像素点阵或自定义首页背景，并开关「隐藏首页文字」。">
   </picture>
 </p>

@@ -1238,6 +1238,9 @@ try {
             dataPath,
           };
           break;
+        case 'storage_usage':
+          result = { dataBytes: 1024, workspaceBytes: 0, engineBytes: 0, partial: false };
+          break;
         case 'ambient_hook_runs':
           result = { runs: [{ runId: 'demo-hook', name: zh ? '跟踪依赖更新' : 'Track dependency updates' }], hasHooks: true };
           break;
@@ -1606,21 +1609,23 @@ try {
       return { x, y, width, height: bottom - y };
     });
     await capture('composer', { clip: composerClip });
-    await page.locator('.settings-modal-content .settings-sections').evaluate(el => {
-      const accentTitle = el.querySelector('.settings-ui-group-title');
+    const desktop = page.locator('[aria-labelledby="autostart-settings-title"]');
+    await desktop.evaluate(section => {
+      const el = section.closest('.settings-sections');
+      const accentTitle = section.querySelector('.settings-ui-group-title');
       if (!accentTitle) return;
       const scrollerRect = el.getBoundingClientRect();
       const titleRect = accentTitle.getBoundingClientRect();
       el.scrollTop = Math.max(0, el.scrollTop + (titleRect.top - scrollerRect.top) - 16);
     });
     await page.waitForTimeout(200);
-    const appearanceClip = await page.locator('.settings-modal-content .settings-sections').evaluate(el => {
-      const scroller = el.getBoundingClientRect();
-      const first = el.querySelector('.settings-ui-group-title')?.getBoundingClientRect();
-      const last = el.querySelector('.settings-background-options')?.getBoundingClientRect();
+    const appearanceClip = await desktop.evaluate(section => {
+      const scroller = section.closest('.settings-sections').getBoundingClientRect();
+      const first = section.querySelector('.settings-ui-group-title')?.getBoundingClientRect();
+      const last = section.querySelector('.settings-background-text-toggle')?.getBoundingClientRect();
       if (!first || !last) return null;
-      const fits = first.top >= scroller.top && last.bottom <= scroller.bottom;
       const pad = 16;
+      const fits = first.top >= scroller.top && last.bottom + pad <= scroller.bottom;
       return {
         fits,
         clip: {

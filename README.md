@@ -227,7 +227,7 @@ In **Settings → Desktop**, switch between **Blue**, **Neutral**, or **Custom**
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-appearance-dark.webp">
-    <img src="assets/macos/readme-appearance.webp" width="650" alt="Appearance settings showing Blue, Neutral, and Custom Hex accent color options (Main and Tint hex pickers) above the home background options.">
+    <img src="assets/macos/readme-appearance.webp" width="650" alt="Desktop settings showing Blue, Neutral and Custom accent colors, Grid, Pixel field and Custom backgrounds, and the Hide Home text switch.">
   </picture>
 </p>
 </details>

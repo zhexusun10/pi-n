@@ -136,6 +136,6 @@ Hover or tap a ring at the bottom of the sidebar to see your remaining five-hour
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="readme-appearance-dark.webp">
-    <img src="readme-appearance.webp" width="650" alt="Accent and Home background options with Blue and Tri-color grid selected.">
+    <img src="readme-appearance.webp" width="650" alt="Desktop settings showing Blue, Neutral and Custom accent colors, Grid, Pixel field and Custom backgrounds, and the Hide Home text switch.">
   </picture>
 </p>

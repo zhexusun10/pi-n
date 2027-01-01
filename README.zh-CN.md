@@ -227,7 +227,7 @@ Pi 和 Codex CLI 都会向 GPT-6.3 Astra 发送一段描述脚本输入格式的
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/macos/readme-appearance-zh-dark.webp">
-    <img src="assets/macos/readme-appearance-zh.webp" width="650" alt="外观设置展示蓝色、中性色与自定义 Hex 重点色（主色与次色选择器），以及首页背景选项。">
+    <img src="assets/macos/readme-appearance-zh.webp" width="650" alt="桌面设置中可选择蓝色、中性色或自定义重点色，切换格子、像素点阵或自定义首页背景，并开关「隐藏首页文字」。">
   </picture>
 </p>
 </details>

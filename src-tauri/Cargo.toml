@@ -1,6 +1,6 @@
 [package]
 name = "pi-n-desktop"
-version = "3.0.4"
+version = "3.0.5"
 description = "Pi^n desktop shell"
 edition = "2021"
 license = "MIT"

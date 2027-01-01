@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.0.5] - 2027-01-01
+
 ### Added
 
 - Press Cmd+F or Ctrl+F to find text in the current conversation and jump between highlighted matches. The search bar keeps the same rounded corners as sidebar cards even when the sidebar is hidden. Press Cmd+N or Ctrl+N to start a new conversation.
@@ -17,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Refreshed the macOS, Windows and Radius screenshots in both README languages and themes.
 - Compact controls and cards match the workbench in both desktop and web clients: 11px corners on macOS and 8px on Windows and Linux.
 - Softened the fade at the top of macOS conversations and extended it to 39px without changing the titlebar drag area.
 - New live activity summaries fade and slide up with the same timing as their text and icon updates.
@@ -3276,7 +3279,8 @@ Baseline release. The changelog is restarted from the current codebase at v1.1.0
   - **Configurable**: Can be toggled on/off in Settings (`postTaskReview`, enabled by default).
   - **Loop engineering**: When combined with Auto Approve, creates a robust, closed-loop engineering cycle that autonomously plans, executes, verifies, and iterates until the Planner concludes.
 
-[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v3.0.4...HEAD
+[Unreleased]: https://github.com/zhexusun10/pi-n/compare/v3.0.5...HEAD
+[3.0.5]: https://github.com/zhexusun10/pi-n/compare/v3.0.4...v3.0.5
 [3.0.4]: https://github.com/zhexusun10/pi-n/compare/v3.0.3...v3.0.4
 [3.0.3]: https://github.com/zhexusun10/pi-n/compare/v3.0.2...v3.0.3
 [3.0.2]: https://github.com/zhexusun10/pi-n/compare/v3.0.1...v3.0.2

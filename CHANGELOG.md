@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Reduced the maximum width of user message bubbles on wide and narrow screens.
+
 ### Fixed
 
 - Background Code Mode launch receipts now show the requested timeout in seconds, just like Bash. Truncated results again include the `read with offset/limit` hint next to the full log path.

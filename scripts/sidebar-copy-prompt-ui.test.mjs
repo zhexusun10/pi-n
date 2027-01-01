@@ -5086,6 +5086,8 @@ for (const replaced of [false, true]) {
     const { context, page, calls, errors } = await openApp(async (route, command, body) => {
       let result;
       if (command === "bootstrap") result = hookBootstrap;
+      // The visibility change below refreshes the catalog as well as the active Run.
+      else if (command === "conversation_catalog") result = hookBootstrap.conversations;
       else if (command === "ambient_hook_runs") result = { runs: [], hasHooks: false };
       else if (command === "ambient_hook_artifacts") result = [];
       else if (["history", "load_run", "snapshot"].includes(command) && body.runId === "b") result = current;

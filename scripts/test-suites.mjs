@@ -93,7 +93,7 @@ export const suites = {
       productionBuild,
       ['--test', '--test-concurrency=1', '--test-name-pattern=Direct D|Direct fences stale|A rejected native opening|A restarted Direct|A settled Direct|Compile admission', 'scripts/first-turn-admission.test.mjs'],
       uiTests(1, 'direct-lifecycle-ui.test.mjs'),
-      uiTests(1, '--test-name-pattern=a lost Direct intervention reply|Direct opening edit waits|Direct releases the composer|Direct Stop returns one draft|serial: in-flight recall',
+      uiTests(1, '--test-name-pattern=a lost Direct intervention reply|Direct opening edit waits|Direct releases the composer|Direct keeps a follow-up in place|Direct Stop returns one draft|serial: in-flight recall',
         'node-followups-ui.test.mjs', 'steer-order-ui.test.mjs'),
     ],
   },

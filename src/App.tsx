@@ -527,6 +527,7 @@ export default function App() {
                     config={config}
                     locked={!!opening || locked}
                     pendingRequest={busy}
+                    pendingDirectRequestId={messages.pendingDirectRequestId}
                   />
                   </ConversationBranches.Provider>
                 </div>

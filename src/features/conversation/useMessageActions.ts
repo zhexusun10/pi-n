@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { useConversationEdits } from "../../hooks/useConversationEdits";
 import type { StartPlanner } from "../planner/application/launch";
 import type { StartDirect } from "../direct/application/launch";
@@ -47,6 +48,9 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
   const { sessionEntries, setSessionEntries, effectiveMessages, messagesByRunRef,
     handleCancelEditMessage } = session;
 
+  // A paused Direct follow-up owns both the input write and its automatic
+  // resume. A snapshot can acknowledge the input before either reply arrives.
+  const [directSend, setDirectSend] = useState<{ runId: string; generation: number; requestId: string }>();
   const visit = foregroundGeneration.current;
   const observed = captureDecision(state, visit);
   const livePlanner = () => isPlanning ? planner.stream.getSnapshot() : undefined;
@@ -171,6 +175,8 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
     if (kind !== "planner") return run(async () => {
       const { node } = target;
       const startsWork = kind === "continue" || (kind === "intervene" && state.nodes[node]?.intervention === "start");
+      const direct = kind === "intervene" && routeType === "serial" ? { runId, generation, requestId: id } : undefined;
+      if (direct) setDirectSend(direct);
       const workToken = startsWork ? Symbol(kind) : null;
       if (workToken) beginLocalWork(workToken, runId);
       try {
@@ -237,6 +243,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
         updateBridge("remove");
         throw error;
       } finally {
+        if (direct) setDirectSend(current => current === direct ? undefined : current);
         if (workToken) endLocalWork(workToken);
       }
     }, { acceptWhenDetached: true });
@@ -335,6 +342,7 @@ export function useMessageActions(state: Snapshot, inputs: MessageInputs,
 
   return {
     withdrawMessages,
+    pendingDirectRequestId: directSend?.generation === visit && directSend.runId === state.runId ? directSend.requestId : undefined,
     send: useStableCallback(handleSendMessage), edit: handleEditMessageSubmit,
     retryPlannerReplacement,
   };

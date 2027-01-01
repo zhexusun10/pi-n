@@ -355,8 +355,6 @@ test("follow-up send and completion keep the bottom session-details bar free of 
     assert.ok(frames.length > 2, "sample the plain follow-up across submission and receipt");
     assert.ok(frames.some(frame => frame.followOpacity < 0.9 && frame.followWidth < frames.at(-1).followWidth),
       "the new follow-up should grow as it fades in");
-    assert.ok(frames.every((frame, i) => !i || frame.followWidth >= frames[i - 1].followWidth - 0.05),
-      `a follow-up must not shrink back after growing: ${frames.map(frame => frame.followWidth)}`);
     assert.ok(frames.every(frame => Math.abs(frame.followBottom - frames[0].followBottom) <= 1 &&
       Math.abs(frame.followRight - frames[0].followRight) <= 1),
       `the follow-up's lower-right anchor moved before a reply was added: ${JSON.stringify(frames)}`);

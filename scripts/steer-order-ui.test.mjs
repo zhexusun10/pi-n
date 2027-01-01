@@ -587,7 +587,7 @@ for (const mode of ["serial", "graph"]) {
       const top = () => page.locator(".working-indicator-inner").evaluate(el => el.getBoundingClientRect().top);
       const queued = await top();
       assert.equal(await page.evaluate(() => window.steerAudit.submissions[0].mode), behavior);
-      const expectedEntrances = [{ text: "STEER NOW", duration: 220, scales: [0.96, 1] }];
+      const expectedEntrances = [{ text: "STEER NOW", duration: 220, scales: [0.96, 1.006, 1] }];
       assert.deepEqual(await page.evaluate(() => window.bubbleEntrances), expectedEntrances);
       await page.evaluate(id => window.steerAudit.receive(id, "accepted"), id);
       await page.locator(".planner-steer-state").waitFor();

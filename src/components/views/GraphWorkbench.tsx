@@ -87,6 +87,7 @@ interface GraphWorkbenchProps extends Omit<MessageActions, "onEditMessage">, Ste
   config: Config;
   envOverrides?: Record<string, string>;
   pendingRequest: boolean;
+  pendingDirectRequestId?: string;
   failedPlanning?: PlanningSummary | null;
 }
 
@@ -138,7 +139,8 @@ export const GraphWorkbench: React.FC<GraphWorkbenchProps> = React.memo(function
   });
   const { selectedNode, selectedMerger, attempts, isUnrunNode } = node;
   const selectGraphNode = useStableCallback((id: string) => editor.select(id, cardIds));
-  const serial = useSerialConversation({ ...projection, routeType, cardsCollapsed, allExecutions, isPlanning });
+  const serial = useSerialConversation({ ...projection, routeType, cardsCollapsed, allExecutions, isPlanning,
+    pendingDirectRequestId: props.pendingDirectRequestId });
   const deferOlderNodeAttempts = useMemo(() => shouldDeferOlderExecutions(attempts, cardsCollapsed), [attempts, cardsCollapsed]);
   const showExecutionRecords = attempts.length > 1 || (node.waitingForNodeExecution && attempts.length > 0);
 

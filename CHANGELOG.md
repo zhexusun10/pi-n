@@ -30,7 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Follow-up and queued messages now grow smoothly into place without briefly expanding past their final size.
+- Sending a Direct follow-up after Stop no longer makes the message jump while execution resumes.
 - Opening a sent message for editing on macOS no longer shifts the conversation down when scrolled to the bottom.
 - Background Code Mode launch receipts now show the requested timeout in seconds, just like Bash. Truncated results again include the `read with offset/limit` hint next to the full log path.
 - Editing a Direct message immediately after reopening a conversation no longer fails if Pi is still starting its background session.

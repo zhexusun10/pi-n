@@ -7,15 +7,12 @@ export const MESSAGE_FADE_MS = 300;
 export function animateUserBubble(bubble: Element, kind: "opening" | "subsequent") {
   const opening = kind === "opening";
   const transformOrigin = "right bottom";
-  const frames: Keyframe[] = [
+  return bubble.animate([
     { transformOrigin, transform: opening ? "scale(0.9)" : "scale(0.96)", opacity: opening ? 1 : 0,
       easing: "cubic-bezier(0.22, 0.8, 0.32, 1)" },
-  ];
-  // Only the opening settles with the moving conversation. A follow-up
-  // grows against stationary text, where even a small rebound looks like jitter.
-  if (opening) frames.push({ transformOrigin, transform: "scale(1.012)", opacity: 1, offset: 0.68, easing: "ease-in-out" });
-  frames.push({ transformOrigin, transform: "none", opacity: 1 });
-  return bubble.animate(frames, { duration: opening ? 280 : 220 });
+    { transformOrigin, transform: opening ? "scale(1.012)" : "scale(1.006)", opacity: 1, offset: 0.68, easing: "ease-in-out" },
+    { transformOrigin, transform: "none", opacity: 1 },
+  ], { duration: opening ? 280 : 220 });
 }
 
 /** User turns animate once per id. Unlike card provenance, the set survives

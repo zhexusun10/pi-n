@@ -13,13 +13,13 @@ interface SerialConversationOptions extends ProjectionInput {
   allExecutions: Execution[];
   config: Config;
   envOverrides?: Record<string, string>;
-  pendingRequest: boolean;
+  pendingDirectRequestId?: string;
   isPlanning: boolean;
 }
 
 export function useSerialConversation(options: SerialConversationOptions) {
   const { routeType, state, index, cardsCollapsed, allExecutions, config, envOverrides, effectiveMessages,
-    pendingRequest, isPlanning } = options;
+    pendingDirectRequestId, isPlanning } = options;
   const serialNode = routeType === "serial" ? state.graph.nodes[0] : undefined;
   const serialNodeState = serialNode ? state.nodes[serialNode.id] : undefined;
   // Keep durable append order, including edited prefixes. A clock adjustment
@@ -42,10 +42,9 @@ export function useSerialConversation(options: SerialConversationOptions) {
     [routeType, serialNode, effectiveMessages, serialExecutions, state.originalGoal, state.runId, branch]);
   const last = serialTurns.at(-1);
   const waiting = last && !last.executions.length && !last.userMessage.executionId ? last.userMessage : undefined;
-  // The foreground lock also covers unrelated operations such as deleting a
-  // sidebar entry. Only an unacknowledged local send starts a new Direct turn.
-  const submitting = pendingRequest && !!waiting?.steerRequestId &&
-    !index.byNode.get(serialNode?.id ?? "")?.some(event => event.request_id === waiting.steerRequestId);
+  // Keep the pending reply in place through resume, but never for an
+  // unrelated foreground action or a different turn.
+  const submitting = !!pendingDirectRequestId && waiting?.steerRequestId === pendingDirectRequestId;
   const opening = routeType === "serial" && state.runId.startsWith("pending-");
   const isSerialWorking = opening || isNodeWorking(serialNodeState, serialExecution, submitting, waiting);
   return {

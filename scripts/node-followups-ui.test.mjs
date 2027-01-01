@@ -1284,6 +1284,68 @@ test("pausing a node returns an unread steer to the composer and removes its car
   assert.deepEqual(errors, []);
 });
 
+for (const resume of ["success", "rejected"]) test(`Direct keeps a follow-up in place after composer Stop (resume: ${resume})`, { timeout: 30_000 }, async t => {
+  const { current, page, open, interrupt, composer, event, stopped, controls, errors } = await stopFixture(t, { direct: true });
+  const [writer] = current.executions;
+  writer.output = JSON.stringify({ type: "message_end", message: { role: "assistant",
+    content: [{ type: "text", text: "Partial answer before Stop.\n\n".repeat(40) }] } }) + "\n";
+  writer.outputBytes = Buffer.byteLength(writer.output);
+  if (resume === "success") await page.emulateMedia({ reducedMotion: "no-preference" });
+  await open();
+  await page.locator(".conversation-ready .chat-message-assistant").first().waitFor();
+  await interrupt();
+  await waitFor(() => controls.length === 1);
+  assert.equal(controls[0].body.action, "stop");
+  event("paused", { paused: true });
+  event("stop_requested", {});
+  stopped(writer);
+  Object.assign(writer, { status: "paused", failureKind: "user_paused", completedAt: 2 });
+  Object.assign(current.nodes.task, { status: "paused", canResume: true });
+  const seen = event("failed", { node: "task", execution_id: writer.id, error: "Execution paused by user" }).sequence;
+  Object.assign(current, runFixture(current.runId, seen, { direct: "resume", canResume: true, allow: ["resume"] }));
+  await controls[0].reply(current);
+  await page.locator(".workspace-details > .worked-indicator").waitFor();
+  await composer.fill("Continue after Stop");
+  await composer.press("Enter");
+  await waitFor(() => controls.length === 2);
+  const send = controls[1];
+  assert.equal(send.body.action, "intervene");
+  const bubble = page.locator(".planner-follow-up .chat-bubble-body", { hasText: send.body.instruction });
+  const layout = () => bubble.evaluate(el => {
+    const scroll = el.closest(".initial-query-scroll");
+    return { bottom: Math.round(el.getBoundingClientRect().bottom), scrollTop: scroll.scrollTop,
+      working: !!scroll.querySelector(".workspace-details[data-working]") };
+  });
+  const pending = await layout();
+  assert.ok(pending.scrollTop > 0 && pending.working, "the long conversation is pinned and Working");
+  const sent = event("invalidated", { target: "task", nodes: ["task"], human: true,
+    request_id: send.body.requestId, instruction: send.body.instruction });
+  Object.assign(current.nodes.task, { status: "dirty", revision: 2,
+    pendingMessages: [{ sequence: sent.sequence, instruction: sent.instruction }] });
+  await send.reply(current);
+  await waitFor(() => controls.length === 3);
+  assert.equal(controls[2].body.action, "resume_after_intervention");
+  // The saved message is still paused. Hold the resume response across a paint.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  assert.deepEqual(await layout(), pending, "saving must not collapse the pending reply or flash Worked");
+  if (resume === "rejected") {
+    await controls[2].route.fulfill({ status: 409, json: { error: "Recovery target changed" } });
+    await page.getByRole("button", { name: "Retry resuming execution" }).waitFor();
+    assert.equal((await layout()).working, false, "a refused resume must release the pending reply");
+    assert.deepEqual(errors, []);
+    return;
+  }
+  const resumed = event("paused", { paused: false });
+  Object.assign(current, runFixture(current.runId, resumed.sequence, { active: true, live: true, direct: "none",
+    workbench: { directStop: { directStartIndex: 1, directStartSequence: resumed.sequence } } }),
+    { paused: false, phase: "running" });
+  Object.assign(current.nodes.task, { pendingWork: "dispatch", canResume: false });
+  await controls[2].reply(current);
+  await page.getByRole("button", { name: "Click to interrupt execution" }).waitFor();
+  assert.deepEqual(await layout(), pending, "resuming must not move the bubble");
+  assert.deepEqual(errors, []);
+});
+
 test("Direct Stop uses the projected replacement slot while the previous execution drains", async t => {
   const { current, page, open, interrupt, event, controls, recoveries, errors } = await stopFixture(t, { direct: true });
   const [old] = current.executions;

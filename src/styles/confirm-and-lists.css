@@ -646,18 +646,26 @@
 }
 
 .run-dot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
   flex: none;
   width: 8px;
   height: 8px;
-  border-radius: 50%;
   color: var(--running-pulse-color);
-  background: currentColor;
   transition: color 0.18s ease;
+}
+
+.run-dot > svg {
+  flex: none;
+  pointer-events: none;
 }
 
 .run-dot.running-pulse {
   width: 5px;
   height: 5px;
+  border-radius: 50%;
+  background: currentColor;
   box-shadow: 0 0 6px color-mix(in srgb, currentColor 24%, transparent);
 }
 

@@ -3611,8 +3611,16 @@ test("pinned conversations keep their colors through working, unread and read st
     await expect(c1Pin).toHaveCSS("animation-name", "none");
     await expect(c1Pin).toHaveCSS("color", "rgb(43, 102, 229)");
     await expect(c1Pin).toHaveCSS("box-shadow", "none");
-    await expect(c1Pin).toHaveCSS("background-color", "rgb(43, 102, 229)");
+    await expect(c1Pin.locator("circle")).toHaveCSS("fill", "rgb(43, 102, 229)");
     await expect(c1Pin).toHaveCSS("width", "8px");
+    const axes = await page.locator(".sidebar-add-btn svg, .sidebar-theme-btn svg, .run-pin-dot svg")
+      .evaluateAll(icons => icons.map(icon => {
+        const rect = icon.getBoundingClientRect();
+        return [rect.left, rect.width];
+      }));
+    assert.equal(axes.length, 4);
+    for (const axis of axes) assert.deepEqual(axis, axes[0], "the pin and Add icons share the same SVG bounds");
+    assert.equal(await c1Pin.locator("circle").evaluate(el => el.getBoundingClientRect().width), 8);
 
     // 2. Hovering "Pin conversation" reveals the color submenu; selecting Coral pins c2 at index 0 with a coral pin.
     await page.locator('.run-item[data-run-id="c2"]').click({ button: "right" });
@@ -3662,7 +3670,7 @@ test("pinned conversations keep their colors through working, unread and read st
     await expect(unread).toHaveAttribute("data-pin-color", "coral");
     await expect(unread).toHaveCSS("animation-name", "none");
     await expect(unread).toHaveCSS("box-shadow", "none");
-    await expect(unread).toHaveCSS("background-color", "rgb(240, 144, 130)");
+    await expect(unread.locator("circle")).toHaveCSS("fill", "rgb(240, 144, 130)");
     await expect(unread).toHaveCSS("width", "8px");
     assert.equal(await unread.evaluate(el => getComputedStyle(el, "::before").content), "none");
     await expect(c2.locator(".run-dot")).toHaveCount(1);
@@ -3670,7 +3678,7 @@ test("pinned conversations keep their colors through working, unread and read st
     await expect(unread).toHaveCount(0);
     await expect(c2Pin).toHaveAttribute("data-pin-color", "coral");
     await expect(c2Pin).toHaveCSS("box-shadow", "none");
-    await expect(c2Pin).toHaveCSS("background-color", "rgb(240, 144, 130)");
+    await expect(c2Pin.locator("circle")).toHaveCSS("fill", "rgb(240, 144, 130)");
     await expect(c2Pin).toHaveCSS("width", "8px");
     await expect(c2Pin).toHaveCSS("animation-name", "none");
     await page.reload({ waitUntil: "domcontentloaded" });

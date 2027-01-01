@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Compact controls and cards match the workbench in both desktop and web clients: 11px corners on macOS and 8px on Windows and Linux.
 - Softened the fade at the top of macOS conversations and extended it to 39px without changing the titlebar drag area.
 - New live activity summaries fade and slide up with the same timing as their text and icon updates.
-- Sidebar unread and pinned dots are now the same size, slightly larger and without a glow. Working dots breathe between 5 and 6 px over 1.8 seconds, or stay still with reduced motion.
+- Sidebar unread and pinned dots are now the same size, slightly larger and without a glow. Their edges render more smoothly and line up with the Add icons. Working dots breathe between 5 and 6 px over 1.8 seconds, or stay still with reduced motion.
 - Sidebar running dots now grow and fade in over 160ms, matching the unread dot’s exit.
 - Grouped Desktop settings in a single panel above the Accent color and Home background previews, previously under UI.
 - Removed Animated paths. Home now offers Tri-color grid, Pixel field and Custom.

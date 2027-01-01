@@ -8,7 +8,7 @@ import { readStorageString, STORAGE_KEYS, storedPinColor, writeStorageString } f
 import { toggleDarkMode, useDarkMode, useThemePreference } from "../../services/displayPreferences";
 import { AddWorkspaceButton } from "./AddWorkspaceButton";
 import { SidebarFrame, type SidebarCollapse } from "./SidebarFrame";
-import { CARD_GAP, CARD_HEIGHT } from "./sidebarCardMetrics";
+import { CARD_GAP, CARD_HEIGHT, SIDEBAR_ICON_SIZE } from "./sidebarCardMetrics";
 import { ProviderUsageRings } from "./ProviderUsageRings";
 import type { RunIndicator } from "../../services/runIndicators";
 import { groupSidebarRuns } from "../../features/conversation/sidebarGroups";
@@ -418,7 +418,13 @@ const RunStatus = React.memo(function RunStatus({ pinColor, light, hookTarget, r
           <span
             className={`run-dot ${marker}${pinColor ? ` run-pin-dot is-color-${pinColor}` : ""}`}
             data-pin-color={pinColor}
-          />
+          >
+            {light !== "working" && (
+              <svg width={SIDEBAR_ICON_SIZE} height={SIDEBAR_ICON_SIZE} aria-hidden="true">
+                <circle cx="50%" cy="50%" r="4" fill="currentColor" />
+              </svg>
+            )}
+          </span>
         </motion.span>
       )}
     </AnimatePresence>
@@ -568,7 +574,7 @@ function ThemeButton() {
   const Icon = dark ? Moon : Sun;
   return (
     <button type="button" className="sidebar-theme-btn" onClick={toggleDarkMode} aria-label={label} aria-description={description}>
-      <Icon size={17} aria-hidden="true" />
+      <Icon size={SIDEBAR_ICON_SIZE} aria-hidden="true" />
     </button>
   );
 }
@@ -1370,7 +1376,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo(({
             aria-keyshortcuts="Meta+N Control+N"
             onClick={startConversation}
           >
-            <Plus size={17} />
+            <Plus size={SIDEBAR_ICON_SIZE} />
           </button>
         )}
       >

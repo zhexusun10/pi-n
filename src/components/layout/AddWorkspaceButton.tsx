@@ -4,6 +4,7 @@ import { Loader2, Plus } from "lucide-react";
 import { t } from "../../i18n";
 import { isRemoteWorkbench } from "../../services/desktopPlatform";
 import type { WorkspaceDirectory } from "../../types";
+import { SIDEBAR_ICON_SIZE } from "./sidebarCardMetrics";
 import { ConfirmSurface } from "../modals/ConfirmSurface";
 import { lazySurface } from "../ui/lazySurface";
 import "../modals/workspace-picker.css";
@@ -38,7 +39,7 @@ export function AddWorkspaceButton({ busy, onOpen }: {
       aria-label={remote ? t("添加工作区") : t("添加或打开本地 Git 仓库")}
       onClick={() => remote ? setPicking(true) : onOpen()}
       disabled={busy} aria-busy={busy}>
-      {busy ? <Loader2 size={16} className="sidebar-btn-spin" /> : <Plus size={17} />}
+      {busy ? <Loader2 size={16} className="sidebar-btn-spin" /> : <Plus size={SIDEBAR_ICON_SIZE} />}
     </button>
     <AnimatePresence>
       {picking && <ConfirmSurface role="dialog" titleId={titleId} className="workspace-picker" onClose={close} large>
